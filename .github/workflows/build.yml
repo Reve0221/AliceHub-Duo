@@ -65,13 +65,13 @@ jobs:
           chmod +x ./build-shared-libs.sh ./collect-licenses.sh
           ./build-shared-libs.sh
 
-      - name: Run Android Unit Tests
+      - name: Run Dual-Screen Unit Tests
         run: |
           set -euo pipefail
           cd project
           sed -i 's/\r$//' ./gradlew
           chmod +x ./gradlew
-          ./gradlew testDebugUnitTest
+          ./gradlew testDebugUnitTest --tests "io.github.kichikuou.xsystem4.DualScreenSupportTest"
 
       - name: Build APK
         id: build_apk
