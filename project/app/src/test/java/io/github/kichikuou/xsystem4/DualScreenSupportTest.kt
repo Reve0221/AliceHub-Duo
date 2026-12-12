@@ -167,6 +167,7 @@ class DualScreenSupportTest {
     @Test
     fun companionActivityLaunchesInPreviewModeWithoutCrashing() {
         val ctx = RuntimeEnvironment.getApplication()
+        DualScreenConfig.save(ctx, DualScreenSettings(defaultTab = DualScreenConfig.TAB_TOUCHPAD))
         val intent = Intent(ctx, DualScreenCompanionActivity::class.java).apply {
             putExtra(DualScreenCompanionActivity.EXTRA_PREVIEW_MODE, true)
         }

@@ -41,7 +41,7 @@ internal class DualScreenGuideView(
     private val zoomLabel: TextView
     private val progressBar: ProgressBar
     private val quickBarContainer: LinearLayout
-    private val webView: WebView
+    private lateinit var webView: WebView
 
     private var textZoomPct: Int = 95
     private var initializedUrl = false
@@ -63,9 +63,9 @@ internal class DualScreenGuideView(
             setPadding(padH, padV, padH, padV)
         }
 
-        val btnBack = makeSmallNavBtn("◀") { if (webView.canGoBack()) webView.goBack() }
-        val btnForward = makeSmallNavBtn("▶") { if (webView.canGoForward()) webView.goForward() }
-        val btnReload = makeSmallNavBtn("↻") { webView.reload() }
+        val btnBack = makeSmallNavBtn("◀") { if (::webView.isInitialized && webView.canGoBack()) webView.goBack() }
+        val btnForward = makeSmallNavBtn("▶") { if (::webView.isInitialized && webView.canGoForward()) webView.goForward() }
+        val btnReload = makeSmallNavBtn("↻") { if (::webView.isInitialized) webView.reload() }
 
         addressEdit = EditText(context).apply {
             hint = DualScreenDeckPalette.tr(

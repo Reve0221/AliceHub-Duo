@@ -275,20 +275,7 @@ object DualScreenSessionBridge {
 
     fun commitTextToGame(text: String) {
         if (text.isEmpty()) return
-        val act = currentGameActivity() ?: return
-        try {
-            val session = act.getPartsTextInputSession()
-            if (session != 0) {
-                act.sendPartsTextInput(session, text.toByteArray(Charsets.UTF_8), false, 0)
-            } else {
-                SDLActivity.nativeCommitText(text, 1)
-            }
-        } catch (_: Throwable) {
-            try {
-                SDLActivity.nativeCommitText(text, 1)
-            } catch (_: Throwable) {
-            }
-        }
+        currentGameActivity()?.commitTextFromDualScreen(text)
     }
 
     // ==================== 手柄输入回传上屏 ====================

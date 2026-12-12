@@ -1035,6 +1035,13 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     public static native boolean nativeGetHintBoolean(String name, boolean default_value);
     public static native void nativeSetenv(String name, String value);
     public static native void onNativeOrientationChanged(int orientation);
+
+    public static void commitTextFromCompanion(String text) {
+        if (text == null || text.isEmpty()) {
+            return;
+        }
+        SDLInputConnection.nativeCommitText(text, 1);
+    }
     public static native void nativeAddTouch(int touchId, String name);
     public static native void nativePermissionResult(int requestCode, boolean result);
     public static native void onNativeLocaleChanged();

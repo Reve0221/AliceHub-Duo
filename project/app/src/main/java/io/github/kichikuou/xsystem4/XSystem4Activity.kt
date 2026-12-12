@@ -652,6 +652,23 @@ class XSystem4Activity : SDLActivity() {
 
     internal fun isCtrlSkipLatchedNow(): Boolean = ctrlSkipLatched
 
+    internal fun commitTextFromDualScreen(text: String) {
+        if (text.isEmpty() || isFinishing || isDestroyed) return
+        try {
+            val session = getPartsTextInputSession()
+            if (session != 0) {
+                sendPartsTextInput(session, text.toByteArray(Charsets.UTF_8), false, 0)
+            } else {
+                SDLActivity.commitTextFromCompanion(text)
+            }
+        } catch (_: Throwable) {
+            try {
+                SDLActivity.commitTextFromCompanion(text)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     internal fun triggerScreenshotFromDualScreen() {
         if (isFinishing || isDestroyed) return
         runOnUiThread {
