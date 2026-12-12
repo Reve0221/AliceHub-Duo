@@ -972,11 +972,15 @@ class VirtualCursorOverlayView(context: Context) : View(context) {
         val ix = param and 0x3FFF
         val iy = (param ushr 14) and 0x3FFF
         val vis = ((param ushr 28) and 1) != 0
-        normX = (ix / 16383f).coerceIn(0f, 1f)
-        normY = (iy / 16383f).coerceIn(0f, 1f)
-        cursorVisible = vis
-        visibility = if (vis) VISIBLE else GONE
-        if (vis) invalidate()
+        updateNormalized(ix / 16383f, iy / 16383f, vis)
+    }
+
+    fun updateNormalized(xNorm: Float, yNorm: Float, visible: Boolean) {
+        normX = xNorm.coerceIn(0f, 1f)
+        normY = yNorm.coerceIn(0f, 1f)
+        cursorVisible = visible
+        visibility = if (visible) VISIBLE else GONE
+        if (visible) invalidate()
     }
 
     fun hide() {

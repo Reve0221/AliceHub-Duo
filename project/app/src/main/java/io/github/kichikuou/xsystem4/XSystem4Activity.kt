@@ -219,6 +219,8 @@ class XSystem4Activity : SDLActivity() {
     private var modifierOverlay: FloatingModifierOverlay? = null
     private var developerDebugHud: DeveloperDebugHud? = null
     private var aiTranslatorOverlay: FloatingTranslatorOverlay? = null
+    private var dualScreenController: DualScreenHostController? = null
+    private var dualScreenActiveNow: Boolean = false
     private var isActivityResumed = false
     private var ctrlOverlayContainer: FrameLayout? = null
     private var ctrlPill: TextView? = null
@@ -550,6 +552,7 @@ class XSystem4Activity : SDLActivity() {
             if (devCfg.showPerfHud || devCfg.showTouchDebug) {
                 window.decorView.postDelayed({ ensureDeveloperHudAttached(devCfg) }, 800L)
             }
+            dualScreenController = DualScreenHostController(this).also { it.onActivityCreate() }
             registerModernBackCallback()
             return
         }
@@ -580,8 +583,143 @@ class XSystem4Activity : SDLActivity() {
         }
         registerControllerListener()
         ensureAiTranslatorAttached()
+        dualScreenController = DualScreenHostController(this).also { it.onActivityCreate() }
         window.decorView.postDelayed({ ensureOverlaysAttached() }, 1800L)
         registerModernBackCallback()
+    }
+
+    internal fun currentEngineLabel(): String = when {
+        isLegacySystem3Game -> "Sys1-3"
+        isSystem3xGame() -> "Sys3.5"
+        else -> "Sys4"
+    }
+
+    internal fun resolveGameDisplayTitle(): String {
+        val locale = AppSettings.resolveLocale(this)
+        val isZh = locale.language.startsWith("zh")
+        val isJa = locale.language.startsWith("ja")
+        val genericName = currentGenericModifierGameId()
+            ?.let { GenericModifierRegistry.find(it)?.name?.resolve(isZh, isJa) }
+        if (!genericName.isNullOrBlank()) return genericName
+        return effectiveGameRootFile()?.name?.takeIf { it.isNotBlank() } ?: "AliceHub"
+    }
+
+    internal fun findLocalManualUrl(): String? {
+        val root = effectiveGameRootFile() ?: return null
+        if (!root.isDirectory) return null
+        val candidates = listOf(
+            "Manual/index.html",
+            "manual/index.html",
+            "Manual/Index.html",
+            "manual/INDEX.HTM",
+            "Manual/index.htm",
+            "manual/index.htm",
+            "MANUAL/INDEX.HTML",
+            "index.html"
+        )
+        for (rel in candidates) {
+            val f = java.io.File(root, rel)
+            if (f.isFile) return android.net.Uri.fromFile(f).toString()
+        }
+        return null
+    }
+
+    internal fun currentGameSurfaceSize(): Pair<Int, Int> {
+        val sv = findGameSurfaceView()
+        val w = sv?.width?.takeIf { it > 0 } ?: window.decorView.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val h = sv?.height?.takeIf { it > 0 } ?: window.decorView.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        return w.coerceAtLeast(1) to h.coerceAtLeast(1)
+    }
+
+    internal fun updateDualScreenCursor(normX: Float, normY: Float, visible: Boolean) {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (virtualCursorView == null) {
+                val cursor = VirtualCursorOverlayView(this)
+                virtualCursorView = cursor
+                addContentView(
+                    cursor,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+            virtualCursorView?.updateNormalized(normX, normY, visible)
+        }
+    }
+
+    internal fun isCtrlSkipLatchedNow(): Boolean = ctrlSkipLatched
+
+    internal fun triggerScreenshotFromDualScreen() {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                captureGameScreenshot()
+            }
+        }
+    }
+
+    internal fun refreshSpeedBadgeFromDualScreen(pct: Int) {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                modifierOverlay?.refreshSpeedBadge(pct)
+            }
+        }
+    }
+
+    internal fun isFloatingModifierButtonVisible(): Boolean =
+        modifierOverlay?.isButtonVisible() == true
+
+    internal fun setFloatingModifierButtonVisible(visible: Boolean) {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                modifierOverlay?.setButtonVisible(visible)
+            }
+        }
+    }
+
+    internal fun openClassicModifierMenuFromDualScreen() {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                if (modifierOverlay == null) {
+                    modifierOverlay = FloatingModifierOverlay(this).also { it.attach() }
+                }
+                modifierOverlay?.openMainMenu()
+            }
+        }
+    }
+
+    internal fun refreshDeveloperHudFromDualScreen() {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            val devCfg = DeveloperConfig.load(this)
+            developerDebugHud?.detach()
+            developerDebugHud = null
+            if (devCfg.showPerfHud || devCfg.showTouchDebug) {
+                ensureDeveloperHudAttached(devCfg)
+            }
+        }
+    }
+
+    internal fun onDualScreenCompanionStateChanged(active: Boolean) {
+        dualScreenActiveNow = active
+        if (isFinishing || isDestroyed) return
+        val cfg = DualScreenConfig.load(this)
+        if (!cfg.autoHideFloatingButton) return
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (active) {
+                modifierOverlay?.setButtonVisible(false)
+            } else {
+                modifierOverlay?.syncVisibility()
+            }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -956,6 +1094,9 @@ class XSystem4Activity : SDLActivity() {
         if (modifierOverlay == null) {
             modifierOverlay = FloatingModifierOverlay(this).also { it.attach() }
         }
+        if (dualScreenActiveNow && DualScreenConfig.load(this).autoHideFloatingButton) {
+            modifierOverlay?.setButtonVisible(false)
+        }
         ensureDeveloperHudAttached()
         ensureAiTranslatorAttached()
     }
@@ -1207,6 +1348,7 @@ class XSystem4Activity : SDLActivity() {
     override fun onPause() {
         traceEditorReturn("onPause.begin")
         isActivityResumed = false
+        dualScreenController?.onActivityPause()
         aiTranslatorOverlay?.onActivityPause()
         releaseActiveInputs()
         resetMovieSkipOverlay()
@@ -1239,6 +1381,7 @@ class XSystem4Activity : SDLActivity() {
         traceEditorReturn("onResume.begin")
         super.onResume()
         isActivityResumed = true
+        dualScreenController?.onActivityResume()
         aiTranslatorOverlay?.onActivityResume()
         if (isLegacySystem3Game) {
             try {
@@ -2001,6 +2144,8 @@ class XSystem4Activity : SDLActivity() {
 
     override fun onDestroy() {
         isDestroying = true
+        dualScreenController?.onActivityDestroy()
+        dualScreenController = null
         aiTranslatorOverlay?.destroy()
         aiTranslatorOverlay = null
         developerDebugHud?.detach()

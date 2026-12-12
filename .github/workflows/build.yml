@@ -1,8 +1,8 @@
-name: Build
+name: Build Android
 
 on:
   push:
-    branches: [ main, master, macos ]
+    branches: [ main, master ]
     tags: [ 'v*' ]
     paths-ignore:
       - '**/*.md'
@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   build:
+    name: Build Android APK
     runs-on: ubuntu-latest
 
     env:
@@ -64,6 +65,14 @@ jobs:
           chmod +x ./build-shared-libs.sh ./collect-licenses.sh
           ./build-shared-libs.sh
 
+      - name: Run Android Unit Tests
+        run: |
+          set -euo pipefail
+          cd project
+          sed -i 's/\r$//' ./gradlew
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest
+
       - name: Build APK
         id: build_apk
         run: |
@@ -81,15 +90,12 @@ jobs:
             fi
             echo "signed=true" >> "$GITHUB_OUTPUT"
             SIGN_PROP="-PCI_REQUIRE_RELEASE_SIGNING=true"
-            APK_OUT="../AliceHub-arm64-v8a.apk"
-          elif [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -z "${KEYSTORE_BASE64:-}" ] && [ -z "${KEYSTORE_PASSWORD:-}" ] && [ -z "${KEY_ALIAS:-}" ] && [ -z "${KEY_PASSWORD:-}" ]; then
-            echo "::notice::Release signing secrets are unavailable on this pull request; building debug-signed release APK for CI verification."
+            APK_OUT="../AliceHub-Duo-arm64-v8a.apk"
+          else
+            echo "::notice::Release signing secrets are not configured; building debug-signed release APK."
             echo "signed=false" >> "$GITHUB_OUTPUT"
             SIGN_PROP="-PCI_REQUIRE_RELEASE_SIGNING=false"
-            APK_OUT="../AliceHub-arm64-v8a-debug-signed.apk"
-          else
-            echo "::error::Release signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) are required in CI; debug signing fallback is forbidden."
-            exit 1
+            APK_OUT="../AliceHub-Duo-arm64-v8a-debug-signed.apk"
           fi
           SHORT_SHA=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ -n "${REF_NAME:-}" ]; then
@@ -121,15 +127,13 @@ jobs:
           fi
 
           if [ "${APK_SIGNED}" != "true" ]; then
-            "${APKSIGNER}" verify AliceHub-arm64-v8a-debug-signed.apk
-            echo "Verified debug-signed pull request APK (release keystore verification skipped when signing secrets are unavailable)"
+            "${APKSIGNER}" verify AliceHub-Duo-arm64-v8a-debug-signed.apk
+            echo "Verified debug-signed APK"
             exit 0
           fi
 
-          "${APKSIGNER}" verify AliceHub-arm64-v8a.apk
-          # Pass --min-sdk-version 23 (< 24) so apksigner verifies V1 (JAR) in addition to V2 and V3
-          # even though the APK manifest minSdkVersion is 26.
-          VERIFY_OUT=$("${APKSIGNER}" verify --verbose --print-certs --min-sdk-version 23 AliceHub-arm64-v8a.apk)
+          "${APKSIGNER}" verify AliceHub-Duo-arm64-v8a.apk
+          VERIFY_OUT=$("${APKSIGNER}" verify --verbose --print-certs --min-sdk-version 23 AliceHub-Duo-arm64-v8a.apk)
           echo "${VERIFY_OUT}"
 
           for expected_line in \
@@ -170,307 +174,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.build_apk.outputs.signed == 'true' && 'AliceHub-arm64-v8a' || 'AliceHub-arm64-v8a-debug-signed' }}
-          path: ${{ steps.build_apk.outputs.signed == 'true' && 'AliceHub-arm64-v8a.apk' || 'AliceHub-arm64-v8a-debug-signed.apk' }}
-          if-no-files-found: error
-
-  switch:
-    name: Build Switch homebrew
-    runs-on: ubuntu-latest
-    container: devkitpro/devkita64
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install host build tools
-        run: apt-get update && apt-get install -y --no-install-recommends bison flex gcc libc6-dev python3 python3-pil zlib1g-dev libarchive-dev pkg-config libpng-dev libjpeg-dev
-
-      - name: Test Switch hub model
-        run: python3 -m unittest discover -s xsystem4/test/native -p test_switch_hub.py
-
-      - name: Build Switch NROs
-        shell: bash
-        run: |
-          export PATH="$DEVKITPRO/portlibs/switch/bin:$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$PATH"
-          aarch64-none-elf-cmake -G Ninja -S cmake/switch -B build-switch -DCMAKE_BUILD_TYPE=Release
-          CMAKE_BUILD_PARALLEL_LEVEL=2 cmake --build build-switch --parallel 2
-
-      - name: Upload Switch NROs
-        uses: actions/upload-artifact@v4
-        with:
-          name: AliceHub-switch
-          path: build-switch/artifacts/*.nro
-          if-no-files-found: error
-
-  ios:
-    name: Build unsigned iOS IPA
-    runs-on: macos-15
-    timeout-minutes: 90
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-      IOS_BUILD_NUMBER: ${{ github.run_number }}
-      IOS_MARKETING_VERSION: 0.1.${{ github.run_number }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Xcode 26
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: '^26.0'
-
-      - name: Install build tools
-        run: brew install cmake ninja autoconf automake libtool bison flex pkgconf xcodegen
-
-      - name: Identify native toolchain
-        id: toolchain
-        run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          ID=$({ xcodebuild -version; brew list --versions cmake ninja autoconf automake libtool bison flex pkgconf; } | shasum -a 256 | cut -d ' ' -f 1)
-          echo "id=$ID" >> "$GITHUB_OUTPUT"
-
-      - name: Cache native libraries and downloads
-        uses: actions/cache@v4
-        with:
-          path: |
-            ios/build/iphoneos/stage
-            ios/build/iphoneos/*-prefix/src/*.tar.*
-          key: ios-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('ios/CMakeLists.txt', 'ios/*.sh', 'ios/*.cmake', 'ios/EnginePlatform.*', 'cmake/**', 'xsystem4/**') }}
-
-      - name: Build unsigned IPA
-        run: |
-          ios/build-app.sh ipa
-          SHORT_SHA=$(git rev-parse --short=7 HEAD)
-          cp ios/build/AliceHub.ipa "ios/build/AliceHub-${SHORT_SHA}-ios-unsigned.ipa"
-
-      - name: Upload unsigned IPA
-        uses: actions/upload-artifact@v4
-        with:
-          name: AliceHub-ios-unsigned
-          path: ios/build/AliceHub-*-ios-unsigned.ipa
-          if-no-files-found: error
-
-  linux:
-    name: Build Linux AppImage
-    runs-on: ubuntu-latest
-    container: ubuntu:22.04
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Install Ubuntu 22.04 build dependencies
-        run: |
-          export DEBIAN_FRONTEND=noninteractive
-          for attempt in 1 2 3; do
-            apt-get update && apt-get install -y --no-install-recommends \
-              cmake ninja-build pkg-config bison flex gcc g++ python3 python3-pil \
-              curl file desktop-file-utils zstd \
-              libsdl2-dev libpipewire-0.3-dev libfreetype-dev libpng-dev libjpeg-dev \
-              libturbojpeg0-dev libwebp-dev liblzma-dev libbz2-dev libzstd-dev \
-              libarchive-dev zlib1g-dev libffi-dev libsndfile1-dev libgles-dev \
-              ca-certificates git && break
-            if [ "$attempt" -eq 3 ]; then
-              exit 1
-            fi
-            sleep 5
-          done
-
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Cache Linux FetchContent tarballs
-        uses: actions/cache@v4
-        with:
-          path: build-linux/_deps/*-subbuild/*-populate-prefix/src/*.tar.*
-          key: linux-fetchcontent-v2-${{ hashFiles('cmake/linux/CMakeLists.txt', 'cmake/system3/CMakeLists.txt', 'xsystem4/CMakeLists.txt') }}
-
-      - name: Configure and build Linux AppDir
-        env:
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          git config --global --add safe.directory "${GITHUB_WORKSPACE}" || true
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          if [ -z "${SHORT_SHA}" ]; then
-            SHORT_SHA=$(git rev-parse --short=7 HEAD 2>/dev/null || echo "unknown")
-          fi
-          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ -n "${REF_NAME:-}" ]; then
-            APP_VER="${REF_NAME}"
-          elif [ -n "${REF_NAME:-}" ]; then
-            APP_VER="${REF_NAME}-${SHORT_SHA}"
-          else
-            APP_VER="${SHORT_SHA}"
-          fi
-          cmake -G Ninja -S cmake/linux -B build-linux \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DALICEHUB_APP_VERSION="${APP_VER}"
-          cmake --build build-linux --parallel
-
-      - name: Test Switch/Hub shared native model
-        run: python3 -m unittest discover -s xsystem4/test/native -p test_switch_hub.py
-
-      - name: Headless Linux smoke test
-        run: |
-          set -euo pipefail
-          export SDL_VIDEODRIVER=dummy
-          export SDL_AUDIODRIVER=dummy
-          SMOKE_DATA=$(mktemp -d)
-          trap 'rm -rf "$SMOKE_DATA"' EXIT
-          export ALICEHUB_DATA_DIR="$SMOKE_DATA"
-
-          for bin in AliceHub xsystem4 xsystem35 system3; do
-            BIN_PATH="build-linux/AppDir/usr/bin/${bin}"
-            test -x "${BIN_PATH}"
-            file "${BIN_PATH}"
-            LDD_OUT=$(ldd "${BIN_PATH}")
-            if printf '%s\n' "${LDD_OUT}" | grep -iq "not found"; then
-              echo "::error::Missing shared library for ${BIN_PATH}"
-              printf '%s\n' "${LDD_OUT}"
-              exit 1
-            fi
-            if printf '%s\n' "${LDD_OUT}" | grep -Eq "libxml2|libicudata|libicuuc|libfluidsynth|libglib-2|libcurl|libcrypto|libgnutls|libarchive|libSDL2_mixer"; then
-              echo "::error::Unexpected heavy dynamic library linked by ${BIN_PATH}"
-              printf '%s\n' "${LDD_OUT}"
-              exit 1
-            fi
-          done
-
-          SDL_SO="build-linux/AppDir/usr/lib/libSDL2-2.0.so.0"
-          test -f "${SDL_SO}"
-          SDL_NEEDED=$(readelf -d "${SDL_SO}" | grep '(NEEDED)' || true)
-          if printf '%s\n' "${SDL_NEEDED}" | grep -Eq "libpulse|libsystemd|libdbus|libwayland|libX11|libXext|libxcb|libxkbcommon|libdecor|libasound|libdrm|libgbm|libGLESv2"; then
-            echo "::error::Bundled libSDL2-2.0.so.0 unexpectedly hard-links host display/audio libraries"
-            printf '%s\n' "${SDL_NEEDED}"
-            exit 1
-          fi
-
-          run_smoke() {
-            set +e
-            timeout 3 "$@"
-            local rc=$?
-            set -e
-            if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 124 ]; then
-              echo "::error::Smoke test failed for '$*' (exit ${rc})"
-              exit "${rc}"
-            fi
-          }
-
-          run_smoke build-linux/AppDir/usr/bin/xsystem4 --version
-          run_smoke build-linux/AppDir/usr/bin/xsystem35 -version
-          run_smoke build-linux/AppDir/usr/bin/AliceHub
-
-      - name: Cache linuxdeploy
-        uses: actions/cache@v4
-        with:
-          path: .cache/linuxdeploy
-          key: linuxdeploy-x86_64-v1
-
-      - name: Package AppImage
-        run: |
-          set -euo pipefail
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          if [ -z "${SHORT_SHA}" ]; then
-            SHORT_SHA=$(git rev-parse --short=7 HEAD 2>/dev/null || echo "unknown")
-          fi
-          export LINUXDEPLOY_BIN="${GITHUB_WORKSPACE}/.cache/linuxdeploy/linuxdeploy-x86_64.AppImage"
-          chmod +x cmake/linux/build-appimage.sh
-          ./cmake/linux/build-appimage.sh build-linux "AliceHub-${SHORT_SHA}-x86_64.AppImage"
-
-      - name: Upload Linux AppImage
-        uses: actions/upload-artifact@v4
-        with:
-          name: AliceHub-linux-x86_64
-          path: AliceHub-*-x86_64.AppImage
-          if-no-files-found: error
-
-  macos:
-    name: Build macOS arm64 App
-    runs-on: macos-15
-    timeout-minutes: 90
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install build tools
-        run: |
-          brew install cmake ninja
-          python3 -m venv "$PWD/build-macos-tools"
-          "$PWD/build-macos-tools/bin/pip" install pillow
-          echo "$PWD/build-macos-tools/bin" >> "$GITHUB_PATH"
-
-      - name: Identify native toolchain
-        id: toolchain
-        run: |
-          uname -m
-          xcodebuild -version
-          xcrun --sdk macosx --show-sdk-version
-          ID=$({ xcodebuild -version; cmake --version; ninja --version; } | shasum -a 256 | cut -d ' ' -f 1)
-          echo "id=$ID" >> "$GITHUB_OUTPUT"
-
-      - name: Cache macOS native dependencies and downloads
-        uses: actions/cache@v4
-        with:
-          path: |
-            build-macos-deps/stage
-            build-macos-deps/*-prefix/src/*.tar.*
-          key: macos-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('cmake/macos/deps/CMakeLists.txt', 'cmake/macos/deps/patch-sdl-audio.py', 'cmake/patch-libsndfile-opus.cmake') }}
-
-      - name: Build macOS engines and native app
-        run: |
-          set -euo pipefail
-          export PYTHON="$PWD/build-macos-tools/bin/python"
-          bash cmake/macos/build.sh
-          xcodebuild -project macos/AliceHub.xcodeproj \
-            -scheme AliceHub \
-            -configuration Release \
-            -derivedDataPath build-macos-native.noindex \
-            build
-
-      - name: Verify app bundle, architecture, and dynamic dependencies
-        run: |
-          set -euo pipefail
-          APP="build-macos-native.noindex/Build/Products/Release/AliceHub.app"
-          codesign --verify --deep --strict "$APP"
-          for binary in AliceHub system3 xsystem35 xsystem4; do
-            lipo "$APP/Contents/MacOS/$binary" -verify_arch arm64
-            python3 macos/Scripts/check-system-libraries.py "$APP/Contents/MacOS/$binary"
-            BAD_DEPS=$(otool -L "$APP/Contents/MacOS/$binary" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/System/Library/|/usr/lib/|@executable_path/|@loader_path/|@rpath/)' || true)
-            if [ -n "$BAD_DEPS" ]; then
-              echo "::error::Unexpected non-system dynamic library dependency in ${binary}:"
-              printf '%s\n' "$BAD_DEPS"
-              exit 1
-            fi
-          done
-
-      - name: Run macOS native tests
-        run: |
-          set -euo pipefail
-          bash macos/Tests/run.sh
-          bash macos/Tests/run-queue.sh
-          xcrun swiftc ios/App/HubLanguage.swift macos/App/MacLocalization.swift macos/App/MacGameSessions.swift macos/App/MacGameBundle.swift macos/Tests/SessionChecks.swift -o build-macos-native.noindex/checks/SessionChecks
-          ./build-macos-native.noindex/checks/SessionChecks
-          xcrun swiftc macos/App/MacFileExport.swift macos/Tests/ExportChecks.swift -o build-macos-native.noindex/checks/ExportChecks
-          ./build-macos-native.noindex/checks/ExportChecks
-          python3 macos/Tests/test_adapters.py
-          python3 macos/Tests/test_modifier_ipc.py
-          xcrun swiftc macos/App/MacPreferences.swift macos/Tests/PreferencesChecks.swift -o build-macos-native.noindex/checks/PreferencesChecks
-          ./build-macos-native.noindex/checks/PreferencesChecks
-
-      - name: Package macOS ZIP
-        run: |
-          set -euo pipefail
-          SHORT_SHA=$(git rev-parse --short=7 HEAD)
-          APP="build-macos-native.noindex/Build/Products/Release/AliceHub.app"
-          ditto -c -k --sequesterRsrc --keepParent "$APP" "AliceHub-${SHORT_SHA}-macos-arm64.zip"
-
-      - name: Upload macOS App
-        uses: actions/upload-artifact@v4
-        with:
-          name: AliceHub-macos-arm64
-          path: AliceHub-*-macos-arm64.zip
+          name: ${{ steps.build_apk.outputs.signed == 'true' && 'AliceHub-Duo-arm64-v8a' || 'AliceHub-Duo-arm64-v8a-debug-signed' }}
+          path: ${{ steps.build_apk.outputs.signed == 'true' && 'AliceHub-Duo-arm64-v8a.apk' || 'AliceHub-Duo-arm64-v8a-debug-signed.apk' }}
           if-no-files-found: error

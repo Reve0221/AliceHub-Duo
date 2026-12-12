@@ -3,15 +3,8 @@ set -eu
 
 build_dir=${1:?build directory required}
 dest_dir=${2:?destination directory required}
-platform=${3:-}
+platform=${3:-android}
 source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-
-if [ -z "$platform" ]; then
-  case "$build_dir:$dest_dir" in
-    *iphone*|*/ios/*) platform=ios ;;
-    *) platform=android ;;
-  esac
-fi
 
 rm -rf "$dest_dir"
 mkdir -p "$dest_dir"
@@ -99,16 +92,8 @@ case "$platform" in
   android)
     cp "$source_dir/licenses/third_party/kotlin.txt" "$dest_dir/kotlin"
     ;;
-  ios)
-    cp "$source_dir/xsystem35/vendor/tinysoundfont/LICENSE" "$dest_dir/TinySoundFont"
-    {
-      cat "$source_dir/xsystem35/soundfonts/README.md"
-      printf '\n========================================================================\n\n'
-      cat "$source_dir/xsystem35/soundfonts/COPYING"
-    } > "$dest_dir/TimGM6mb"
-    ;;
   *)
-    echo "Unknown platform: $platform (expected android or ios)" >&2
+    echo "Unknown platform: $platform (expected android)" >&2
     exit 2
     ;;
 esac

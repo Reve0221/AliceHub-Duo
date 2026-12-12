@@ -184,6 +184,21 @@ class FloatingModifierOverlay(private val activity: Activity) {
         }
     }
 
+    fun isButtonVisible(): Boolean = floatingBtn?.visibility == View.VISIBLE
+
+    fun setButtonVisible(visible: Boolean) {
+        if (visible) {
+            if (rootOverlay == null && GameModifierBridge.isFloatingEnabled(activity)) {
+                attach()
+            } else {
+                floatingBtn?.visibility = View.VISIBLE
+                refreshSpeedBadge()
+            }
+        } else {
+            floatingBtn?.visibility = View.GONE
+        }
+    }
+
     private var speedBadgeDrawable: GradientDrawable? = null
     private var speedBadgeStyledAccent: Int? = null
 

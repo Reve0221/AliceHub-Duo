@@ -729,6 +729,7 @@
     <string name="movie_skip_hint">長押しでスキップ</string>
     <string name="movie_skip_holding">長押しでスキップ…</string>
     <string name="settings_gamepad">パッド設定</string>
+    <string name="settings_dual_screen">デュアル画面コンソール (RP Duo)</string>
     <string name="settings_touch_guide">タッチ操作ガイド</string>
 
     <!-- Game sorting: offline sourced release dates and rating scores. -->

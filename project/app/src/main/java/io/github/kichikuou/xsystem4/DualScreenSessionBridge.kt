@@ -1,0 +1,678 @@
+package io.github.kichikuou.xsystem4
+
+import android.app.ActivityManager
+import android.app.ActivityOptions
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.display.DisplayManager
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Debug
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.view.Display
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import org.libsdl.app.SDLActivity
+import java.io.File
+import java.lang.ref.WeakReference
+import java.util.Locale
+
+/**
+ * 下屏性能监控瞬时快照。
+ */
+data class DualScreenTelemetrySnapshot(
+    val fps: Double,
+    val frameMs: Double,
+    val usingNativeFps: Boolean,
+    val engineLabel: String,
+    val gameSpeedPct: Int,
+    val nativeHeapMb: Double,
+    val jvmHeapMb: Double,
+    val sysAvailRamMb: Long,
+    val sysTotalRamMb: Long,
+    val batteryPct: Int,
+    val batteryCharging: Boolean,
+    val batteryTempC: Float,
+    val batteryCurrentMa: Int?,
+    val cpuMaxMhz: Int,
+    val cpuAvgMhz: Int,
+    val cpuCoresOnline: Int,
+    val primaryResolution: String,
+    val secondaryDisplaySummary: String,
+    val isPreviewMode: Boolean
+)
+
+/**
+ * 进程内 (:game) 零延迟双屏会话桥接器：
+ * - 连接上屏游戏 (XSystem4Activity) 与下屏伴侣控制台 (DualScreenCompanionActivity / DualScreenPresentation)
+ * - 统一调度触控板鼠标/滚轮、键盘按键、文本输入、修改器、倍速、AI翻译、截图与硬件性能采样
+ */
+object DualScreenSessionBridge {
+    private const val TAG = "DualScreenBridge"
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var gameActivityRef: WeakReference<XSystem4Activity>? = null
+
+    @Volatile
+    private var companionCloser: (() -> Unit)? = null
+
+    @Volatile
+    private var companionStateListener: (() -> Unit)? = null
+
+    @Volatile
+    private var activeSecondaryDisplayId: Int = Display.INVALID_DISPLAY
+
+    @Volatile
+    var cursorNormX: Float = 0.5f
+        private set
+
+    @Volatile
+    var cursorNormY: Float = 0.5f
+        private set
+
+    @Volatile
+    var cursorVisible: Boolean = true
+        private set
+
+    @Volatile
+    var lastGameTitle: String = "AliceHub"
+        private set
+
+    @Volatile
+    var lastGameKey: String? = null
+        private set
+
+    @Volatile
+    var lastEngineLabel: String = "Sys4"
+        private set
+
+    @Volatile
+    var lastAccentColor: Int = DualScreenDeckPalette.DEFAULT_ACCENT
+        private set
+
+    @Volatile
+    var lastManualUrl: String? = null
+        private set
+
+    private var lastFrameCount: Long = -1L
+    private var lastFrameSampleNs: Long = 0L
+    private var lastMeasuredFps: Double = 0.0
+    private var lastMeasuredFrameMs: Double = 0.0
+    private var usingNativeFrameCounter: Boolean = false
+
+    fun attachGameActivity(activity: XSystem4Activity) {
+        gameActivityRef = WeakReference(activity)
+        lastGameTitle = activity.resolveGameDisplayTitle()
+        lastGameKey = activity.currentUiScaleGameKey() ?: activity.currentGameRoot()
+        lastEngineLabel = activity.currentEngineLabel()
+        lastAccentColor = DualScreenDeckPalette.resolveAccent(activity.currentGameAccentColor())
+        lastManualUrl = activity.findLocalManualUrl()
+        lastFrameCount = -1L
+        lastFrameSampleNs = 0L
+        lastMeasuredFps = 0.0
+        lastMeasuredFrameMs = 0.0
+        usingNativeFrameCounter = false
+        notifyCompanionStateChanged()
+    }
+
+    fun detachGameActivity(activity: XSystem4Activity) {
+        val current = gameActivityRef?.get()
+        if (current == null || current === activity) {
+            gameActivityRef = null
+            activeSecondaryDisplayId = Display.INVALID_DISPLAY
+            closeCompanionUi()
+        }
+    }
+
+    fun currentGameActivity(): XSystem4Activity? {
+        val act = gameActivityRef?.get() ?: return null
+        return if (act.isFinishing || act.isDestroyed) null else act
+    }
+
+    fun isGameSessionLive(): Boolean = currentGameActivity() != null
+
+    fun registerCompanionCloser(displayId: Int, closer: () -> Unit) {
+        activeSecondaryDisplayId = displayId
+        companionCloser = closer
+        currentGameActivity()?.onDualScreenCompanionStateChanged(active = true)
+    }
+
+    fun unregisterCompanionCloser(closer: () -> Unit) {
+        if (companionCloser === closer) {
+            companionCloser = null
+            activeSecondaryDisplayId = Display.INVALID_DISPLAY
+            currentGameActivity()?.onDualScreenCompanionStateChanged(active = false)
+        }
+    }
+
+    fun setCompanionStateListener(listener: (() -> Unit)?) {
+        companionStateListener = listener
+    }
+
+    fun notifyCompanionStateChanged() {
+        mainHandler.post {
+            try {
+                companionStateListener?.invoke()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun closeCompanionUi() {
+        val closer = companionCloser
+        companionCloser = null
+        activeSecondaryDisplayId = Display.INVALID_DISPLAY
+        if (closer != null) {
+            mainHandler.post {
+                try {
+                    closer.invoke()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        currentGameActivity()?.onDualScreenCompanionStateChanged(active = false)
+    }
+
+    fun isCompanionActive(): Boolean = companionCloser != null
+
+    // ==================== 触控板鼠标事件注入 ====================
+
+    private fun resolveSurfaceDimensions(): Pair<Float, Float> {
+        val act = currentGameActivity() ?: return 1280f to 720f
+        val (w, h) = act.currentGameSurfaceSize()
+        return w.coerceAtLeast(1).toFloat() to h.coerceAtLeast(1).toFloat()
+    }
+
+    fun moveCursorRelative(dxNorm: Float, dyNorm: Float, sensitivityPct: Int) {
+        val gain = (DualScreenConfig.clampSensitivity(sensitivityPct) / 100f)
+        // 轻微速度加速曲线，保证微调精准、快速横跨屏幕省力
+        val mag = kotlin.math.hypot(dxNorm.toDouble(), dyNorm.toDouble()).toFloat()
+        val accel = (1.0f + (mag * 6.0f).coerceAtMost(0.95f)) * gain
+        cursorNormX = (cursorNormX + dxNorm * accel).coerceIn(0f, 1f)
+        cursorNormY = (cursorNormY + dyNorm * accel).coerceIn(0f, 1f)
+        dispatchNativeMouseMotion()
+    }
+
+    fun moveCursorAbsolute(xNorm: Float, yNorm: Float) {
+        cursorNormX = xNorm.coerceIn(0f, 1f)
+        cursorNormY = yNorm.coerceIn(0f, 1f)
+        dispatchNativeMouseMotion()
+    }
+
+    fun setCursorVisible(visible: Boolean) {
+        cursorVisible = visible
+        currentGameActivity()?.updateDualScreenCursor(cursorNormX, cursorNormY, cursorVisible)
+    }
+
+    private fun dispatchNativeMouseMotion() {
+        val act = currentGameActivity() ?: return
+        val (sw, sh) = resolveSurfaceDimensions()
+        val px = cursorNormX * (sw - 1f)
+        val py = cursorNormY * (sh - 1f)
+        try {
+            SDLActivity.onNativeMouse(0, MotionEvent.ACTION_HOVER_MOVE, px, py, false)
+        } catch (_: Throwable) {
+        }
+        act.updateDualScreenCursor(cursorNormX, cursorNormY, cursorVisible)
+    }
+
+    fun sendMouseButton(button: Int, down: Boolean) {
+        val act = currentGameActivity() ?: return
+        val (sw, sh) = resolveSurfaceDimensions()
+        val px = cursorNormX * (sw - 1f)
+        val py = cursorNormY * (sh - 1f)
+        val action = if (down) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_UP
+        try {
+            SDLActivity.onNativeMouse(0, MotionEvent.ACTION_HOVER_MOVE, px, py, false)
+            SDLActivity.onNativeMouse(button, action, px, py, false)
+        } catch (_: Throwable) {
+        }
+        act.updateDualScreenCursor(cursorNormX, cursorNormY, cursorVisible)
+    }
+
+    fun sendMouseClick(button: Int, holdMs: Long = 32L) {
+        sendMouseButton(button, true)
+        mainHandler.postDelayed({
+            sendMouseButton(button, false)
+        }, holdMs)
+    }
+
+    fun sendMouseWheel(deltaY: Float) {
+        if (!isGameSessionLive()) return
+        try {
+            SDLActivity.onNativeMouse(0, MotionEvent.ACTION_SCROLL, 0f, deltaY, false)
+        } catch (_: Throwable) {
+        }
+    }
+
+    // ==================== 键盘 & 文本注入 ====================
+
+    fun sendKey(keyCode: Int, down: Boolean) {
+        if (!isGameSessionLive()) return
+        try {
+            if (down) {
+                SDLActivity.onNativeKeyDown(keyCode)
+            } else {
+                SDLActivity.onNativeKeyUp(keyCode)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun sendKeyTap(keyCode: Int, holdMs: Long = 36L) {
+        sendKey(keyCode, true)
+        mainHandler.postDelayed({
+            sendKey(keyCode, false)
+        }, holdMs)
+    }
+
+    fun commitTextToGame(text: String) {
+        if (text.isEmpty()) return
+        val act = currentGameActivity() ?: return
+        try {
+            val session = act.getPartsTextInputSession()
+            if (session != 0) {
+                act.sendPartsTextInput(session, text.toByteArray(Charsets.UTF_8), false, 0)
+            } else {
+                SDLActivity.nativeCommitText(text, 1)
+            }
+        } catch (_: Throwable) {
+            try {
+                SDLActivity.nativeCommitText(text, 1)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    // ==================== 手柄输入回传上屏 ====================
+
+    fun forwardGamepadKeyEvent(event: KeyEvent): Boolean {
+        val act = currentGameActivity() ?: return false
+        return try {
+            act.dispatchKeyEvent(event)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun forwardGamepadMotionEvent(event: MotionEvent): Boolean {
+        val act = currentGameActivity() ?: return false
+        return try {
+            act.dispatchGenericMotionEvent(event)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    // ==================== 游戏状态控制代理 ====================
+
+    fun isCtrlSkipLatched(): Boolean = currentGameActivity()?.isCtrlSkipLatchedNow() == true
+
+    fun toggleCtrlSkip(): Boolean {
+        val act = currentGameActivity() ?: return false
+        val next = !act.isCtrlSkipLatchedNow()
+        act.setCtrlSkipLatched(next)
+        notifyCompanionStateChanged()
+        return next
+    }
+
+    fun captureScreenshot() {
+        currentGameActivity()?.triggerScreenshotFromDualScreen()
+    }
+
+    fun isAiTranslateEnabled(): Boolean {
+        val act = currentGameActivity() ?: return false
+        return act.currentAiTranslateEffectiveConfig().enabled
+    }
+
+    fun toggleAiTranslate(): Boolean {
+        val act = currentGameActivity() ?: return false
+        val updated = act.toggleAiTranslateEnabled()
+        notifyCompanionStateChanged()
+        return updated.enabled
+    }
+
+    fun getGameSpeedPercent(context: Context): Int {
+        val key = currentGameActivity()?.currentUiScaleGameKey() ?: lastGameKey
+        return GameModifierBridge.getGameSpeedPercent(context, key)
+    }
+
+    fun setGameSpeedPercent(context: Context, pct: Int): Int {
+        val clamped = GameModifierBridge.clampGameSpeed(pct)
+        val act = currentGameActivity()
+        val key = act?.currentUiScaleGameKey() ?: lastGameKey
+        GameModifierBridge.setGameSpeedPercent(context, key, clamped)
+        act?.refreshSpeedBadgeFromDualScreen(clamped)
+        notifyCompanionStateChanged()
+        return clamped
+    }
+
+    fun isLegacySystem3(): Boolean = currentGameActivity()?.isLegacySystem3GameCached() == true
+
+    fun isFloatingButtonVisible(): Boolean = currentGameActivity()?.isFloatingModifierButtonVisible() == true
+
+    fun setFloatingButtonVisible(visible: Boolean) {
+        currentGameActivity()?.setFloatingModifierButtonVisible(visible)
+        notifyCompanionStateChanged()
+    }
+
+    fun openClassicModifierMenu() {
+        currentGameActivity()?.openClassicModifierMenuFromDualScreen()
+    }
+
+    fun isPerfHudVisible(): Boolean {
+        val act = currentGameActivity() ?: return false
+        return DeveloperConfig.load(act).showPerfHud
+    }
+
+    fun togglePrimaryPerfHud(context: Context): Boolean {
+        val current = DeveloperConfig.load(context)
+        val nextShow = !current.showPerfHud
+        DeveloperConfig.save(context, current.copy(showPerfHud = nextShow))
+        currentGameActivity()?.refreshDeveloperHudFromDualScreen()
+        notifyCompanionStateChanged()
+        return nextShow
+    }
+
+    // ==================== 硬件与渲染性能遥测采样 ====================
+
+    fun sampleTelemetry(context: Context, isPreviewMode: Boolean): DualScreenTelemetrySnapshot {
+        val act = currentGameActivity()
+        val nativeCount = if (act != null) DeveloperDebugHud.readNativeRenderedFrameCount() else -1L
+        val nowNs = System.nanoTime()
+        if (nativeCount >= 0L) {
+            if (!usingNativeFrameCounter) {
+                usingNativeFrameCounter = true
+                lastFrameCount = nativeCount
+                lastFrameSampleNs = nowNs
+                lastMeasuredFps = 0.0
+                lastMeasuredFrameMs = 0.0
+            } else {
+                val elapsedNs = nowNs - lastFrameSampleNs
+                if (elapsedNs >= 250_000_000L) {
+                    val delta = (nativeCount - lastFrameCount).coerceAtLeast(0L)
+                    lastMeasuredFps = delta * 1_000_000_000.0 / elapsedNs.toDouble()
+                    lastMeasuredFrameMs = if (delta > 0L) (elapsedNs / 1_000_000.0) / delta.toDouble() else 0.0
+                    lastFrameCount = nativeCount
+                    lastFrameSampleNs = nowNs
+                }
+            }
+        } else if (isPreviewMode) {
+            // 预览模式给出平滑演示值，便于单屏直观查看折线图
+            val phase = (SystemClock.uptimeMillis() % 6000L) / 6000.0 * Math.PI * 2.0
+            lastMeasuredFps = 59.4 + kotlin.math.sin(phase) * 0.6
+            lastMeasuredFrameMs = 1000.0 / lastMeasuredFps
+            usingNativeFrameCounter = false
+        }
+
+        val nativeMb = Debug.getNativeHeapAllocatedSize() / (1024.0 * 1024.0)
+        val rt = Runtime.getRuntime()
+        val jvmMb = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0)
+
+        var availRamMb = 0L
+        var totalRamMb = 0L
+        try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            if (am != null) {
+                val mi = ActivityManager.MemoryInfo()
+                am.getMemoryInfo(mi)
+                availRamMb = mi.availMem / (1024L * 1024L)
+                totalRamMb = mi.totalMem / (1024L * 1024L)
+            }
+        } catch (_: Throwable) {
+        }
+
+        var batteryPct = -1
+        var charging = false
+        var tempC = 0f
+        var currentMa: Int? = null
+        try {
+            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            if (intent != null) {
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+                if (level >= 0) batteryPct = (level * 100) / scale
+                val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    status == BatteryManager.BATTERY_STATUS_FULL
+                val rawTemp = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+                if (rawTemp > 0) tempC = rawTemp / 10f
+            }
+            val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            val uA = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: Int.MIN_VALUE
+            if (uA != Int.MIN_VALUE && uA != 0) {
+                currentMa = if (kotlin.math.abs(uA) > 10_000) uA / 1000 else uA
+            }
+        } catch (_: Throwable) {
+        }
+
+        val (cpuMaxMhz, cpuAvgMhz, cpuCores) = readCpuFrequenciesMhz()
+
+        val (sw, sh) = resolveSurfaceDimensions()
+        val primaryRes = if (act != null) "${sw.toInt()}×${sh.toInt()}" else "Preview"
+        val secondaryDesc = DualScreenDisplayDetector.listDisplays(context)
+            .firstOrNull { it.displayId == activeSecondaryDisplayId }
+            ?.shortSummary()
+            ?: if (isPreviewMode) "Single-Screen Preview" else "Display #$activeSecondaryDisplayId"
+
+        return DualScreenTelemetrySnapshot(
+            fps = lastMeasuredFps,
+            frameMs = lastMeasuredFrameMs,
+            usingNativeFps = usingNativeFrameCounter,
+            engineLabel = act?.currentEngineLabel() ?: lastEngineLabel,
+            gameSpeedPct = getGameSpeedPercent(context),
+            nativeHeapMb = nativeMb,
+            jvmHeapMb = jvmMb,
+            sysAvailRamMb = availRamMb,
+            sysTotalRamMb = totalRamMb,
+            batteryPct = batteryPct,
+            batteryCharging = charging,
+            batteryTempC = tempC,
+            batteryCurrentMa = currentMa,
+            cpuMaxMhz = cpuMaxMhz,
+            cpuAvgMhz = cpuAvgMhz,
+            cpuCoresOnline = cpuCores,
+            primaryResolution = primaryRes,
+            secondaryDisplaySummary = secondaryDesc,
+            isPreviewMode = isPreviewMode
+        )
+    }
+
+    private fun readCpuFrequenciesMhz(): Triple<Int, Int, Int> {
+        var maxKhz = 0
+        var sumKhz = 0L
+        var count = 0
+        val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        for (cpu in 0 until cores) {
+            val file = File("/sys/devices/system/cpu/cpu$cpu/cpufreq/scaling_cur_freq")
+            if (!file.canRead()) continue
+            val khz = try {
+                file.readText().trim().toIntOrNull() ?: 0
+            } catch (_: Throwable) {
+                0
+            }
+            if (khz > 0) {
+                if (khz > maxKhz) maxKhz = khz
+                sumKhz += khz
+                count++
+            }
+        }
+        return if (count > 0) {
+            Triple(maxKhz / 1000, (sumKhz / count / 1000L).toInt(), cores)
+        } else {
+            Triple(0, 0, cores)
+        }
+    }
+}
+
+/**
+ * 挂载于 XSystem4Activity 的双屏生命周期控制器：
+ * - 监听 DisplayManager 副屏连接/断开事件（热插拔支持 RP Dual Screen Add-on & RP Duo）
+ * - 按配置自动通过 ActivityOptions.setLaunchDisplayId 或 Presentation 在副屏拉起伴侣控制台
+ */
+internal class DualScreenHostController(private val activity: XSystem4Activity) {
+    private val displayManager = activity.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var presentation: DualScreenPresentation? = null
+    private var launchedActivityDisplayId: Int = Display.INVALID_DISPLAY
+    private var registeredListener = false
+    private var resumed = false
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {
+            mainHandler.postDelayed({ syncSecondaryScreen() }, 180L)
+        }
+
+        override fun onDisplayRemoved(displayId: Int) {
+            mainHandler.post {
+                if (presentation?.display?.displayId == displayId || launchedActivityDisplayId == displayId) {
+                    dismissSecondaryScreen()
+                }
+                syncSecondaryScreen()
+            }
+        }
+
+        override fun onDisplayChanged(displayId: Int) {
+            mainHandler.post { syncSecondaryScreen() }
+        }
+    }
+
+    fun onActivityCreate() {
+        DualScreenSessionBridge.attachGameActivity(activity)
+        registerDisplayListener()
+    }
+
+    fun onActivityResume() {
+        resumed = true
+        DualScreenSessionBridge.attachGameActivity(activity)
+        registerDisplayListener()
+        mainHandler.postDelayed({ syncSecondaryScreen() }, 160L)
+    }
+
+    fun onActivityPause() {
+        resumed = false
+        // 当玩家切到多任务或退出桌面时关闭 Presentation，避免残留占用副屏
+        dismissPresentationOnly()
+    }
+
+    fun onActivityDestroy() {
+        resumed = false
+        unregisterDisplayListener()
+        dismissSecondaryScreen()
+        DualScreenSessionBridge.detachGameActivity(activity)
+    }
+
+    fun syncSecondaryScreen() {
+        if (!resumed || activity.isFinishing || activity.isDestroyed) return
+        val cfg = DualScreenConfig.load(activity)
+        if (!cfg.enabled) {
+            dismissSecondaryScreen()
+            return
+        }
+
+        val hostDisplayId = DualScreenDisplayDetector.getCurrentDisplayId(activity)
+        val secondary = DualScreenDisplayDetector.findSecondaryDisplay(activity, excludeDisplayId = hostDisplayId)
+        if (secondary == null) {
+            dismissSecondaryScreen()
+            return
+        }
+
+        if (cfg.displayMode == DualScreenConfig.MODE_PRESENTATION) {
+            closeCompanionActivityIfAny()
+            showPresentation(secondary)
+        } else {
+            dismissPresentationOnly()
+            if (!launchCompanionActivity(secondary)) {
+                // 若受限 ROM 无法通过 setLaunchDisplayId 启动独立 Activity，自动降级为 Presentation
+                showPresentation(secondary)
+            }
+        }
+    }
+
+    private fun launchCompanionActivity(secondary: Display): Boolean {
+        if (launchedActivityDisplayId == secondary.displayId && DualScreenSessionBridge.isCompanionActive()) {
+            return true
+        }
+        return try {
+            val intent = Intent(activity, DualScreenCompanionActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+                putExtra(DualScreenCompanionActivity.EXTRA_TARGET_DISPLAY_ID, secondary.displayId)
+                putExtra(DualScreenCompanionActivity.EXTRA_PREVIEW_MODE, false)
+            }
+            val opts = ActivityOptions.makeBasic()
+                .setLaunchDisplayId(secondary.displayId)
+                .toBundle()
+            activity.startActivity(intent, opts)
+            launchedActivityDisplayId = secondary.displayId
+            true
+        } catch (t: Throwable) {
+            Log.w("DualScreenHost", "setLaunchDisplayId failed on display ${secondary.displayId}, falling back to Presentation", t)
+            launchedActivityDisplayId = Display.INVALID_DISPLAY
+            false
+        }
+    }
+
+    private fun showPresentation(secondary: Display) {
+        val current = presentation
+        if (current != null && current.isShowing && current.display.displayId == secondary.displayId) {
+            return
+        }
+        dismissPresentationOnly()
+        try {
+            val p = DualScreenPresentation(activity, secondary)
+            p.show()
+            presentation = p
+        } catch (t: Throwable) {
+            Log.w("DualScreenHost", "Presentation show failed on display ${secondary.displayId}", t)
+            presentation = null
+        }
+    }
+
+    private fun dismissPresentationOnly() {
+        val p = presentation
+        presentation = null
+        if (p != null) {
+            try {
+                if (p.isShowing) p.dismiss()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun closeCompanionActivityIfAny() {
+        if (launchedActivityDisplayId != Display.INVALID_DISPLAY) {
+            launchedActivityDisplayId = Display.INVALID_DISPLAY
+            DualScreenSessionBridge.closeCompanionUi()
+        }
+    }
+
+    private fun dismissSecondaryScreen() {
+        dismissPresentationOnly()
+        closeCompanionActivityIfAny()
+    }
+
+    private fun registerDisplayListener() {
+        if (registeredListener || displayManager == null) return
+        try {
+            displayManager.registerDisplayListener(displayListener, mainHandler)
+            registeredListener = true
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterDisplayListener() {
+        if (!registeredListener || displayManager == null) return
+        try {
+            displayManager.unregisterDisplayListener(displayListener)
+        } catch (_: Throwable) {
+        }
+        registeredListener = false
+    }
+}

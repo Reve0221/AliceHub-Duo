@@ -132,6 +132,8 @@ class SettingsActivity : ThemedActivity() {
             .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_touch_guide, accent))
         findViewById<ImageView>(R.id.icon_settings_gamepad)
             .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_gamepad, accent))
+        findViewById<ImageView>(R.id.icon_settings_dual_screen)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_touch_guide, accent))
         findViewById<ImageView>(R.id.icon_settings_clear_cache)
             .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_clear_cache, accent))
         findViewById<ImageView>(R.id.icon_settings_storage)
@@ -196,6 +198,13 @@ class SettingsActivity : ThemedActivity() {
         }
         findViewById<View>(R.id.row_settings_gamepad).setOnClickListener {
             startActivity(Intent(this, GamepadSettingsActivity::class.java))
+        }
+        findViewById<View>(R.id.row_settings_dual_screen).setOnClickListener {
+            DualScreenSettingsDialog.show(
+                activity = this,
+                onConfigChanged = { refreshDualScreenLabel() },
+                onTrackDialog = { trackDialog(it) }
+            )
         }
         findViewById<View>(R.id.row_settings_clear_cache).setOnClickListener {
             onClearCacheClicked()
@@ -304,6 +313,11 @@ class SettingsActivity : ThemedActivity() {
             else -> getString(R.string.webdav_status_manual)
         }
         findViewById<TextView>(R.id.value_settings_webdav)?.text = label
+    }
+
+    private fun refreshDualScreenLabel() {
+        findViewById<TextView>(R.id.value_settings_dual_screen)?.text =
+            DualScreenSettingsDialog.summaryLabel(this)
     }
 
     private fun startDirectPathLinkFlow() {
@@ -487,6 +501,7 @@ class SettingsActivity : ThemedActivity() {
         refreshStorageLabel()
         refreshLinkedPathsLabel()
         refreshWebDavLabel()
+        refreshDualScreenLabel()
         findViewById<Switch>(R.id.switch_updates).isChecked = AppSettings.isUpdateCheckEnabled(this)
         refreshUpdateNowLabel()
         val concurrencyLabel = downloadConcurrencyLabel(AppSettings.getDownloadConcurrency(this))

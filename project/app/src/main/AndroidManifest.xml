@@ -215,6 +215,19 @@
             android:exported="false">
         </activity>
 
+        <activity
+            android:name="io.github.kichikuou.xsystem4.DualScreenCompanionActivity"
+            android:label="@string/settings_dual_screen"
+            android:process=":game"
+            android:taskAffinity=":dual_companion"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
+            android:resizeableActivity="true"
+            android:hardwareAccelerated="true"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+            android:configChanges="density|fontScale|layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:exported="false" />
+
         <service
             android:name="io.github.kichikuou.xsystem4.InstallForegroundService"
             android:foregroundServiceType="dataSync"
