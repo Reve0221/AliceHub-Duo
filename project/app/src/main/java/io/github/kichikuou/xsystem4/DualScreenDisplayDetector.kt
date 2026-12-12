@@ -123,7 +123,7 @@ object DualScreenDisplayDetector {
      * 4. 其次选择其余有效物理副屏（覆盖 RP Duo 等定制 ROM 上未设置 FLAG_PRESENTATION 的内置 displayId=2 下屏）
      * 5. 若游戏运行在副屏上，则允许选择主屏 (DEFAULT_DISPLAY) 作为伴侣屏幕
      */
-    internal fun pickBestSecondaryDisplay(
+    fun pickBestSecondaryDisplay(
         displays: List<DisplayDescriptor>,
         excludeDisplayId: Int,
         presentationCategoryIds: Set<Int> = emptySet()

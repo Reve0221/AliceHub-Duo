@@ -1,0 +1,201 @@
+package io.github.kichikuou.xsystem4;
+
+import android.content.Context;
+import android.content.Intent;
+import android.view.Display;
+
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.android.controller.ActivityController;
+import org.robolectric.annotation.Config;
+import org.robolectric.annotation.ConscryptMode;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 34)
+@ConscryptMode(ConscryptMode.Mode.OFF)
+public class DualScreenSupportTest {
+
+    @Test
+    public void displayDetectorPicksRetroidPocketDuoBottomScreen() {
+        DisplayDescriptor top = new DisplayDescriptor(
+                Display.DEFAULT_DISPLAY,
+                "Built-in Screen",
+                1920,
+                1080,
+                120f,
+                Display.FLAG_SECURE,
+                Display.STATE_ON,
+                true
+        );
+        DisplayDescriptor rpDuoBottom = new DisplayDescriptor(
+                2,
+                "Secondary AMOLED",
+                1240,
+                1080,
+                120f,
+                0,
+                Display.STATE_ON,
+                true
+        );
+        DisplayDescriptor scrcpyVirtual = new DisplayDescriptor(
+                5,
+                "scrcpy VirtualDisplay",
+                1920,
+                1080,
+                60f,
+                Display.FLAG_PRIVATE,
+                Display.STATE_ON,
+                true
+        );
+
+        DisplayDescriptor picked = DualScreenDisplayDetector.INSTANCE.pickBestSecondaryDisplay(
+                Arrays.asList(top, scrcpyVirtual, rpDuoBottom),
+                Display.DEFAULT_DISPLAY,
+                Collections.<Integer>emptySet()
+        );
+        assertNotNull(picked);
+        assertEquals(2, picked.getDisplayId());
+    }
+
+    @Test
+    public void displayDetectorSupportsScreenSwapWhenGameRunsOnBottomDisplay() {
+        DisplayDescriptor top = new DisplayDescriptor(
+                Display.DEFAULT_DISPLAY,
+                "Built-in Top",
+                1920,
+                1080,
+                120f,
+                0,
+                Display.STATE_ON,
+                true
+        );
+        DisplayDescriptor bottom = new DisplayDescriptor(
+                2,
+                "Built-in Bottom",
+                1240,
+                1080,
+                120f,
+                Display.FLAG_PRESENTATION,
+                Display.STATE_ON,
+                true
+        );
+
+        DisplayDescriptor picked = DualScreenDisplayDetector.INSTANCE.pickBestSecondaryDisplay(
+                Arrays.asList(top, bottom),
+                2,
+                Collections.singleton(2)
+        );
+        assertNotNull(picked);
+        assertEquals(Display.DEFAULT_DISPLAY, picked.getDisplayId());
+    }
+
+    @Test
+    public void displayDetectorIgnoresOffAndPrivateVirtualDisplays() {
+        DisplayDescriptor top = new DisplayDescriptor(0, "Built-in", 1920, 1080, 60f, 0, Display.STATE_ON, true);
+        DisplayDescriptor offSub = new DisplayDescriptor(2, "Sub", 1240, 1080, 60f, Display.FLAG_PRESENTATION, Display.STATE_OFF, true);
+        DisplayDescriptor priv = new DisplayDescriptor(3, "Overlay", 1280, 720, 60f, Display.FLAG_PRIVATE, Display.STATE_ON, true);
+
+        DisplayDescriptor picked = DualScreenDisplayDetector.INSTANCE.pickBestSecondaryDisplay(
+                Arrays.asList(top, offSub, priv),
+                0,
+                Collections.singleton(2)
+        );
+        assertNull(picked);
+    }
+
+    @Test
+    public void configPersistsAndClampsSensitivityAndGuideState() {
+        Context ctx = RuntimeEnvironment.getApplication();
+        DualScreenSettings saved = DualScreenConfig.INSTANCE.save(
+                ctx,
+                new DualScreenSettings(
+                        true,
+                        DualScreenConfig.MODE_PRESENTATION,
+                        false,
+                        DualScreenConfig.TOUCHPAD_ABSOLUTE,
+                        999,
+                        false,
+                        DualScreenConfig.TAB_GUIDE,
+                        DualScreenConfig.SEARCH_MOEGIRL,
+                        true
+                )
+        );
+        assertEquals(DualScreenConfig.MAX_SENSITIVITY_PCT, saved.getTouchpadSensitivityPct());
+
+        DualScreenSettings reloaded = DualScreenConfig.INSTANCE.load(ctx);
+        assertEquals(DualScreenConfig.MODE_PRESENTATION, reloaded.getDisplayMode());
+        assertFalse(reloaded.getAutoHideFloatingButton());
+        assertEquals(DualScreenConfig.TOUCHPAD_ABSOLUTE, reloaded.getTouchpadMode());
+        assertEquals(DualScreenConfig.MAX_SENSITIVITY_PCT, reloaded.getTouchpadSensitivityPct());
+        assertEquals(DualScreenConfig.TAB_GUIDE, reloaded.getDefaultTab());
+        assertEquals(DualScreenConfig.SEARCH_MOEGIRL, reloaded.getGuideSearchEngine());
+
+        DualScreenConfig.INSTANCE.setLastGuideUrl(ctx, "Rance10", "https://alicesoft.fandom.com/wiki/Rance_X");
+        assertEquals(
+                "https://alicesoft.fandom.com/wiki/Rance_X",
+                DualScreenConfig.INSTANCE.getLastGuideUrl(ctx, "Rance10")
+        );
+
+        List<DualScreenBookmark> bms = DualScreenConfig.INSTANCE.addBookmark(ctx, "Rance10", "兰斯10攻略", "https://example.com/r10");
+        assertEquals(1, bms.size());
+        List<DualScreenBookmark> deduped = DualScreenConfig.INSTANCE.addBookmark(ctx, "Rance10", "兰斯10攻略2", "https://example.com/r10");
+        assertEquals(1, deduped.size());
+        assertEquals("兰斯10攻略2", deduped.get(0).getTitle());
+        List<DualScreenBookmark> afterRemove = DualScreenConfig.INSTANCE.removeBookmark(ctx, "Rance10", "https://example.com/r10");
+        assertTrue(afterRemove.isEmpty());
+    }
+
+    @Test
+    public void addressBarResolvesUrlsAndKeywords() {
+        assertEquals(
+                "https://alice.000.moe",
+                DualScreenConfig.INSTANCE.resolveAddressBarInput("alice.000.moe", DualScreenConfig.SEARCH_BING)
+        );
+        assertEquals(
+                "https://example.com/guide",
+                DualScreenConfig.INSTANCE.resolveAddressBarInput("https://example.com/guide", DualScreenConfig.SEARCH_BING)
+        );
+        String searchUrl = DualScreenConfig.INSTANCE.resolveAddressBarInput("战国兰斯 攻略", DualScreenConfig.SEARCH_BING);
+        assertTrue(searchUrl.startsWith("https://www.bing.com/search?q="));
+    }
+
+    @Test
+    public void companionActivityLaunchesInPreviewModeWithoutCrashing() {
+        Context ctx = RuntimeEnvironment.getApplication();
+        DualScreenConfig.INSTANCE.save(
+                ctx,
+                new DualScreenSettings(
+                        true,
+                        DualScreenConfig.MODE_AUTO_ACTIVITY,
+                        true,
+                        DualScreenConfig.TOUCHPAD_RELATIVE,
+                        DualScreenConfig.DEFAULT_SENSITIVITY_PCT,
+                        true,
+                        DualScreenConfig.TAB_TOUCHPAD,
+                        DualScreenConfig.SEARCH_BING,
+                        true
+                )
+        );
+        Intent intent = new Intent(ctx, DualScreenCompanionActivity.class);
+        intent.putExtra(DualScreenCompanionActivity.EXTRA_PREVIEW_MODE, true);
+        ActivityController<DualScreenCompanionActivity> controller =
+                Robolectric.buildActivity(DualScreenCompanionActivity.class, intent)
+                        .create()
+                        .resume();
+        assertNotNull(controller.get());
+        controller.pause().destroy();
+    }
+}
