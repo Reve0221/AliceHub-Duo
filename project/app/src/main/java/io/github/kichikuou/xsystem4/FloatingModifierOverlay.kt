@@ -765,6 +765,29 @@ class FloatingModifierOverlay(private val activity: Activity) {
         val sbPct = GameModifierBridge.getScrollbarScalePercent(activity, uiScaleGameKey)
 
         val menuEntries = mutableListOf<Pair<String, () -> Unit>>()
+        if (xsAct != null) {
+            val curDispId = DualScreenDisplayDetector.getCurrentDisplayId(activity)
+            val secondary = DualScreenDisplayDetector.findSecondaryDisplay(
+                activity,
+                excludeDisplayId = curDispId
+            )
+            val onSecondaryScreen = curDispId != android.view.Display.DEFAULT_DISPLAY
+            if (onSecondaryScreen || secondary != null) {
+                val swapLabel = if (onSecondaryScreen) {
+                    tr("⇅ 切回上屏（将游戏移回主屏）", "⇅ 上画面へ戻す（メイン画面）", "⇅ Swap Back to Top Screen")
+                } else {
+                    tr("⇅ 切换上下屏（将游戏移到下屏）", "⇅ 上下画面を入れ替え", "⇅ Swap Game to Bottom Screen")
+                }
+                menuEntries.add(swapLabel to { DualScreenSessionBridge.swapScreens() })
+                if (secondary != null && !DualScreenSessionBridge.isCompanionActive()) {
+                    menuEntries.add(
+                        tr("打开双屏控制台", "サブ画面コンソールを開く", "Open Dual-Screen Console") to {
+                            DualScreenSessionBridge.reopenCompanionByUser()
+                        }
+                    )
+                }
+            }
+        }
         if (!isLegacySystem3) {
             menuEntries.add(
                 tr("游戏倍速 · $speedLabel…", "ゲーム速度 · $speedLabel…", "Game Speed · $speedLabel…") to { showGameSpeedDialog() }
@@ -1000,26 +1023,6 @@ class FloatingModifierOverlay(private val activity: Activity) {
                     tr("卡牌与角色…", "カード・キャラ…", "Cards & Chars…") to { showEditCardsDialog() }
                 )
             )
-        }
-        if (xsAct != null) {
-            val secondary = DualScreenDisplayDetector.findSecondaryDisplay(
-                activity,
-                excludeDisplayId = DualScreenDisplayDetector.getCurrentDisplayId(activity)
-            )
-            if (secondary != null) {
-                menuEntries.add(
-                    tr("⇅ 切换上下屏（移动游戏画面）", "⇅ 上下画面を入れ替え", "⇅ Swap Top / Bottom Screen") to {
-                        DualScreenSessionBridge.swapScreens()
-                    }
-                )
-                if (!DualScreenSessionBridge.isCompanionActive()) {
-                    menuEntries.add(
-                        tr("打开双屏下屏控制台", "サブ画面コンソールを開く", "Open Bottom Screen Console") to {
-                            DualScreenSessionBridge.reopenCompanionByUser()
-                        }
-                    )
-                }
-            }
         }
         menuEntries.add(
             tr("快速重启游戏…", "ゲームをリスタート…", "Quick Restart Game…") to {

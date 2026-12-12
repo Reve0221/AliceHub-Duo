@@ -284,4 +284,20 @@ public class DualScreenSupportTest {
         DualScreenSessionBridge.INSTANCE.reopenCompanionByUser();
         assertFalse(DualScreenSessionBridge.INSTANCE.getUserDismissedInCurrentSession());
     }
+
+    @Test
+    public void presentationCapabilityRejectsDefaultDisplayAndAcceptsSecondaryPresentation() {
+        DisplayDescriptor mainTop = new DisplayDescriptor(
+                Display.DEFAULT_DISPLAY, "内置屏幕", 1920, 1080, 60f, 0, Display.STATE_ON, true
+        );
+        DisplayDescriptor rpDuoBottom = new DisplayDescriptor(
+                2, "内置屏幕#2", 1280, 960, 60f, Display.FLAG_PRESENTATION, Display.STATE_ON, true
+        );
+        DisplayDescriptor rpDuoBottomNoFlag = new DisplayDescriptor(
+                2, "内置屏幕#2", 1280, 960, 60f, 0, Display.STATE_ON, true
+        );
+        assertFalse(DualScreenDisplayDetector.INSTANCE.canHostPresentation(mainTop));
+        assertTrue(DualScreenDisplayDetector.INSTANCE.canHostPresentation(rpDuoBottom));
+        assertFalse(DualScreenDisplayDetector.INSTANCE.canHostPresentation(rpDuoBottomNoFlag));
+    }
 }

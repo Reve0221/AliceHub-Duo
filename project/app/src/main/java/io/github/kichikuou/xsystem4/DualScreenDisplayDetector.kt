@@ -116,6 +116,19 @@ object DualScreenDisplayDetector {
     }
 
     /**
+     * Android WindowManagerService 禁止在 DEFAULT_DISPLAY (#0) 或未标记 FLAG_PRESENTATION 的屏幕上
+     * 创建 Presentation 窗口（会抛出 WindowManager$InvalidDisplayException）。
+     * 当游戏切到下屏 (#2)、伴侣控制台需要放到上屏 (#0) 时，必须自动改用独立 Companion Activity。
+     */
+    fun supportsPresentation(display: Display): Boolean {
+        return canHostPresentation(toDescriptor(display))
+    }
+
+    fun canHostPresentation(desc: DisplayDescriptor): Boolean {
+        return !desc.isDefault && desc.isValid && desc.state != Display.STATE_OFF && desc.isPresentation
+    }
+
+    /**
      * 纯函数副屏选择策略（便于单元测试）：
      * 1. 排除当前游戏所在屏幕（支持用户在 RP Duo 上执行 Screen Swap 后自动跟随到空闲屏）
      * 2. 排除无效、关闭、纯私有虚拟录屏等不可交互屏幕

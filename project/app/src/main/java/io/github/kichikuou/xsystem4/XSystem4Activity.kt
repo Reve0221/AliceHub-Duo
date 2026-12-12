@@ -826,9 +826,8 @@ class XSystem4Activity : SDLActivity() {
     internal fun swapScreensFromDualScreen(): Boolean {
         if (isFinishing || isDestroyed) return false
         val currentDisplayId = DualScreenDisplayDetector.getCurrentDisplayId(this)
-        val targetDisplay = DualScreenDisplayDetector.findSecondaryDisplay(this, excludeDisplayId = currentDisplayId)
-            ?: return false
-        val targetDisplayId = targetDisplay.displayId
+        val targetDisplayId = DualScreenDisplayDetector.findSecondaryDisplay(this, excludeDisplayId = currentDisplayId)?.displayId
+            ?: if (currentDisplayId != Display.DEFAULT_DISPLAY) Display.DEFAULT_DISPLAY else return false
 
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
@@ -837,33 +836,36 @@ class XSystem4Activity : SDLActivity() {
                 it.copy(preferGameOnSecondaryDisplay = targetDisplayId != Display.DEFAULT_DISPLAY)
             }
             dualScreenController?.prepareForScreenSwap()
-            try {
-                val swapIntent = Intent(this, XSystem4Activity::class.java).apply {
-                    addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP
-                    )
-                    putExtra(EXTRA_DUAL_SCREEN_SWAP, true)
-                }
-                val opts = ActivityOptions.makeBasic()
-                    .setLaunchDisplayId(targetDisplayId)
-                    .toBundle()
-                startActivity(swapIntent, opts)
-            } catch (t: Throwable) {
-                Log.w("XSystem4Activity", "Screen swap to display $targetDisplayId failed", t)
-                Toast.makeText(
-                    this,
-                    GamepadBridge.tr(
+            window?.decorView?.postDelayed({
+                if (isFinishing || isDestroyed) return@postDelayed
+                try {
+                    val swapIntent = Intent(this, XSystem4Activity::class.java).apply {
+                        addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        )
+                        putExtra(EXTRA_DUAL_SCREEN_SWAP, true)
+                    }
+                    val opts = ActivityOptions.makeBasic()
+                        .setLaunchDisplayId(targetDisplayId)
+                        .toBundle()
+                    startActivity(swapIntent, opts)
+                } catch (t: Throwable) {
+                    Log.w("XSystem4Activity", "Screen swap to display $targetDisplayId failed", t)
+                    Toast.makeText(
                         this,
-                        "当前系统限制了运行中切屏，下次启动游戏将自动生效",
-                        "実行中の画面切替が制限されています。次回起動時に反映されます",
-                        "Live screen swap blocked by OS; preference saved for next launch"
-                    ),
-                    Toast.LENGTH_SHORT
-                ).show()
-                dualScreenController?.onScreenSwapArrived()
-            }
+                        GamepadBridge.tr(
+                            this,
+                            "当前系统限制了运行中切屏，下次启动游戏将自动生效",
+                            "実行中の画面切替が制限されています。次回起動時に反映されます",
+                            "Live screen swap blocked by OS; preference saved for next launch"
+                        ),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    dualScreenController?.onScreenSwapArrived()
+                }
+            }, 40L)
         }
         return true
     }

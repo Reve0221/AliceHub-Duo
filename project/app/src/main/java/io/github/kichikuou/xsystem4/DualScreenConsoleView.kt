@@ -38,6 +38,7 @@ internal class DualScreenConsoleView(
     private val engineBadge: TextView
     private val liveStatusChip: TextView
     private val topCtrlBtn: TextView
+    private val topSwapBtn: TextView
     private val contentHost: FrameLayout
 
     private val navItems = linkedMapOf<String, LinearLayout>()
@@ -165,11 +166,16 @@ internal class DualScreenConsoleView(
             setOnClickListener { DualScreenSessionBridge.captureScreenshot() }
         }
 
-        val topSwapBtn = DualScreenDeckPalette.makePillButton(
+        val onBottomNow = !isPreviewMode && DualScreenSessionBridge.isGameOnSecondaryDisplay()
+        topSwapBtn = DualScreenDeckPalette.makePillButton(
             context,
-            label = DualScreenDeckPalette.tr(context, "⇅切屏", "⇅切替", "⇅Swap"),
+            label = if (onBottomNow) {
+                DualScreenDeckPalette.tr(context, "⇅切回上屏", "⇅上画面へ", "⇅To Top")
+            } else {
+                DualScreenDeckPalette.tr(context, "⇅切下屏", "⇅下画面へ", "⇅Swap")
+            },
             accent = accentColor,
-            active = false,
+            active = onBottomNow,
             textSizeDp = 10.5f,
             padHDp = 7f,
             padVDp = 4f
@@ -429,6 +435,13 @@ internal class DualScreenConsoleView(
 
     private fun refreshTopQuickControls() {
         DualScreenDeckPalette.stylePill(topCtrlBtn, accentColor, DualScreenSessionBridge.isCtrlSkipLatched())
+        val onBottomNow = !isPreviewMode && DualScreenSessionBridge.isGameOnSecondaryDisplay()
+        topSwapBtn.text = if (onBottomNow) {
+            DualScreenDeckPalette.tr(context, "⇅切回上屏", "⇅上画面へ", "⇅To Top")
+        } else {
+            DualScreenDeckPalette.tr(context, "⇅切下屏", "⇅下画面へ", "⇅Swap")
+        }
+        DualScreenDeckPalette.stylePill(topSwapBtn, accentColor, onBottomNow)
         engineBadge.text = DualScreenSessionBridge.lastEngineLabel
         if (!isPreviewMode) {
             titleLabel.text = DualScreenSessionBridge.lastGameTitle

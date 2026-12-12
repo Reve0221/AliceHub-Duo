@@ -211,10 +211,17 @@ object DualScreenSessionBridge {
         companionCloser = null
         activeSecondaryDisplayId = Display.INVALID_DISPLAY
         if (closer != null) {
-            mainHandler.post {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
                 try {
                     closer.invoke()
                 } catch (_: Throwable) {
+                }
+            } else {
+                mainHandler.post {
+                    try {
+                        closer.invoke()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }
@@ -643,6 +650,7 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var presentation: DualScreenPresentation? = null
     private var launchedActivityDisplayId: Int = Display.INVALID_DISPLAY
+    private var lastActivityLaunchElapsedMs: Long = 0L
     private var registeredListener = false
     private var resumed = false
     private var swapInProgress = false
@@ -739,29 +747,49 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
             return
         }
 
-        // 当开启「游戏音频绑定主画面」时，强制优先使用 Presentation：
-        // 避免副屏创建独立同包名 Activity 导致 RP Duo 双屏音量助手把游戏音频错误划归到副屏音量。
-        val usePresentation = cfg.bindAudioToGameDisplay || cfg.displayMode == DualScreenConfig.MODE_PRESENTATION
-        if (usePresentation) {
+        // 当开启「游戏音频绑定主画面」时，在支持 Presentation 的副屏上优先使用 Presentation，
+        // 避免副屏创建独立同包名 Activity 导致 RP Duo 双屏音量助手把游戏音频错误划归到副屏音量；
+        // 若当前需要把伴侣控制台放到 DEFAULT_DISPLAY (#0，如切屏后游戏在下屏 #2)，
+        // Android 禁止在 #0 上使用 Presentation（会抛 InvalidDisplayException），此时自动切到非抢焦点 Companion Activity。
+        val canUsePresentation = DualScreenDisplayDetector.supportsPresentation(secondary)
+        val wantPresentation = cfg.bindAudioToGameDisplay || cfg.displayMode == DualScreenConfig.MODE_PRESENTATION
+        if (wantPresentation && canUsePresentation) {
             closeCompanionActivityIfAny()
-            showPresentation(secondary)
+            if (!showPresentation(secondary)) {
+                launchCompanionActivityWithAudioRebind(secondary)
+            }
         } else {
             dismissPresentationOnly()
-            if (!launchCompanionActivity(secondary)) {
+            if (!launchCompanionActivityWithAudioRebind(secondary) && canUsePresentation) {
                 // 若受限 ROM 无法通过 setLaunchDisplayId 启动独立 Activity，自动降级为 Presentation
                 showPresentation(secondary)
-            } else {
-                // 延迟确保主画面重新保持音频与窗口焦点
-                mainHandler.postDelayed({
-                    activity.rebindGameAudioToCurrentDisplay()
-                }, 180L)
             }
         }
     }
 
+    private fun launchCompanionActivityWithAudioRebind(secondary: Display): Boolean {
+        val ok = launchCompanionActivity(secondary)
+        if (ok) {
+            // 延迟确保主画面重新保持音频与窗口焦点（即使伴侣面板运行在 #0 上）
+            mainHandler.postDelayed({
+                activity.rebindGameAudioToCurrentDisplay()
+            }, 180L)
+            mainHandler.postDelayed({
+                activity.rebindGameAudioToCurrentDisplay()
+            }, 460L)
+        }
+        return ok
+    }
+
     private fun launchCompanionActivity(secondary: Display): Boolean {
-        if (launchedActivityDisplayId == secondary.displayId && DualScreenSessionBridge.isCompanionActive()) {
+        val now = SystemClock.elapsedRealtime()
+        if (launchedActivityDisplayId == secondary.displayId &&
+            (DualScreenSessionBridge.isCompanionActive() || (now - lastActivityLaunchElapsedMs) < 1200L)
+        ) {
             return true
+        }
+        if (launchedActivityDisplayId != Display.INVALID_DISPLAY && launchedActivityDisplayId != secondary.displayId) {
+            closeCompanionActivityIfAny()
         }
         return try {
             val intent = Intent(activity, DualScreenCompanionActivity::class.java).apply {
@@ -774,27 +802,30 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
                 .toBundle()
             activity.startActivity(intent, opts)
             launchedActivityDisplayId = secondary.displayId
+            lastActivityLaunchElapsedMs = now
             true
         } catch (t: Throwable) {
-            Log.w("DualScreenHost", "setLaunchDisplayId failed on display ${secondary.displayId}, falling back to Presentation", t)
+            Log.w("DualScreenHost", "setLaunchDisplayId failed on display ${secondary.displayId}", t)
             launchedActivityDisplayId = Display.INVALID_DISPLAY
             false
         }
     }
 
-    private fun showPresentation(secondary: Display) {
+    private fun showPresentation(secondary: Display): Boolean {
         val current = presentation
         if (current != null && current.isShowing && current.display.displayId == secondary.displayId) {
-            return
+            return true
         }
         dismissPresentationOnly()
-        try {
+        return try {
             val p = DualScreenPresentation(activity, secondary)
             p.show()
             presentation = p
+            true
         } catch (t: Throwable) {
             Log.w("DualScreenHost", "Presentation show failed on display ${secondary.displayId}", t)
             presentation = null
+            false
         }
     }
 
@@ -812,6 +843,7 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
     private fun closeCompanionActivityIfAny() {
         if (launchedActivityDisplayId != Display.INVALID_DISPLAY) {
             launchedActivityDisplayId = Display.INVALID_DISPLAY
+            lastActivityLaunchElapsedMs = 0L
             DualScreenSessionBridge.closeCompanionUi()
         }
     }

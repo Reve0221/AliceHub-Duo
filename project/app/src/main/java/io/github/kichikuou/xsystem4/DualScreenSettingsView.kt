@@ -28,6 +28,7 @@ internal class DualScreenSettingsView(
 
     private var cfg: DualScreenSettings = DualScreenConfig.load(context)
     private val displayStatusText: TextView
+    private val swapBtn: TextView
     private val modeBadge: TextView
     private val sensLabel: TextView
     private val sensSeek: SeekBar
@@ -80,7 +81,7 @@ internal class DualScreenSettingsView(
             }
         }
         hwCard.addView(displayStatusText)
-        val swapBtn = DualScreenDeckPalette.makePillButton(
+        swapBtn = DualScreenDeckPalette.makePillButton(
             context,
             label = tr("⇅ 立即切换上下屏（不中断游戏）", "⇅ 上下画面を入れ替え", "⇅ Swap Top / Bottom Screen"),
             accent = accentColor,
@@ -423,6 +424,11 @@ internal class DualScreenSettingsView(
             tr("上屏 (#$gameDispId)", "上画面 (#$gameDispId)", "Top (#$gameDispId)")
         } else {
             tr("下屏 (#$gameDispId)", "下画面 (#$gameDispId)", "Bottom (#$gameDispId)")
+        }
+        swapBtn.text = if (gameDispId != android.view.Display.DEFAULT_DISPLAY) {
+            tr("⇅ 立即切回上屏（恢复默认主屏）", "⇅ 上画面へ戻す（デフォルト）", "⇅ Swap Back to Top Screen")
+        } else {
+            tr("⇅ 立即切到下屏（上下屏互换）", "⇅ 下画面へ移動（上下入替）", "⇅ Swap Game to Bottom Screen")
         }
         val audioTag = if (cfg.bindAudioToGameDisplay) {
             tr("音频已绑定主画面", "音声=主画面固定", "Audio -> Game Display")
