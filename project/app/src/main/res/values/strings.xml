@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name" translatable="false">AliceHub</string>
+    <string name="app_name" translatable="false">AliceHub Duo</string>
     <string name="action_search">Search</string>
     <string name="search_games_hint">Search games</string>
     <string name="search_close">Clear or close search</string>

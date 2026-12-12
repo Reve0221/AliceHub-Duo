@@ -219,7 +219,7 @@
             android:name="io.github.kichikuou.xsystem4.DualScreenCompanionActivity"
             android:label="@string/settings_dual_screen"
             android:process=":game"
-            android:taskAffinity=":dual_companion"
+            android:taskAffinity="${applicationId}.dual_companion"
             android:launchMode="singleTask"
             android:excludeFromRecents="true"
             android:resizeableActivity="true"
