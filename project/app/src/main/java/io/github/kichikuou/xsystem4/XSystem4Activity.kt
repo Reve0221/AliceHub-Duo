@@ -221,6 +221,7 @@ class XSystem4Activity : SDLActivity() {
     private var aiTranslatorOverlay: FloatingTranslatorOverlay? = null
     private var dualScreenController: DualScreenHostController? = null
     private var dualScreenActiveNow: Boolean = false
+    private var dualScreenCursorActive: Boolean = false
     private var isActivityResumed = false
     private var ctrlOverlayContainer: FrameLayout? = null
     private var ctrlPill: TextView? = null
@@ -632,6 +633,7 @@ class XSystem4Activity : SDLActivity() {
     }
 
     internal fun updateDualScreenCursor(normX: Float, normY: Float, visible: Boolean) {
+        dualScreenCursorActive = visible
         if (isFinishing || isDestroyed) return
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
@@ -2258,7 +2260,11 @@ class XSystem4Activity : SDLActivity() {
                 return true
             }
             COMMAND_CURSOR_STATE -> {
-                virtualCursorView?.updateFromPackedParam((param as? Number)?.toInt() ?: 0)
+                val packed = (param as? Number)?.toInt() ?: 0
+                val vis = ((packed ushr 28) and 1) != 0
+                if (vis || !dualScreenCursorActive) {
+                    virtualCursorView?.updateFromPackedParam(packed)
+                }
                 return true
             }
             COMMAND_GAMEPAD_UI_EVENT -> {

@@ -70,6 +70,7 @@ data class DualScreenSettings(
                 DualScreenConfig.TAB_PERFORMANCE -> DualScreenConfig.TAB_PERFORMANCE
                 DualScreenConfig.TAB_MODIFIER -> DualScreenConfig.TAB_MODIFIER
                 DualScreenConfig.TAB_GUIDE -> DualScreenConfig.TAB_GUIDE
+                DualScreenConfig.TAB_SETTINGS -> DualScreenConfig.TAB_SETTINGS
                 else -> DualScreenConfig.TAB_TOUCHPAD
             }
             val engine = when (obj.optString("guideSearchEngine", DualScreenConfig.SEARCH_BING)) {
@@ -115,6 +116,7 @@ object DualScreenConfig {
     const val TAB_PERFORMANCE = "perf"
     const val TAB_MODIFIER = "modifier"
     const val TAB_GUIDE = "guide"
+    const val TAB_SETTINGS = "settings"
 
     const val SEARCH_BING = "bing"
     const val SEARCH_GOOGLE = "google"

@@ -3,6 +3,9 @@ package io.github.kichikuou.xsystem4;
 import android.content.Context;
 import android.content.Intent;
 import android.view.Display;
+import android.view.MotionEvent;
+
+import kotlin.Pair;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -189,6 +192,69 @@ public class DualScreenSupportTest {
                         true
                 )
         );
+        Intent intent = new Intent(ctx, DualScreenCompanionActivity.class);
+        intent.putExtra(DualScreenCompanionActivity.EXTRA_PREVIEW_MODE, true);
+        ActivityController<DualScreenCompanionActivity> controller =
+                Robolectric.buildActivity(DualScreenCompanionActivity.class, intent)
+                        .create()
+                        .resume();
+        assertNotNull(controller.get());
+        controller.pause().destroy();
+    }
+
+    @Test
+    public void mouseButtonMaskTransitionsMatchSdlAndroidMouseContract() {
+        int mask = 0;
+        Pair<Boolean, Integer> pressLeft = DualScreenSessionBridge.INSTANCE.computeNextMouseButtonMask(
+                mask, MotionEvent.BUTTON_PRIMARY, true);
+        assertTrue(pressLeft.getFirst());
+        mask = pressLeft.getSecond();
+        assertEquals(MotionEvent.BUTTON_PRIMARY, mask);
+
+        // 重复按下同一键不应重复触发
+        Pair<Boolean, Integer> dupLeft = DualScreenSessionBridge.INSTANCE.computeNextMouseButtonMask(
+                mask, MotionEvent.BUTTON_PRIMARY, true);
+        assertFalse(dupLeft.getFirst());
+
+        // 按住左键同时按下右键
+        Pair<Boolean, Integer> pressRight = DualScreenSessionBridge.INSTANCE.computeNextMouseButtonMask(
+                mask, MotionEvent.BUTTON_SECONDARY, true);
+        assertTrue(pressRight.getFirst());
+        mask = pressRight.getSecond();
+        assertEquals(MotionEvent.BUTTON_PRIMARY | MotionEvent.BUTTON_SECONDARY, mask);
+
+        // 松开左键后仅剩右键 bit
+        Pair<Boolean, Integer> releaseLeft = DualScreenSessionBridge.INSTANCE.computeNextMouseButtonMask(
+                mask, MotionEvent.BUTTON_PRIMARY, false);
+        assertTrue(releaseLeft.getFirst());
+        mask = releaseLeft.getSecond();
+        assertEquals(MotionEvent.BUTTON_SECONDARY, mask);
+
+        // 松开右键后位掩码清零，SDL_androidmouse 计算 last_state & ~0 才能正确触发释放
+        Pair<Boolean, Integer> releaseRight = DualScreenSessionBridge.INSTANCE.computeNextMouseButtonMask(
+                mask, MotionEvent.BUTTON_SECONDARY, false);
+        assertTrue(releaseRight.getFirst());
+        assertEquals(Integer.valueOf(0), releaseRight.getSecond());
+    }
+
+    @Test
+    public void companionActivitySupportsSettingsTabAsDefault() {
+        Context ctx = RuntimeEnvironment.getApplication();
+        DualScreenConfig.INSTANCE.save(
+                ctx,
+                new DualScreenSettings(
+                        true,
+                        DualScreenConfig.MODE_AUTO_ACTIVITY,
+                        true,
+                        DualScreenConfig.TOUCHPAD_RELATIVE,
+                        DualScreenConfig.DEFAULT_SENSITIVITY_PCT,
+                        true,
+                        DualScreenConfig.TAB_SETTINGS,
+                        DualScreenConfig.SEARCH_BING,
+                        true
+                )
+        );
+        assertEquals(DualScreenConfig.TAB_SETTINGS, DualScreenConfig.INSTANCE.load(ctx).getDefaultTab());
         Intent intent = new Intent(ctx, DualScreenCompanionActivity.class);
         intent.putExtra(DualScreenCompanionActivity.EXTRA_PREVIEW_MODE, true);
         ActivityController<DualScreenCompanionActivity> controller =

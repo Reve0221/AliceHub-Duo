@@ -47,6 +47,7 @@ internal class DualScreenConsoleView(
     private var performanceView: DualScreenPerformanceView? = null
     private var modifierView: DualScreenModifierView? = null
     private var guideView: DualScreenGuideView? = null
+    private var settingsView: DualScreenSettingsView? = null
 
     private var tickerRunning = false
 
@@ -214,8 +215,9 @@ internal class DualScreenConsoleView(
             Triple(DualScreenConfig.TAB_TOUCHPAD, "🖱", DualScreenDeckPalette.tr(context, "触控板", "タッチ", "Pad")),
             Triple(DualScreenConfig.TAB_KEYBOARD, "⌨", DualScreenDeckPalette.tr(context, "键盘", "キー", "Keys")),
             Triple(DualScreenConfig.TAB_PERFORMANCE, "📊", DualScreenDeckPalette.tr(context, "性能", "性能", "Perf")),
-            Triple(DualScreenConfig.TAB_MODIFIER, "⚙", DualScreenDeckPalette.tr(context, "修改器", "改造", "Mod")),
-            Triple(DualScreenConfig.TAB_GUIDE, "🌐", DualScreenDeckPalette.tr(context, "攻略", "攻略", "Guide"))
+            Triple(DualScreenConfig.TAB_MODIFIER, "🛠", DualScreenDeckPalette.tr(context, "修改器", "改造", "Mod")),
+            Triple(DualScreenConfig.TAB_GUIDE, "🌐", DualScreenDeckPalette.tr(context, "攻略", "攻略", "Guide")),
+            Triple(DualScreenConfig.TAB_SETTINGS, "⚙", DualScreenDeckPalette.tr(context, "设置", "設定", "Set"))
         )
         val navGap = DualScreenDeckPalette.dp(context, 4f)
         for ((idx, spec) in tabSpecs.withIndex()) {
@@ -252,17 +254,17 @@ internal class DualScreenConsoleView(
         }
         val icon = TextView(context).apply {
             text = iconText
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5f)
             gravity = Gravity.CENTER
         }
         val label = TextView(context).apply {
             text = titleText
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             gravity = Gravity.CENTER
             isSingleLine = true
             layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = DualScreenDeckPalette.dp(context, 2f)
+                topMargin = DualScreenDeckPalette.dp(context, 1.5f)
             }
         }
         box.addView(icon)
@@ -334,6 +336,22 @@ internal class DualScreenConsoleView(
             }).also {
                 it.ensureInitialPageLoaded()
             }
+            DualScreenConfig.TAB_SETTINGS -> (settingsView ?: DualScreenSettingsView(
+                context,
+                accentColor,
+                isPreviewMode,
+                onSettingsChanged = {
+                    touchpadView?.refreshUi()
+                    performanceView?.refreshControlStates()
+                    guideView?.rebuildQuickChips()
+                },
+                onCloseRequested = onCloseRequested
+            ).also {
+                settingsView = it
+                contentHost.addView(it, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            }).also {
+                it.refreshUi()
+            }
             else -> (touchpadView ?: DualScreenTouchpadView(context, accentColor).also {
                 touchpadView = it
                 contentHost.addView(it, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -353,7 +371,9 @@ internal class DualScreenConsoleView(
         tickerRunning = true
         DualScreenSessionBridge.setCompanionStateListener {
             refreshTopQuickControls()
+            touchpadView?.refreshUi()
             performanceView?.refreshControlStates()
+            settingsView?.refreshUi()
         }
         mainHandler.removeCallbacks(telemetryTicker)
         mainHandler.post(telemetryTicker)
@@ -394,6 +414,7 @@ internal class DualScreenConsoleView(
 
     fun releaseResources() {
         stopMonitoring()
+        DualScreenSessionBridge.releaseAllMouseButtons()
         keyboardView?.releaseLatchedModifiers()
         guideView?.destroyView()
         guideView = null

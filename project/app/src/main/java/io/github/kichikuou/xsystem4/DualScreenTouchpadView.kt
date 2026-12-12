@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.widget.LinearLayout
@@ -38,6 +39,8 @@ internal class DualScreenTouchpadView(
     private val statusLabel: TextView
     private val leftBtn: TextView
     private val rightBtn: TextView
+    private val ctrlFastBtn: TextView
+    private val escBtn: TextView
 
     init {
         orientation = HORIZONTAL
@@ -144,40 +147,134 @@ internal class DualScreenTouchpadView(
         leftColumn.addView(padSurface)
         addView(leftColumn)
 
-        // 右侧：鼠标物理按键与滚轮竖排
+        // 右侧：鼠标物理按键、滚轮、Ctrl 加速快进与 Esc 快捷按键区
         val rightColumn = LinearLayout(context).apply {
             orientation = VERTICAL
-            layoutParams = LayoutParams(DualScreenDeckPalette.dp(context, 92f), LayoutParams.MATCH_PARENT)
+            layoutParams = LayoutParams(DualScreenDeckPalette.dp(context, 118f), LayoutParams.MATCH_PARENT)
         }
 
         leftBtn = buildMouseActionButton(
-            DualScreenDeckPalette.tr(context, "左键\nLMB", "左クリック\nLMB", "Left\nLMB"),
+            DualScreenDeckPalette.tr(context, "左键  LMB", "左クリック", "Left  LMB"),
             MotionEvent.BUTTON_PRIMARY,
-            weight = 1.4f
+            weight = 1.35f
         )
         rightBtn = buildMouseActionButton(
-            DualScreenDeckPalette.tr(context, "右键\nRMB", "右クリック\nRMB", "Right\nRMB"),
+            DualScreenDeckPalette.tr(context, "右键  RMB", "右クリック", "Right  RMB"),
             MotionEvent.BUTTON_SECONDARY,
-            weight = 1.1f
+            weight = 1.10f
         )
 
+        val wheelRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+        }
         val wheelUpBtn = buildWheelButton(
-            DualScreenDeckPalette.tr(context, "滚轮 ↑", "ホイール ↑", "Wheel ↑"),
+            DualScreenDeckPalette.tr(context, "滚轮↑", "上↑", "Whl↑"),
             delta = 1.0f
         )
         val wheelDownBtn = buildWheelButton(
-            DualScreenDeckPalette.tr(context, "滚轮 ↓", "ホイール ↓", "Wheel ↓"),
+            DualScreenDeckPalette.tr(context, "滚轮↓", "下↓", "Whl↓"),
             delta = -1.0f
         )
+        val subGap = DualScreenDeckPalette.dp(context, 5f)
+        wheelRow.addView(wheelUpBtn, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply { marginEnd = subGap })
+        wheelRow.addView(wheelDownBtn, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+
+        val shortcutRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+        }
+        ctrlFastBtn = TextView(context).apply {
+            text = DualScreenDeckPalette.tr(context, "Ctrl\n加速", "Ctrl\n早送り", "Ctrl\nSkip")
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setOnClickListener {
+                triggerHaptic(it)
+                DualScreenSessionBridge.toggleCtrlSkip()
+                refreshCtrlFastStyle()
+            }
+        }
+        escBtn = buildHoldKeyButton(
+            label = "Esc",
+            keyCode = KeyEvent.KEYCODE_ESCAPE
+        )
+        shortcutRow.addView(ctrlFastBtn, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply { marginEnd = subGap })
+        shortcutRow.addView(escBtn, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
 
         val gap = DualScreenDeckPalette.dp(context, 6f)
-        rightColumn.addView(leftBtn, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1.45f).apply { bottomMargin = gap })
-        rightColumn.addView(rightBtn, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1.15f).apply { bottomMargin = gap })
-        rightColumn.addView(wheelUpBtn, LayoutParams(LayoutParams.MATCH_PARENT, 0, 0.85f).apply { bottomMargin = gap })
-        rightColumn.addView(wheelDownBtn, LayoutParams(LayoutParams.MATCH_PARENT, 0, 0.85f))
+        rightColumn.addView(leftBtn, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1.35f).apply { bottomMargin = gap })
+        rightColumn.addView(rightBtn, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1.10f).apply { bottomMargin = gap })
+        rightColumn.addView(wheelRow, LayoutParams(LayoutParams.MATCH_PARENT, 0, 0.80f).apply { bottomMargin = gap })
+        rightColumn.addView(shortcutRow, LayoutParams(LayoutParams.MATCH_PARENT, 0, 0.95f))
         addView(rightColumn)
 
         refreshUi()
+    }
+
+    private fun buildHoldKeyButton(label: String, keyCode: Int): TextView {
+        val btn = TextView(context).apply {
+            text = label
+            gravity = Gravity.CENTER
+            setTextColor(DualScreenDeckPalette.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            background = DualScreenDeckPalette.roundedBox(
+                context,
+                DualScreenDeckPalette.SURFACE_KEY_ALT,
+                DualScreenDeckPalette.BORDER_STRONG,
+                radiusDp = 10f
+            )
+        }
+        btn.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.background = DualScreenDeckPalette.roundedBox(
+                        context,
+                        DualScreenDeckPalette.withAlpha(accentColor, 0x52),
+                        accentColor,
+                        radiusDp = 10f,
+                        strokeDp = 1.4f
+                    )
+                    triggerHaptic(v)
+                    DualScreenSessionBridge.sendKey(keyCode, true)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.background = DualScreenDeckPalette.roundedBox(
+                        context,
+                        DualScreenDeckPalette.SURFACE_KEY_ALT,
+                        DualScreenDeckPalette.BORDER_STRONG,
+                        radiusDp = 10f
+                    )
+                    DualScreenSessionBridge.sendKey(keyCode, false)
+                    true
+                }
+                else -> true
+            }
+        }
+        return btn
+    }
+
+    private fun refreshCtrlFastStyle() {
+        val active = DualScreenSessionBridge.isCtrlSkipLatched()
+        ctrlFastBtn.setTextColor(
+            if (active) DualScreenDeckPalette.TEXT_PRIMARY else DualScreenDeckPalette.TEXT_SECONDARY
+        )
+        ctrlFastBtn.background = if (active) {
+            DualScreenDeckPalette.roundedBox(
+                context,
+                DualScreenDeckPalette.withAlpha(accentColor, 0x50),
+                accentColor,
+                radiusDp = 10f,
+                strokeDp = 1.5f
+            )
+        } else {
+            DualScreenDeckPalette.roundedBox(
+                context,
+                DualScreenDeckPalette.SURFACE_KEY_ALT,
+                DualScreenDeckPalette.BORDER_SUBTLE,
+                radiusDp = 10f
+            )
+        }
     }
 
     private fun buildMouseActionButton(label: String, buttonMask: Int, weight: Float): TextView {
@@ -301,6 +398,7 @@ internal class DualScreenTouchpadView(
             if (settings.touchpadMode == DualScreenConfig.TOUCHPAD_RELATIVE) View.VISIBLE else View.GONE
         cursorChip.text = cursorLabel()
         DualScreenDeckPalette.stylePill(cursorChip, accentColor, DualScreenSessionBridge.cursorVisible)
+        refreshCtrlFastStyle()
         updateCoordsLabel()
         padSurface.invalidate()
     }

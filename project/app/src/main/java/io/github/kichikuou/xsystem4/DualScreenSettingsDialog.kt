@@ -205,6 +205,7 @@ internal object DualScreenSettingsDialog {
             DualScreenConfig.TAB_PERFORMANCE -> tr("性能面板", "性能パネル", "Performance")
             DualScreenConfig.TAB_MODIFIER -> tr("修改器", "改造", "Modifier")
             DualScreenConfig.TAB_GUIDE -> tr("攻略查询", "攻略", "Guide")
+            DualScreenConfig.TAB_SETTINGS -> tr("设置", "設定", "Settings")
             else -> tr("触控板", "タッチパッド", "Touchpad")
         }
 
@@ -213,7 +214,8 @@ internal object DualScreenSettingsDialog {
             DualScreenConfig.TAB_KEYBOARD,
             DualScreenConfig.TAB_PERFORMANCE,
             DualScreenConfig.TAB_MODIFIER,
-            DualScreenConfig.TAB_GUIDE
+            DualScreenConfig.TAB_GUIDE,
+            DualScreenConfig.TAB_SETTINGS
         )
         addChoiceRow(
             tr("启动游戏默认下屏页签", "起動時の初期タブ", "Default Bottom Tab"),

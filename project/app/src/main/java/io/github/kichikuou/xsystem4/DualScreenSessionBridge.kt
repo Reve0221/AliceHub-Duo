@@ -81,6 +81,26 @@ object DualScreenSessionBridge {
     var cursorVisible: Boolean = true
         private set
 
+    private val mouseStateLock = Any()
+    private var pressedMouseButtonsMask: Int = 0
+    @Volatile
+    private var legacyCtrlKeyLatched: Boolean = false
+
+    /**
+     * 计算 SDL2 Android_OnMouse 所需的最新按钮位掩码（与 SDL_androidmouse.c 保持严格一致）：
+     * - ACTION_DOWN: changes = state & ~last_state
+     * - ACTION_UP:   changes = last_state & ~state
+     * 返回 Pair(hasStateChange, newMask)。
+     */
+    fun computeNextMouseButtonMask(currentMask: Int, buttonMask: Int, down: Boolean): Pair<Boolean, Int> {
+        val nextMask = if (down) {
+            currentMask or buttonMask
+        } else {
+            currentMask and buttonMask.inv()
+        }
+        return (nextMask != currentMask) to nextMask
+    }
+
     @Volatile
     var lastGameTitle: String = "AliceHub"
         private set
@@ -119,12 +139,24 @@ object DualScreenSessionBridge {
         lastMeasuredFps = 0.0
         lastMeasuredFrameMs = 0.0
         usingNativeFrameCounter = false
+        synchronized(mouseStateLock) {
+            pressedMouseButtonsMask = 0
+        }
+        legacyCtrlKeyLatched = false
         notifyCompanionStateChanged()
     }
 
     fun detachGameActivity(activity: XSystem4Activity) {
         val current = gameActivityRef?.get()
         if (current == null || current === activity) {
+            releaseAllMouseButtons()
+            if (legacyCtrlKeyLatched) {
+                legacyCtrlKeyLatched = false
+                try {
+                    SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_CTRL_LEFT)
+                } catch (_: Throwable) {
+                }
+            }
             gameActivityRef = null
             activeSecondaryDisplayId = Display.INVALID_DISPLAY
             closeCompanionUi()
@@ -225,19 +257,55 @@ object DualScreenSessionBridge {
 
     fun sendMouseButton(button: Int, down: Boolean) {
         val act = currentGameActivity() ?: return
+        val (changed, nextMask) = synchronized(mouseStateLock) {
+            val res = computeNextMouseButtonMask(pressedMouseButtonsMask, button, down)
+            if (res.first) {
+                pressedMouseButtonsMask = res.second
+            }
+            res
+        }
+        if (!changed) return
+
         val (sw, sh) = resolveSurfaceDimensions()
         val px = cursorNormX * (sw - 1f)
         val py = cursorNormY * (sh - 1f)
         val action = if (down) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_UP
         try {
-            SDLActivity.onNativeMouse(0, MotionEvent.ACTION_HOVER_MOVE, px, py, false)
-            SDLActivity.onNativeMouse(button, action, px, py, false)
+            // SDL2 Android_OnMouse 在 ACTION_DOWN / ACTION_UP 内部会先调用 SDL_SendMouseMotion 再发送按钮状态
+            SDLActivity.onNativeMouse(nextMask, action, px, py, false)
         } catch (_: Throwable) {
         }
         act.updateDualScreenCursor(cursorNormX, cursorNormY, cursorVisible)
     }
 
-    fun sendMouseClick(button: Int, holdMs: Long = 32L) {
+    fun releaseAllMouseButtons() {
+        val prevMask = synchronized(mouseStateLock) {
+            val old = pressedMouseButtonsMask
+            pressedMouseButtonsMask = 0
+            old
+        }
+        if (prevMask == 0 || !isGameSessionLive()) return
+        val (sw, sh) = resolveSurfaceDimensions()
+        val px = cursorNormX * (sw - 1f)
+        val py = cursorNormY * (sh - 1f)
+        val bits = intArrayOf(
+            MotionEvent.BUTTON_PRIMARY,
+            MotionEvent.BUTTON_SECONDARY,
+            MotionEvent.BUTTON_TERTIARY
+        )
+        var runningMask = prevMask
+        for (bit in bits) {
+            if ((runningMask and bit) != 0) {
+                runningMask = runningMask and bit.inv()
+                try {
+                    SDLActivity.onNativeMouse(runningMask, MotionEvent.ACTION_UP, px, py, false)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    fun sendMouseClick(button: Int, holdMs: Long = 60L) {
         sendMouseButton(button, true)
         mainHandler.postDelayed({
             sendMouseButton(button, false)
@@ -300,12 +368,27 @@ object DualScreenSessionBridge {
 
     // ==================== 游戏状态控制代理 ====================
 
-    fun isCtrlSkipLatched(): Boolean = currentGameActivity()?.isCtrlSkipLatchedNow() == true
+    fun isCtrlSkipLatched(): Boolean {
+        val act = currentGameActivity() ?: return legacyCtrlKeyLatched
+        return if (act.isLegacySystem3GameCached()) {
+            legacyCtrlKeyLatched
+        } else {
+            act.isCtrlSkipLatchedNow()
+        }
+    }
 
     fun toggleCtrlSkip(): Boolean {
         val act = currentGameActivity() ?: return false
-        val next = !act.isCtrlSkipLatchedNow()
-        act.setCtrlSkipLatched(next)
+        val next = if (act.isLegacySystem3GameCached()) {
+            val toggled = !legacyCtrlKeyLatched
+            legacyCtrlKeyLatched = toggled
+            sendKey(KeyEvent.KEYCODE_CTRL_LEFT, toggled)
+            toggled
+        } else {
+            val toggled = !act.isCtrlSkipLatchedNow()
+            act.setCtrlSkipLatched(toggled)
+            toggled
+        }
         notifyCompanionStateChanged()
         return next
     }
