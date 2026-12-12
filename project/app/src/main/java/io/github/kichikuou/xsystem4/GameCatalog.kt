@@ -12270,6 +12270,24 @@ object GameCatalog {
             // Always present so a running game can tell "default font" from "no change".
             putExtra(XSystem4Activity.EXTRA_GAME_FONT, gameFont.orEmpty())
         }
+        val dualCfg = DualScreenConfig.load(context)
+        if (dualCfg.enabled && dualCfg.preferGameOnSecondaryDisplay) {
+            val secondary = DualScreenDisplayDetector.findSecondaryDisplay(
+                context,
+                excludeDisplayId = android.view.Display.DEFAULT_DISPLAY
+            )
+            if (secondary != null) {
+                try {
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    val opts = android.app.ActivityOptions.makeBasic()
+                        .setLaunchDisplayId(secondary.displayId)
+                        .toBundle()
+                    context.startActivity(i, opts)
+                    return
+                } catch (_: Throwable) {
+                }
+            }
+        }
         context.startActivity(i)
     }
 }

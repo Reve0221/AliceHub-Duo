@@ -133,6 +133,8 @@ public class DualScreenSupportTest {
                         false,
                         DualScreenConfig.TAB_GUIDE,
                         DualScreenConfig.SEARCH_MOEGIRL,
+                        true,
+                        true,
                         true
                 )
         );
@@ -145,6 +147,8 @@ public class DualScreenSupportTest {
         assertEquals(DualScreenConfig.MAX_SENSITIVITY_PCT, reloaded.getTouchpadSensitivityPct());
         assertEquals(DualScreenConfig.TAB_GUIDE, reloaded.getDefaultTab());
         assertEquals(DualScreenConfig.SEARCH_MOEGIRL, reloaded.getGuideSearchEngine());
+        assertTrue(reloaded.getBindAudioToGameDisplay());
+        assertTrue(reloaded.getPreferGameOnSecondaryDisplay());
 
         DualScreenConfig.INSTANCE.setLastGuideUrl(ctx, "Rance10", "https://alicesoft.fandom.com/wiki/Rance_X");
         assertEquals(
@@ -189,7 +193,9 @@ public class DualScreenSupportTest {
                         true,
                         DualScreenConfig.TAB_TOUCHPAD,
                         DualScreenConfig.SEARCH_BING,
-                        true
+                        true,
+                        true,
+                        false
                 )
         );
         Intent intent = new Intent(ctx, DualScreenCompanionActivity.class);
@@ -251,7 +257,9 @@ public class DualScreenSupportTest {
                         true,
                         DualScreenConfig.TAB_SETTINGS,
                         DualScreenConfig.SEARCH_BING,
-                        true
+                        true,
+                        true,
+                        false
                 )
         );
         assertEquals(DualScreenConfig.TAB_SETTINGS, DualScreenConfig.INSTANCE.load(ctx).getDefaultTab());

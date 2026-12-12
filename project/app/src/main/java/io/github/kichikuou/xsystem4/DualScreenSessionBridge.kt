@@ -245,6 +245,24 @@ object DualScreenSessionBridge {
         currentGameActivity()?.quitGameFromDualScreen()
     }
 
+    fun swapScreens(): Boolean {
+        val act = currentGameActivity() ?: return false
+        return act.swapScreensFromDualScreen()
+    }
+
+    fun currentGameDisplayId(): Int {
+        val act = currentGameActivity() ?: return Display.DEFAULT_DISPLAY
+        return DualScreenDisplayDetector.getCurrentDisplayId(act)
+    }
+
+    fun currentCompanionDisplayId(): Int = activeSecondaryDisplayId
+
+    fun isGameOnSecondaryDisplay(): Boolean = currentGameDisplayId() != Display.DEFAULT_DISPLAY
+
+    fun refreshCompanionBackend() {
+        currentGameActivity()?.refreshDualScreenHostFromSettings()
+    }
+
     fun isCompanionActive(): Boolean = companionCloser != null
 
     // ==================== 触控板鼠标事件注入 ====================
@@ -627,6 +645,7 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
     private var launchedActivityDisplayId: Int = Display.INVALID_DISPLAY
     private var registeredListener = false
     private var resumed = false
+    private var swapInProgress = false
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {
@@ -643,7 +662,11 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
         }
 
         override fun onDisplayChanged(displayId: Int) {
-            mainHandler.post { syncSecondaryScreen() }
+            mainHandler.post {
+                if (!swapInProgress) {
+                    syncSecondaryScreen()
+                }
+            }
         }
     }
 
@@ -656,7 +679,12 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
         resumed = true
         DualScreenSessionBridge.attachGameActivity(activity)
         registerDisplayListener()
-        mainHandler.postDelayed({ syncSecondaryScreen() }, 160L)
+        val delayMs = if (swapInProgress) 280L else 160L
+        mainHandler.postDelayed({
+            swapInProgress = false
+            activity.rebindGameAudioToCurrentDisplay()
+            syncSecondaryScreen()
+        }, delayMs)
     }
 
     fun onActivityPause() {
@@ -667,6 +695,7 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
 
     fun onActivityDestroy() {
         resumed = false
+        swapInProgress = false
         unregisterDisplayListener()
         dismissSecondaryScreen()
         DualScreenSessionBridge.detachGameActivity(activity)
@@ -676,8 +705,23 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
         syncSecondaryScreen()
     }
 
+    fun prepareForScreenSwap() {
+        swapInProgress = true
+        dismissSecondaryScreen()
+    }
+
+    fun onScreenSwapArrived() {
+        swapInProgress = false
+        activity.rebindGameAudioToCurrentDisplay()
+        mainHandler.postDelayed({
+            activity.rebindGameAudioToCurrentDisplay()
+            syncSecondaryScreen()
+            DualScreenSessionBridge.notifyCompanionStateChanged()
+        }, 260L)
+    }
+
     fun syncSecondaryScreen() {
-        if (!resumed || activity.isFinishing || activity.isDestroyed) return
+        if (!resumed || swapInProgress || activity.isFinishing || activity.isDestroyed) return
         if (DualScreenSessionBridge.userDismissedInCurrentSession) {
             dismissSecondaryScreen()
             return
@@ -695,7 +739,10 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
             return
         }
 
-        if (cfg.displayMode == DualScreenConfig.MODE_PRESENTATION) {
+        // 当开启「游戏音频绑定主画面」时，强制优先使用 Presentation：
+        // 避免副屏创建独立同包名 Activity 导致 RP Duo 双屏音量助手把游戏音频错误划归到副屏音量。
+        val usePresentation = cfg.bindAudioToGameDisplay || cfg.displayMode == DualScreenConfig.MODE_PRESENTATION
+        if (usePresentation) {
             closeCompanionActivityIfAny()
             showPresentation(secondary)
         } else {
@@ -703,6 +750,11 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
             if (!launchCompanionActivity(secondary)) {
                 // 若受限 ROM 无法通过 setLaunchDisplayId 启动独立 Activity，自动降级为 Presentation
                 showPresentation(secondary)
+            } else {
+                // 延迟确保主画面重新保持音频与窗口焦点
+                mainHandler.postDelayed({
+                    activity.rebindGameAudioToCurrentDisplay()
+                }, 180L)
             }
         }
     }

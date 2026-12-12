@@ -1001,17 +1001,24 @@ class FloatingModifierOverlay(private val activity: Activity) {
                 )
             )
         }
-        if (xsAct != null && !DualScreenSessionBridge.isCompanionActive()) {
+        if (xsAct != null) {
             val secondary = DualScreenDisplayDetector.findSecondaryDisplay(
                 activity,
                 excludeDisplayId = DualScreenDisplayDetector.getCurrentDisplayId(activity)
             )
             if (secondary != null) {
                 menuEntries.add(
-                    tr("打开双屏下屏控制台", "サブ画面コンソールを開く", "Open Bottom Screen Console") to {
-                        DualScreenSessionBridge.reopenCompanionByUser()
+                    tr("⇅ 切换上下屏（移动游戏画面）", "⇅ 上下画面を入れ替え", "⇅ Swap Top / Bottom Screen") to {
+                        DualScreenSessionBridge.swapScreens()
                     }
                 )
+                if (!DualScreenSessionBridge.isCompanionActive()) {
+                    menuEntries.add(
+                        tr("打开双屏下屏控制台", "サブ画面コンソールを開く", "Open Bottom Screen Console") to {
+                            DualScreenSessionBridge.reopenCompanionByUser()
+                        }
+                    )
+                }
             }
         }
         menuEntries.add(

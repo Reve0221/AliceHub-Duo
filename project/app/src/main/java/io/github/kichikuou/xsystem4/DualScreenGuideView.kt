@@ -200,6 +200,7 @@ internal class DualScreenGuideView(
                 loadWithOverviewMode = true
                 textZoom = textZoomPct
                 allowFileAccess = true
+                mediaPlaybackRequiresUserGesture = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             }
             webViewClient = object : WebViewClient() {

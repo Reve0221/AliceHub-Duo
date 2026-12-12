@@ -1,5 +1,6 @@
 package io.github.kichikuou.xsystem4
 
+import android.app.ActivityOptions
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
@@ -26,6 +27,7 @@ import android.text.InputType
 import android.util.Log
 import android.util.SparseArray
 import android.util.TypedValue
+import android.view.Display
 import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -47,6 +49,7 @@ import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import org.libsdl.app.SDLActivity
+import org.libsdl.app.SDLAudioManager
 import kotlin.math.abs
 
 // Intent for this activity must have the following extras:
@@ -62,6 +65,7 @@ class XSystem4Activity : SDLActivity() {
         const val EXTRA_TEXT_ENCODING = "TEXT_ENCODING"
         const val EXTRA_GAME_FONT = "GAME_FONT"
         const val EXTRA_INSTANCE_KEY = "INSTANCE_KEY"
+        const val EXTRA_DUAL_SCREEN_SWAP = "DUAL_SCREEN_SWAP"
 
         @JvmStatic
         fun resolveSystem4LaunchArg(gameRoot: String, bootEntry: String?): String =
@@ -222,6 +226,7 @@ class XSystem4Activity : SDLActivity() {
     private var dualScreenController: DualScreenHostController? = null
     private var dualScreenActiveNow: Boolean = false
     private var dualScreenCursorActive: Boolean = false
+    private var gameAudioFocusRequest: AudioFocusRequest? = null
     private var isActivityResumed = false
     private var ctrlOverlayContainer: FrameLayout? = null
     private var ctrlPill: TextView? = null
@@ -758,6 +763,109 @@ class XSystem4Activity : SDLActivity() {
                 finish()
             }
         }
+    }
+
+    /**
+     * 将游戏音频焦点、音量键控制流与 SDL 音频上下文显式绑定到当前主画面 (XSystem4Activity) 所在屏幕。
+     */
+    internal fun rebindGameAudioToCurrentDisplay() {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            try {
+                volumeControlStream = AudioManager.STREAM_MUSIC
+            } catch (_: Throwable) {
+            }
+            try {
+                SDLAudioManager.setContext(this)
+            } catch (_: Throwable) {
+            }
+            try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return@runOnUiThread
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                val req = gameAudioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(true)
+                    .setWillPauseWhenDucked(false)
+                    .setOnAudioFocusChangeListener { }
+                    .build()
+                    .also { gameAudioFocusRequest = it }
+                am.requestAudioFocus(req)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun releaseGameAudioFocus() {
+        val req = gameAudioFocusRequest ?: return
+        gameAudioFocusRequest = null
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            am?.abandonAudioFocusRequest(req)
+        } catch (_: Throwable) {
+        }
+    }
+
+    internal fun refreshDualScreenHostFromSettings() {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                rebindGameAudioToCurrentDisplay()
+                dualScreenController?.syncSecondaryScreen()
+            }
+        }
+    }
+
+    /**
+     * 不重启引擎、不丢失进度，将运行中的游戏主画面热迁移至另一块物理屏幕，
+     * 同时把伴侣控制台与游戏音频归属同步切换到对应屏幕。
+     */
+    internal fun swapScreensFromDualScreen(): Boolean {
+        if (isFinishing || isDestroyed) return false
+        val currentDisplayId = DualScreenDisplayDetector.getCurrentDisplayId(this)
+        val targetDisplay = DualScreenDisplayDetector.findSecondaryDisplay(this, excludeDisplayId = currentDisplayId)
+            ?: return false
+        val targetDisplayId = targetDisplay.displayId
+
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            // 记录新的上下屏位置偏好
+            DualScreenConfig.update(this) {
+                it.copy(preferGameOnSecondaryDisplay = targetDisplayId != Display.DEFAULT_DISPLAY)
+            }
+            dualScreenController?.prepareForScreenSwap()
+            try {
+                val swapIntent = Intent(this, XSystem4Activity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+                    putExtra(EXTRA_DUAL_SCREEN_SWAP, true)
+                }
+                val opts = ActivityOptions.makeBasic()
+                    .setLaunchDisplayId(targetDisplayId)
+                    .toBundle()
+                startActivity(swapIntent, opts)
+            } catch (t: Throwable) {
+                Log.w("XSystem4Activity", "Screen swap to display $targetDisplayId failed", t)
+                Toast.makeText(
+                    this,
+                    GamepadBridge.tr(
+                        this,
+                        "当前系统限制了运行中切屏，下次启动游戏将自动生效",
+                        "実行中の画面切替が制限されています。次回起動時に反映されます",
+                        "Live screen swap blocked by OS; preference saved for next launch"
+                    ),
+                    Toast.LENGTH_SHORT
+                ).show()
+                dualScreenController?.onScreenSwapArrived()
+            }
+        }
+        return true
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -1322,6 +1430,13 @@ class XSystem4Activity : SDLActivity() {
     override fun onNewIntent(intent: Intent) {
         traceEditorReturn("onNewIntent.begin")
         super.onNewIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_DUAL_SCREEN_SWAP, false)) {
+            applyImmersiveFullscreen()
+            rebindGameAudioToCurrentDisplay()
+            requestNativeRedrawSafely()
+            dualScreenController?.onScreenSwapArrived()
+            return
+        }
         val incomingRoot = intent.getStringExtra(EXTRA_GAME_ROOT)?.takeIf { it.isNotBlank() }
         val activeRoot = launchedGameRoot
         if (incomingRoot != null && activeRoot != null && incomingRoot == activeRoot) {
@@ -2184,6 +2299,7 @@ class XSystem4Activity : SDLActivity() {
         isDestroying = true
         dualScreenController?.onActivityDestroy()
         dualScreenController = null
+        releaseGameAudioFocus()
         aiTranslatorOverlay?.destroy()
         aiTranslatorOverlay = null
         developerDebugHud?.detach()

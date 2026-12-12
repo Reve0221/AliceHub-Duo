@@ -139,6 +139,28 @@ internal object DualScreenSettingsDialog {
         }
 
         addSwitchRow(
+            tr("游戏音频绑定主画面所在地（RP Duo 推荐）", "音声をゲーム主画面へ固定（推奨）", "Bind Game Audio to Main Display"),
+            cfg.bindAudioToGameDisplay
+        ) { checked ->
+            cfg = DualScreenConfig.save(
+                activity,
+                cfg.copy(
+                    bindAudioToGameDisplay = checked,
+                    displayMode = if (checked) DualScreenConfig.MODE_PRESENTATION else cfg.displayMode
+                )
+            )
+            onConfigChanged()
+        }
+
+        addSwitchRow(
+            tr("默认将游戏启动在下屏（上下屏互换）", "下画面でゲームを起動（上下切替）", "Launch Games on Bottom Screen"),
+            cfg.preferGameOnSecondaryDisplay
+        ) { checked ->
+            cfg = DualScreenConfig.save(activity, cfg.copy(preferGameOnSecondaryDisplay = checked))
+            onConfigChanged()
+        }
+
+        addSwitchRow(
             tr("双屏激活时自动隐藏上屏悬浮球", "サブ画面起動時に浮遊ボタンを自動非表示", "Auto-Hide Top Floating Button"),
             cfg.autoHideFloatingButton
         ) { checked ->
@@ -163,8 +185,8 @@ internal object DualScreenSettingsDialog {
         }
 
         fun displayModeLabel(m: String): String = when (m) {
-            DualScreenConfig.MODE_PRESENTATION -> tr("Presentation 窗口", "Presentation", "Presentation")
-            else -> tr("独立副屏窗口（推荐）", "独立サブ画面（推奨）", "Secondary Activity (Rec.)")
+            DualScreenConfig.MODE_AUTO_ACTIVITY -> tr("独立副屏窗口", "独立サブ画面", "Secondary Activity")
+            else -> tr("Presentation（音频绑主屏）", "Presentation（音声固定）", "Presentation (Audio Bound)")
         }
 
         addChoiceRow(

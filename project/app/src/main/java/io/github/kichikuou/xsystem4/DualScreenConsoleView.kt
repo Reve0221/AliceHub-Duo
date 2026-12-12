@@ -159,19 +159,41 @@ internal class DualScreenConsoleView(
             accent = accentColor,
             active = false,
             textSizeDp = 11f,
-            padHDp = 8f,
+            padHDp = 7f,
             padVDp = 3.5f
         ).apply {
             setOnClickListener { DualScreenSessionBridge.captureScreenshot() }
         }
 
+        val topSwapBtn = DualScreenDeckPalette.makePillButton(
+            context,
+            label = DualScreenDeckPalette.tr(context, "⇅切屏", "⇅切替", "⇅Swap"),
+            accent = accentColor,
+            active = false,
+            textSizeDp = 10.5f,
+            padHDp = 7f,
+            padVDp = 4f
+        ).apply {
+            setOnClickListener {
+                if (isPreviewMode || !DualScreenSessionBridge.isGameSessionLive()) {
+                    android.widget.Toast.makeText(
+                        context,
+                        DualScreenDeckPalette.tr(context, "运行游戏时可一键切换上下屏", "ゲーム実行中に切替できます", "Available while a game is running"),
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    DualScreenSessionBridge.swapScreens()
+                }
+            }
+        }
+
         val topExitGameBtn = DualScreenDeckPalette.makePillButton(
             context,
-            label = DualScreenDeckPalette.tr(context, "退出游戏", "終了", "Exit"),
+            label = DualScreenDeckPalette.tr(context, "退出", "終了", "Exit"),
             accent = DualScreenDeckPalette.STATUS_DANGER,
             active = false,
             textSizeDp = 10.5f,
-            padHDp = 8f,
+            padHDp = 7f,
             padVDp = 4f
         ).apply {
             setOnClickListener { confirmAndQuitGame() }
@@ -183,13 +205,13 @@ internal class DualScreenConsoleView(
             accent = DualScreenDeckPalette.TEXT_SECONDARY,
             active = false,
             textSizeDp = 11f,
-            padHDp = 8f,
+            padHDp = 7f,
             padVDp = 3.5f
         ).apply {
             setOnClickListener { onCloseRequested() }
         }
 
-        val topGap = DualScreenDeckPalette.dp(context, 5f)
+        val topGap = DualScreenDeckPalette.dp(context, 4.5f)
         topBar.addView(engineBadge)
         topBar.addView(titleLabel)
         topBar.addView(liveStatusChip, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
@@ -199,6 +221,9 @@ internal class DualScreenConsoleView(
             marginEnd = topGap
         })
         topBar.addView(topShotBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = topGap
+        })
+        topBar.addView(topSwapBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
             marginEnd = topGap
         })
         topBar.addView(topExitGameBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {

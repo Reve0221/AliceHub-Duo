@@ -34,14 +34,16 @@ data class DualScreenBookmark(
  */
 data class DualScreenSettings(
     val enabled: Boolean = true,
-    val displayMode: String = DualScreenConfig.MODE_AUTO_ACTIVITY,
+    val displayMode: String = DualScreenConfig.MODE_PRESENTATION,
     val autoHideFloatingButton: Boolean = true,
     val touchpadMode: String = DualScreenConfig.TOUCHPAD_RELATIVE,
     val touchpadSensitivityPct: Int = DualScreenConfig.DEFAULT_SENSITIVITY_PCT,
     val hapticFeedback: Boolean = true,
     val defaultTab: String = DualScreenConfig.TAB_TOUCHPAD,
     val guideSearchEngine: String = DualScreenConfig.SEARCH_BING,
-    val rememberGuideUrlPerGame: Boolean = true
+    val rememberGuideUrlPerGame: Boolean = true,
+    val bindAudioToGameDisplay: Boolean = true,
+    val preferGameOnSecondaryDisplay: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("enabled", enabled)
@@ -53,13 +55,15 @@ data class DualScreenSettings(
         .put("defaultTab", defaultTab)
         .put("guideSearchEngine", guideSearchEngine)
         .put("rememberGuideUrlPerGame", rememberGuideUrlPerGame)
+        .put("bindAudioToGameDisplay", bindAudioToGameDisplay)
+        .put("preferGameOnSecondaryDisplay", preferGameOnSecondaryDisplay)
 
     companion object {
         fun fromJson(obj: JSONObject?): DualScreenSettings {
             if (obj == null) return DualScreenSettings()
-            val mode = when (obj.optString("displayMode", DualScreenConfig.MODE_AUTO_ACTIVITY)) {
-                DualScreenConfig.MODE_PRESENTATION -> DualScreenConfig.MODE_PRESENTATION
-                else -> DualScreenConfig.MODE_AUTO_ACTIVITY
+            val mode = when (obj.optString("displayMode", DualScreenConfig.MODE_PRESENTATION)) {
+                DualScreenConfig.MODE_AUTO_ACTIVITY -> DualScreenConfig.MODE_AUTO_ACTIVITY
+                else -> DualScreenConfig.MODE_PRESENTATION
             }
             val tpMode = when (obj.optString("touchpadMode", DualScreenConfig.TOUCHPAD_RELATIVE)) {
                 DualScreenConfig.TOUCHPAD_ABSOLUTE -> DualScreenConfig.TOUCHPAD_ABSOLUTE
@@ -91,7 +95,9 @@ data class DualScreenSettings(
                 hapticFeedback = obj.optBoolean("hapticFeedback", true),
                 defaultTab = tab,
                 guideSearchEngine = engine,
-                rememberGuideUrlPerGame = obj.optBoolean("rememberGuideUrlPerGame", true)
+                rememberGuideUrlPerGame = obj.optBoolean("rememberGuideUrlPerGame", true),
+                bindAudioToGameDisplay = obj.optBoolean("bindAudioToGameDisplay", true),
+                preferGameOnSecondaryDisplay = obj.optBoolean("preferGameOnSecondaryDisplay", false)
             )
         }
     }

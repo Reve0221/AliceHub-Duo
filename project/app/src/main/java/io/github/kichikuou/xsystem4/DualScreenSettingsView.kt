@@ -34,6 +34,8 @@ internal class DualScreenSettingsView(
     private val cursorSwitch: Switch
     private val hapticSwitch: Switch
     private val autoHideFloatSwitch: Switch
+    private val bindAudioSwitch: Switch
+    private val preferBottomGameSwitch: Switch
     private val backendBadge: TextView
     private val defaultTabBadge: TextView
     private val searchEngineBadge: TextView
@@ -78,6 +80,33 @@ internal class DualScreenSettingsView(
             }
         }
         hwCard.addView(displayStatusText)
+        val swapBtn = DualScreenDeckPalette.makePillButton(
+            context,
+            label = tr("⇅ 立即切换上下屏（不中断游戏）", "⇅ 上下画面を入れ替え", "⇅ Swap Top / Bottom Screen"),
+            accent = accentColor,
+            active = true,
+            textSizeDp = 12f,
+            padHDp = 10f,
+            padVDp = 8f
+        ).apply {
+            setOnClickListener {
+                if (isPreviewMode || !DualScreenSessionBridge.isGameSessionLive()) {
+                    Toast.makeText(
+                        context,
+                        tr("启动游戏后即可实时切换上下屏", "ゲーム起動後に切替できます", "Start a game to swap screens live"),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    DualScreenSessionBridge.swapScreens()
+                }
+            }
+        }
+        hwCard.addView(swapBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = DualScreenDeckPalette.dp(context, 8f)
+        })
         root.addView(hwCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
@@ -168,13 +197,41 @@ internal class DualScreenSettingsView(
                 DualScreenSessionBridge.setFloatingButtonVisible(!checked)
             }
         }
-        backendBadge = addChoiceRow(behaviorCard, tr("副屏承载方式（重进生效）", "サブ画面方式（次回反映）", "Display Backend")) {
-            val next = if (cfg.displayMode == DualScreenConfig.MODE_AUTO_ACTIVITY) {
-                DualScreenConfig.MODE_PRESENTATION
-            } else {
-                DualScreenConfig.MODE_AUTO_ACTIVITY
+        bindAudioSwitch = addSwitchRow(
+            behaviorCard,
+            tr("游戏音频绑定主画面所在地（RP Duo 推荐）", "音声をゲーム主画面へ固定（推奨）", "Bind Game Audio to Main Display")
+        ) { checked ->
+            if (!syncingUi) {
+                saveAndNotify {
+                    it.copy(
+                        bindAudioToGameDisplay = checked,
+                        displayMode = if (checked) DualScreenConfig.MODE_PRESENTATION else it.displayMode
+                    )
+                }
+                DualScreenSessionBridge.refreshCompanionBackend()
             }
-            saveAndNotify { it.copy(displayMode = next) }
+        }
+        preferBottomGameSwitch = addSwitchRow(
+            behaviorCard,
+            tr("启动游戏时默认使用下屏为主画面", "起動時に下画面をゲーム主画面にする", "Launch Games on Bottom Screen")
+        ) { checked ->
+            if (!syncingUi) {
+                saveAndNotify { it.copy(preferGameOnSecondaryDisplay = checked) }
+            }
+        }
+        backendBadge = addChoiceRow(behaviorCard, tr("副屏承载方式", "サブ画面方式", "Display Backend")) {
+            val next = if (cfg.displayMode == DualScreenConfig.MODE_PRESENTATION) {
+                DualScreenConfig.MODE_AUTO_ACTIVITY
+            } else {
+                DualScreenConfig.MODE_PRESENTATION
+            }
+            saveAndNotify {
+                it.copy(
+                    displayMode = next,
+                    bindAudioToGameDisplay = if (next == DualScreenConfig.MODE_AUTO_ACTIVITY) false else it.bindAudioToGameDisplay
+                )
+            }
+            DualScreenSessionBridge.refreshCompanionBackend()
         }
         val tabs = listOf(
             DualScreenConfig.TAB_TOUCHPAD,
@@ -361,9 +418,24 @@ internal class DualScreenSettingsView(
         } else {
             tr("独立副屏 Activity", "独立サブ画面 Activity", "Secondary Activity")
         }
+        val gameDispId = DualScreenSessionBridge.currentGameDisplayId()
+        val gamePosLabel = if (gameDispId == android.view.Display.DEFAULT_DISPLAY) {
+            tr("上屏 (#$gameDispId)", "上画面 (#$gameDispId)", "Top (#$gameDispId)")
+        } else {
+            tr("下屏 (#$gameDispId)", "下画面 (#$gameDispId)", "Bottom (#$gameDispId)")
+        }
+        val audioTag = if (cfg.bindAudioToGameDisplay) {
+            tr("音频已绑定主画面", "音声=主画面固定", "Audio -> Game Display")
+        } else {
+            tr("音频自由路由", "音声=標準", "Audio: Standard")
+        }
         displayStatusText.text = buildString {
-            append(tr("运行模式：", "モード：", "Mode: "))
+            append(tr("主画面：", "ゲーム画面：", "Game: "))
+            append(gamePosLabel)
+            append("  ·  ")
             append(modeTag)
+            append("\n")
+            append(audioTag)
             if (displays.isNotEmpty()) {
                 for (d in displays) {
                     append("\n • ")
@@ -388,11 +460,13 @@ internal class DualScreenSettingsView(
         cursorSwitch.isChecked = DualScreenSessionBridge.cursorVisible
         hapticSwitch.isChecked = cfg.hapticFeedback
         autoHideFloatSwitch.isChecked = cfg.autoHideFloatingButton
+        bindAudioSwitch.isChecked = cfg.bindAudioToGameDisplay
+        preferBottomGameSwitch.isChecked = cfg.preferGameOnSecondaryDisplay
 
-        backendBadge.text = if (cfg.displayMode == DualScreenConfig.MODE_PRESENTATION) {
-            "Presentation"
+        backendBadge.text = if (cfg.bindAudioToGameDisplay || cfg.displayMode == DualScreenConfig.MODE_PRESENTATION) {
+            tr("Presentation（音频绑主屏）", "Presentation（音声固定）", "Presentation (Audio Bound)")
         } else {
-            tr("独立副屏窗口（推荐）", "独立サブ画面（推奨）", "Secondary Activity")
+            tr("独立副屏 Activity", "独立サブ画面 Activity", "Secondary Activity")
         }
         defaultTabBadge.text = when (cfg.defaultTab) {
             DualScreenConfig.TAB_KEYBOARD -> tr("键盘", "キーボード", "Keyboard")
