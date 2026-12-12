@@ -70,6 +70,10 @@ object DualScreenSessionBridge {
     private var activeSecondaryDisplayId: Int = Display.INVALID_DISPLAY
 
     @Volatile
+    var userDismissedInCurrentSession: Boolean = false
+        private set
+
+    @Volatile
     var cursorNormX: Float = 0.5f
         private set
 
@@ -128,21 +132,25 @@ object DualScreenSessionBridge {
     private var usingNativeFrameCounter: Boolean = false
 
     fun attachGameActivity(activity: XSystem4Activity) {
+        val isNewSession = gameActivityRef?.get() !== activity
         gameActivityRef = WeakReference(activity)
         lastGameTitle = activity.resolveGameDisplayTitle()
         lastGameKey = activity.currentUiScaleGameKey() ?: activity.currentGameRoot()
         lastEngineLabel = activity.currentEngineLabel()
         lastAccentColor = DualScreenDeckPalette.resolveAccent(activity.currentGameAccentColor())
         lastManualUrl = activity.findLocalManualUrl()
-        lastFrameCount = -1L
-        lastFrameSampleNs = 0L
-        lastMeasuredFps = 0.0
-        lastMeasuredFrameMs = 0.0
-        usingNativeFrameCounter = false
-        synchronized(mouseStateLock) {
-            pressedMouseButtonsMask = 0
+        if (isNewSession) {
+            userDismissedInCurrentSession = false
+            lastFrameCount = -1L
+            lastFrameSampleNs = 0L
+            lastMeasuredFps = 0.0
+            lastMeasuredFrameMs = 0.0
+            usingNativeFrameCounter = false
+            synchronized(mouseStateLock) {
+                pressedMouseButtonsMask = 0
+            }
+            legacyCtrlKeyLatched = false
         }
-        legacyCtrlKeyLatched = false
         notifyCompanionStateChanged()
     }
 
@@ -159,6 +167,7 @@ object DualScreenSessionBridge {
             }
             gameActivityRef = null
             activeSecondaryDisplayId = Display.INVALID_DISPLAY
+            userDismissedInCurrentSession = false
             closeCompanionUi()
         }
     }
@@ -210,6 +219,30 @@ object DualScreenSessionBridge {
             }
         }
         currentGameActivity()?.onDualScreenCompanionStateChanged(active = false)
+    }
+
+    fun dismissByUser() {
+        userDismissedInCurrentSession = true
+        closeCompanionUi()
+    }
+
+    fun reopenCompanionByUser() {
+        userDismissedInCurrentSession = false
+        currentGameActivity()?.reopenDualScreenFromUser()
+    }
+
+    fun requestQuitGame() {
+        releaseAllMouseButtons()
+        if (legacyCtrlKeyLatched) {
+            legacyCtrlKeyLatched = false
+            try {
+                SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_CTRL_LEFT)
+            } catch (_: Throwable) {
+            }
+        }
+        userDismissedInCurrentSession = true
+        closeCompanionUi()
+        currentGameActivity()?.quitGameFromDualScreen()
     }
 
     fun isCompanionActive(): Boolean = companionCloser != null
@@ -639,8 +672,16 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
         DualScreenSessionBridge.detachGameActivity(activity)
     }
 
+    fun forceReopenSecondaryScreen() {
+        syncSecondaryScreen()
+    }
+
     fun syncSecondaryScreen() {
         if (!resumed || activity.isFinishing || activity.isDestroyed) return
+        if (DualScreenSessionBridge.userDismissedInCurrentSession) {
+            dismissSecondaryScreen()
+            return
+        }
         val cfg = DualScreenConfig.load(activity)
         if (!cfg.enabled) {
             dismissSecondaryScreen()

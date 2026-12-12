@@ -741,6 +741,25 @@ class XSystem4Activity : SDLActivity() {
         }
     }
 
+    internal fun reopenDualScreenFromUser() {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                dualScreenController?.forceReopenSecondaryScreen()
+            }
+        }
+    }
+
+    internal fun quitGameFromDualScreen() {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                setCtrlSkipLatched(false)
+                finish()
+            }
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         launchedGameRoot?.let { outState.putString(EXTRA_GAME_ROOT, it) }

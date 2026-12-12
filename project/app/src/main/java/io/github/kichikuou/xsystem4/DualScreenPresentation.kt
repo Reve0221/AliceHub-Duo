@@ -33,7 +33,7 @@ internal class DualScreenPresentation(
             context = context,
             isPreviewMode = false,
             onInputFocusRequested = { needFocus -> setWindowInputFocusable(needFocus) },
-            onCloseRequested = { dismiss() }
+            onCloseRequested = { DualScreenSessionBridge.dismissByUser() }
         )
         consoleView = console
         setContentView(console)

@@ -22,7 +22,8 @@ internal class DualScreenSettingsView(
     private val accentColor: Int,
     private val isPreviewMode: Boolean,
     private val onSettingsChanged: () -> Unit,
-    private val onCloseRequested: () -> Unit
+    private val onCloseRequested: () -> Unit,
+    private val onQuitGameRequested: () -> Unit
 ) : ScrollView(context) {
 
     private var cfg: DualScreenSettings = DualScreenConfig.load(context)
@@ -254,19 +255,33 @@ internal class DualScreenSettingsView(
         }
         val closeBtn = DualScreenDeckPalette.makePillButton(
             context,
-            label = tr("关闭下屏控制台", "下画面を閉じる", "Close Console"),
-            accent = DualScreenDeckPalette.STATUS_DANGER,
-            active = true,
+            label = tr("关闭下屏界面", "下画面を閉じる", "Hide Bottom"),
+            accent = accentColor,
+            active = false,
             textSizeDp = 11.5f,
-            padHDp = 10f,
+            padHDp = 8f,
             padVDp = 9f
         ).apply {
             setOnClickListener { onCloseRequested() }
         }
+        val quitGameBtn = DualScreenDeckPalette.makePillButton(
+            context,
+            label = tr("退出游戏", "ゲーム終了", "Exit Game"),
+            accent = DualScreenDeckPalette.STATUS_DANGER,
+            active = true,
+            textSizeDp = 11.5f,
+            padHDp = 8f,
+            padVDp = 9f
+        ).apply {
+            setOnClickListener { onQuitGameRequested() }
+        }
         actionsRow.addView(resetBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             marginEnd = gap
         })
-        actionsRow.addView(closeBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        actionsRow.addView(closeBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = gap
+        })
+        actionsRow.addView(quitGameBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(actionsRow)
 
         addView(root)

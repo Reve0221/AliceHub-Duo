@@ -20,6 +20,17 @@ def readGitCommit = { boolean shortHash ->
     }
 }
 
+def readGitCommitCount = {
+    try {
+        def proc = ['git', 'rev-list', '--count', 'HEAD'].execute(null, rootProject.projectDir)
+        proc.waitFor()
+        def out = proc.in.text.trim()
+        return out ==~ /[0-9]+/ ? out.toInteger() : 1024
+    } catch (Exception ignored) {
+        return 1024
+    }
+}
+
 android {
     if (buildAsApplication) {
         namespace "io.github.kichikuou.xsystem4"
@@ -33,10 +44,13 @@ android {
         minSdkVersion 26
         targetSdkVersion 34
         ndk { abiFilters 'arm64-v8a' }
-        def ciRunNumber = (project.findProperty('APP_VERSION_CODE')
-                ?: System.getenv('APP_VERSION_CODE')
-                ?: System.getenv('GITHUB_RUN_NUMBER'))?.toString()?.trim()
-        versionCode (ciRunNumber ? (100 + ciRunNumber.toInteger()) : 4)
+        def explicitVersionCode = (project.findProperty('APP_VERSION_CODE')
+                ?: System.getenv('APP_VERSION_CODE'))?.toString()?.trim()
+        def ciRunNumber = System.getenv('GITHUB_RUN_NUMBER')?.toString()?.trim()
+        def gitCount = readGitCommitCount()
+        versionCode (explicitVersionCode
+                ? explicitVersionCode.toInteger()
+                : Math.max(gitCount, ciRunNumber ? (100 + ciRunNumber.toInteger()) : 1024))
         def configuredVersionName = (project.findProperty('APP_VERSION_NAME')
                 ?: System.getenv('APP_VERSION_NAME'))?.toString()?.trim()
         versionName (configuredVersionName ? configuredVersionName : readGitCommit(true))

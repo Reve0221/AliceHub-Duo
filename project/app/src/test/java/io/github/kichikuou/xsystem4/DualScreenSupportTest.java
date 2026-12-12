@@ -264,4 +264,16 @@ public class DualScreenSupportTest {
         assertNotNull(controller.get());
         controller.pause().destroy();
     }
+
+    @Test
+    public void dismissByUserPreventsAutoReopenUntilExplicitReopen() {
+        DualScreenSessionBridge.INSTANCE.reopenCompanionByUser();
+        assertFalse(DualScreenSessionBridge.INSTANCE.getUserDismissedInCurrentSession());
+
+        DualScreenSessionBridge.INSTANCE.dismissByUser();
+        assertTrue(DualScreenSessionBridge.INSTANCE.getUserDismissedInCurrentSession());
+
+        DualScreenSessionBridge.INSTANCE.reopenCompanionByUser();
+        assertFalse(DualScreenSessionBridge.INSTANCE.getUserDismissedInCurrentSession());
+    }
 }

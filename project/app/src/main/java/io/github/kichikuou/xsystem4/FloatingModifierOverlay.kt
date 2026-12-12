@@ -1001,6 +1001,19 @@ class FloatingModifierOverlay(private val activity: Activity) {
                 )
             )
         }
+        if (xsAct != null && !DualScreenSessionBridge.isCompanionActive()) {
+            val secondary = DualScreenDisplayDetector.findSecondaryDisplay(
+                activity,
+                excludeDisplayId = DualScreenDisplayDetector.getCurrentDisplayId(activity)
+            )
+            if (secondary != null) {
+                menuEntries.add(
+                    tr("打开双屏下屏控制台", "サブ画面コンソールを開く", "Open Bottom Screen Console") to {
+                        DualScreenSessionBridge.reopenCompanionByUser()
+                    }
+                )
+            }
+        }
         menuEntries.add(
             tr("快速重启游戏…", "ゲームをリスタート…", "Quick Restart Game…") to {
                 dialogBuilder()

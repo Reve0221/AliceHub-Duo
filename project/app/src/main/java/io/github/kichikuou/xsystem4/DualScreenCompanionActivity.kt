@@ -54,7 +54,11 @@ class DualScreenCompanionActivity : Activity() {
                 }
             },
             onCloseRequested = {
-                finish()
+                if (isPreviewMode) {
+                    finish()
+                } else {
+                    DualScreenSessionBridge.dismissByUser()
+                }
             }
         )
         consoleView = console

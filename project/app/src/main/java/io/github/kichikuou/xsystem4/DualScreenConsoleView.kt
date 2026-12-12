@@ -1,5 +1,6 @@
 package io.github.kichikuou.xsystem4
 
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Typeface
 import android.os.Handler
@@ -164,10 +165,22 @@ internal class DualScreenConsoleView(
             setOnClickListener { DualScreenSessionBridge.captureScreenshot() }
         }
 
+        val topExitGameBtn = DualScreenDeckPalette.makePillButton(
+            context,
+            label = DualScreenDeckPalette.tr(context, "退出游戏", "終了", "Exit"),
+            accent = DualScreenDeckPalette.STATUS_DANGER,
+            active = false,
+            textSizeDp = 10.5f,
+            padHDp = 8f,
+            padVDp = 4f
+        ).apply {
+            setOnClickListener { confirmAndQuitGame() }
+        }
+
         val topCloseBtn = DualScreenDeckPalette.makePillButton(
             context,
             label = "✕",
-            accent = DualScreenDeckPalette.STATUS_DANGER,
+            accent = DualScreenDeckPalette.TEXT_SECONDARY,
             active = false,
             textSizeDp = 11f,
             padHDp = 8f,
@@ -186,6 +199,9 @@ internal class DualScreenConsoleView(
             marginEnd = topGap
         })
         topBar.addView(topShotBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = topGap
+        })
+        topBar.addView(topExitGameBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
             marginEnd = topGap
         })
         topBar.addView(topCloseBtn)
@@ -345,7 +361,8 @@ internal class DualScreenConsoleView(
                     performanceView?.refreshControlStates()
                     guideView?.rebuildQuickChips()
                 },
-                onCloseRequested = onCloseRequested
+                onCloseRequested = onCloseRequested,
+                onQuitGameRequested = { confirmAndQuitGame() }
             ).also {
                 settingsView = it
                 contentHost.addView(it, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -403,6 +420,32 @@ internal class DualScreenConsoleView(
         val batPart = if (snap.batteryPct >= 0) " · ${snap.batteryPct}%" else ""
         val tempPart = if (snap.batteryTempC > 0f) String.format(Locale.US, " %.0f°C", snap.batteryTempC) else ""
         liveStatusChip.text = "$fpsPart$speedPart$batPart$tempPart"
+    }
+
+    private fun confirmAndQuitGame() {
+        if (isPreviewMode || !DualScreenSessionBridge.isGameSessionLive()) {
+            onCloseRequested()
+            return
+        }
+        try {
+            AlertDialog.Builder(context)
+                .setTitle(DualScreenDeckPalette.tr(context, "退出游戏", "ゲーム終了", "Exit Game"))
+                .setMessage(
+                    DualScreenDeckPalette.tr(
+                        context,
+                        "确定要退出当前正在运行的游戏吗？请确认游戏进度已保存。",
+                        "実行中のゲームを終了しますか？セーブ済みかご確認ください。",
+                        "Exit the running game now? Make sure your progress is saved."
+                    )
+                )
+                .setPositiveButton(DualScreenDeckPalette.tr(context, "退出游戏", "終了する", "Exit")) { _, _ ->
+                    DualScreenSessionBridge.requestQuitGame()
+                }
+                .setNegativeButton(DualScreenDeckPalette.tr(context, "取消", "キャンセル", "Cancel"), null)
+                .show()
+        } catch (_: Throwable) {
+            DualScreenSessionBridge.requestQuitGame()
+        }
     }
 
     fun handleBackPressed(): Boolean {
