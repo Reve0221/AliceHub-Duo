@@ -33,6 +33,11 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
+          cache: 'gradle'
+          cache-dependency-path: |
+            project/build.gradle
+            project/app/build.gradle
+            project/gradle/wrapper/gradle-wrapper.properties
 
       - name: Install Dependencies
         run: |
@@ -71,7 +76,16 @@ jobs:
           cd project
           sed -i 's/\r$//' ./gradlew
           chmod +x ./gradlew
-          ./gradlew testDebugUnitTest --tests "io.github.kichikuou.xsystem4.DualScreenSupportTest"
+          for attempt in 1 2 3; do
+            if ./gradlew testDebugUnitTest --tests "io.github.kichikuou.xsystem4.DualScreenSupportTest"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "::warning::Unit test task failed (attempt ${attempt}/3), retrying in 15s..."
+            sleep 15
+          done
 
       - name: Build APK
         id: build_apk
