@@ -3,9 +3,16 @@
 buildscript {
     ext.kotlin_version = '1.7.20'
     repositories {
-        google()
-        maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
-        mavenCentral()
+        if (System.getenv('CI')?.equalsIgnoreCase('true')) {
+            google()
+            maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+            mavenCentral()
+        } else {
+            maven { url 'https://maven.aliyun.com/repository/google' }
+            maven { url 'https://maven.aliyun.com/repository/public' }
+            google()
+            mavenCentral()
+        }
     }
     dependencies {
         classpath 'com.android.tools.build:gradle:8.7.3'
@@ -18,9 +25,16 @@ buildscript {
 
 allprojects {
     repositories {
-        google()
-        maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
-        mavenCentral()
+        if (System.getenv('CI')?.equalsIgnoreCase('true')) {
+            google()
+            maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+            mavenCentral()
+        } else {
+            maven { url 'https://maven.aliyun.com/repository/google' }
+            maven { url 'https://maven.aliyun.com/repository/public' }
+            google()
+            mavenCentral()
+        }
     }
 }
 

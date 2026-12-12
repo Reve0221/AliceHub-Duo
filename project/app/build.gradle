@@ -24,7 +24,7 @@ android {
     if (buildAsApplication) {
         namespace "io.github.kichikuou.xsystem4"
     }
-    compileSdkVersion 34
+    compileSdkVersion 35
     buildFeatures {
         buildConfig true
     }
@@ -119,6 +119,12 @@ android {
     }
     testOptions {
         unitTests.includeAndroidResources = true
+        unitTests.all {
+            if (!System.getenv('CI')?.equalsIgnoreCase('true')) {
+                systemProperty 'robolectric.dependency.repo.id', 'aliyun'
+                systemProperty 'robolectric.dependency.repo.url', 'https://maven.aliyun.com/repository/public'
+            }
+        }
     }
     lint {
         abortOnError false
