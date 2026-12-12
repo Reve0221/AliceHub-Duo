@@ -141,7 +141,7 @@ jobs:
           fi
 
           if [ "${APK_SIGNED}" != "true" ]; then
-            "${APKSIGNER}" verify AliceHub-Duo-arm64-v8a-debug-signed.apk
+            "${APKSIGNER}" verify --print-certs AliceHub-Duo-arm64-v8a-debug-signed.apk
             AAPT2=$(ls -1 "${SDK_ROOT}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1 || true)
             if [ -n "${AAPT2}" ] && [ -x "${AAPT2}" ]; then
               "${AAPT2}" dump badging AliceHub-Duo-arm64-v8a-debug-signed.apk | head -n 5
