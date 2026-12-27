@@ -115,7 +115,56 @@ static void scene_ensure_sorted(void)
 }
 
 static Texture wp = {0};
+static int wp_cg_no = 0;
 static bool scene_reset_registered = false;
+static bool scene_redraw_registered = false;
+
+#if defined(__GNUC__) && defined(__ELF__)
+extern void gfx_register_post_reset_redraw(gfx_post_reset_redraw_fn fn) __attribute__((weak));
+extern void gfx_texture_set_backup_priority(struct texture *t,
+		enum gfx_texture_backup_priority priority) __attribute__((weak));
+extern void sprite_call_plugins(void) __attribute__((weak));
+#endif
+
+static void scene_mark_wp_reloadable(void)
+{
+#if defined(__GNUC__) && defined(__ELF__)
+	void (*volatile fn)(struct texture *, enum gfx_texture_backup_priority) = gfx_texture_set_backup_priority;
+	if (fn)
+		fn(&wp, GFX_TEX_BACKUP_RELOADABLE);
+#else
+	gfx_texture_set_backup_priority(&wp, GFX_TEX_BACKUP_RELOADABLE);
+#endif
+}
+
+static void scene_post_reset_redraw(void)
+{
+	if (!wp.handle && TAILQ_EMPTY(&sprite_list))
+		return;
+#if defined(__GNUC__) && defined(__ELF__)
+	void (*volatile call_plugins)(void) = sprite_call_plugins;
+	if (call_plugins)
+		call_plugins();
+#else
+	sprite_call_plugins();
+#endif
+	scene_render();
+	scene_is_dirty = false;
+}
+
+static void scene_ensure_post_reset_redraw_registered(void)
+{
+	if (scene_redraw_registered)
+		return;
+	scene_redraw_registered = true;
+#if defined(__GNUC__) && defined(__ELF__)
+	void (*volatile fn)(gfx_post_reset_redraw_fn) = gfx_register_post_reset_redraw;
+	if (fn)
+		fn(scene_post_reset_redraw);
+#else
+	gfx_register_post_reset_redraw(scene_post_reset_redraw);
+#endif
+}
 
 #if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 void scene_end_session(void)
@@ -124,7 +173,9 @@ void scene_end_session(void)
 		scene_unregister_sprite(TAILQ_FIRST(&sprite_list));
 	sprite_list_dirty = false;
 	gfx_delete_texture(&wp);
+	wp_cg_no = 0;
 	scene_reset_registered = false;
+	scene_redraw_registered = false;
 	id_counter = 0;
 	scene_dirty();
 }
@@ -133,7 +184,16 @@ void scene_end_session(void)
 static void scene_on_gl_reset(void *user)
 {
 	(void)user;
-	gfx_remap_texture(&wp);
+	if (!gfx_remap_texture(&wp) && wp_cg_no > 0) {
+		bool owned = false;
+		const struct cg *cg = sprite_cg_cache_load_by_id(wp_cg_no, &owned);
+		if (cg) {
+			gfx_init_texture_with_cg(&wp, (struct cg *)cg);
+			scene_mark_wp_reloadable();
+			if (owned)
+				cg_free((struct cg *)cg);
+		}
+	}
 	scene_dirty();
 }
 
@@ -141,6 +201,7 @@ void scene_register_sprite(struct sprite *sp)
 {
 	if (!sp || sp->in_scene)
 		return;
+	scene_ensure_post_reset_redraw_registered();
 
 	if (!sp->id)
 		sp->id = ++id_counter;
@@ -210,6 +271,7 @@ void scene_render(void)
 int scene_set_wp(int cg_no) {
 	if (!cg_no) {
 		gfx_delete_texture(&wp);
+		wp_cg_no = 0;
 		scene_dirty();
 		return 1;
 	}
@@ -223,8 +285,11 @@ int scene_set_wp(int cg_no) {
 		gfx_register_reset_callback(scene_on_gl_reset, NULL);
 		scene_reset_registered = true;
 	}
+	scene_ensure_post_reset_redraw_registered();
 	gfx_delete_texture(&wp);
 	gfx_init_texture_with_cg(&wp, (struct cg *)cg);
+	wp_cg_no = cg_no;
+	scene_mark_wp_reloadable();
 	if (owned)
 		cg_free((struct cg *)cg);
 	scene_dirty();
@@ -244,7 +309,9 @@ int scene_set_wp_texture(Texture *tex)
 		gfx_register_reset_callback(scene_on_gl_reset, NULL);
 		scene_reset_registered = true;
 	}
+	scene_ensure_post_reset_redraw_registered();
 	gfx_delete_texture(&wp);
+	wp_cg_no = 0;
 	if (!tex || !tex->handle || tex->w <= 0 || tex->h <= 0) {
 		scene_dirty();
 		return 0;
@@ -353,6 +420,7 @@ bool scene_quickload_wp(const uint8_t *data, size_t len)
 {
 	if (!data || len == 0) {
 		gfx_delete_texture(&wp);
+		wp_cg_no = 0;
 		scene_dirty();
 		return true;
 	}
@@ -372,7 +440,9 @@ bool scene_quickload_wp(const uint8_t *data, size_t len)
 		gfx_register_reset_callback(scene_on_gl_reset, NULL);
 		scene_reset_registered = true;
 	}
+	scene_ensure_post_reset_redraw_registered();
 	gfx_delete_texture(&wp);
+	wp_cg_no = 0;
 	gfx_init_texture_with_pixels(&wp, w, h, buffer_data(&r));
 	scene_dirty();
 	return true;

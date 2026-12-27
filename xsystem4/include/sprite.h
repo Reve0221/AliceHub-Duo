@@ -76,6 +76,10 @@ struct sact_sprite {
 	int no;
 	// The CG number attached to the sprite.
 	int cg_no;
+	// Whether cg_no was loaded via 2x upscale (SP_SetCG2X).
+	bool cg_is_2x;
+	// File path if loaded via SP_SetCGFromFile (for GL context loss reload).
+	char *cg_file_path;
 	// The sprite is suspended. The exact meaning of this is unknown.
 	bool suspended;
 	// (optional) Draw plugin bound to this sprite.
@@ -122,6 +126,7 @@ const struct cg *sprite_cg_cache_load_by_name(const char *name, int *id_out, boo
 bool sprite_cg_cache_get_metrics_by_id(int cg_no, struct cg_metrics *metrics_out);
 bool sprite_cg_cache_get_metrics_by_name(const char *name, struct cg_metrics *metrics_out);
 struct texture *sprite_get_texture(struct sact_sprite *sp);
+bool sprite_reload_cg(struct sact_sprite *sp);
 void sprite_set_cg(struct sact_sprite *sp, struct cg *cg);
 void sprite_set_cg_2x(struct sact_sprite *sp, struct cg *cg);
 int sprite_set_cg_from_asset(struct sact_sprite *sp, int cg_no);

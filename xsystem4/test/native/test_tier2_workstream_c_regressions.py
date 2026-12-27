@@ -1083,6 +1083,8 @@ float gfx_scale_line_pitch(float pitch) { return pitch; }
 int gfx_overflow_guard_enabled(void) { return 1; }
 struct cJSON;
 struct cJSON *sprite_to_json(struct sact_sprite *sp, bool verbose) { (void)sp;(void)verbose; return NULL; }
+Texture *gfx_main_surface(void) { static Texture ms = { .handle = 1, .w = 640, .h = 480 }; return &ms; }
+void gfx_texture_set_backup_priority(Texture *t, enum gfx_texture_backup_priority p) { (void)t;(void)p; }
 void RE_plugin_detach_sprite(struct draw_plugin *plugin) { (void)plugin; }
 GLint glGetUniformLocation(GLuint p, const GLchar *n) { (void)p;(void)n; return 0; }
 void glUniform1f(GLint l, GLfloat v) { (void)l;(void)v; }
@@ -1385,6 +1387,7 @@ int main(void) {
 
     def test_xsystem4_caller_wiring_sact2_chipmunk_cgmanager_scene_asset_manager(self) -> None:
         """Verify SACT2, ChipmunkSpriteEngine, CGManager, scene_set_wp, asset_manager, system4, and resume wiring."""
+        sprite_reload_cg_fn = extract_function("src/sprite.c", "sprite_reload_cg")
         sact_init_fn = extract_function("src/hll/SACT2.c", "sact_init")
         sact_fini_fn = extract_function("src/hll/SACT2.c", "sact_ModuleFini")
         sact_reset_fn = extract_function("src/hll/SACT2.c", "sact_on_gl_reset")
@@ -1486,8 +1489,10 @@ static struct sact_sprite **sprites = NULL;
 static int nr_sprites = 0;
 static const struct ain *s_update_view_ain = NULL;
 static bool s_update_view_present = false;
+static int next_z2 = 0;
 static uint32_t s_last_update_ms = 0;
 static bool s_has_last_update = false;
+static uint32_t s_last_idle_mod_ms = 0;
 
 int gfx_init(void) {{ return 0; }}
 void gfx_font_init(void) {{}}
@@ -1498,6 +1503,10 @@ void gfx_set_clear_color(int r, int g, int b, int a) {{ (void)r;(void)g;(void)b;
 void gfx_delete_texture(Texture *t) {{ if (t) memset(t, 0, sizeof(*t)); }}
 bool gfx_remap_texture(Texture *t) {{ (void)t; return false; }}
 void gfx_register_reset_callback(gfx_reset_callback cb, void *u) {{ (void)cb;(void)u; }}
+void gfx_texture_set_backup_priority(Texture *t, enum gfx_texture_backup_priority p) {{ (void)t;(void)p; }}
+struct cg *cg_load_file(const char *path) {{ (void)path; return NULL; }}
+static void sprite_upload_cg_2x(struct sact_sprite *sp, struct cg *cg) {{ (void)sp;(void)cg; }}
+void sprite_text_refresh_font_scale(struct sact_sprite *sp) {{ (void)sp; }}
 void gfx_init_texture_with_cg(Texture *t, struct cg *cg) {{ t->handle = 9; t->w = cg->metrics.w; t->h = cg->metrics.h; }}
 void gfx_init_texture_rgb(Texture *t, int w, int h, SDL_Color c) {{ (void)c; t->handle = 9; t->w = w; t->h = h; }}
 void gfx_init_texture_with_pixels(Texture *t, int w, int h, void *p) {{ (void)p; t->handle = 9; t->w = w; t->h = h; }}
@@ -1528,6 +1537,7 @@ static struct sact_sprite *sact_alloc_sprite(int sp) {{
 #include "scene.c"
 #include "hll/CGManager.c"
 
+{sprite_reload_cg_fn}
 {sact_reset_fn}
 {sact_init_fn}
 {sact_fini_fn}
@@ -1557,6 +1567,7 @@ int main(void) {{
 
     // 4. sact_on_gl_reset uses sprite_cg_cache_load_by_id & respects owned flag
     struct sact_sprite *sp0 = sact_alloc_sprite(0);
+    sp0->sp.in_scene = true;
     sp0->cg_no = 7;
     g_load_returns_owned = false;
     sact_on_gl_reset(NULL);

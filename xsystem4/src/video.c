@@ -399,6 +399,7 @@ struct tracked_tex_entry {
 	bool skip_backup;
 	bool rgb_only;
 	bool has_remap_alias;
+	uint8_t backup_priority; /* enum gfx_texture_backup_priority */
 	uint8_t state; /* 0 = empty, 1 = occupied, 2 = tombstone */
 	uint8_t alpha_state; /* enum tex_alpha_state */
 	uint8_t *alpha_mask; /* 1bpp bitmask when alpha_state == TEX_ALPHA_MASK */
@@ -413,6 +414,7 @@ struct backup_tex_entry {
 	GLint wrap_s;
 	GLint wrap_t;
 	bool rgb_only;
+	uint8_t backup_priority;
 	uint8_t *pixels;
 };
 
@@ -444,6 +446,7 @@ static size_t remap_cap = 0;
 static size_t remap_count = 0;
 static struct reset_cb_entry *reset_callbacks = NULL;
 static size_t nr_reset_callbacks = 0;
+static gfx_post_reset_redraw_fn post_reset_redraw_cb = NULL;
 static bool gfx_initialized = false;
 static atomic_bool gfx_sdl_video_active = false;
 static bool gfx_recovering = false;
@@ -503,6 +506,7 @@ static void track_live_texture(GLuint handle, int w, int h, GLenum internal_form
 			live_tex_table[idx].internal_format = internal_format;
 			live_tex_table[idx].skip_backup = skip_backup;
 			live_tex_table[idx].rgb_only = rgb_only;
+			live_tex_table[idx].backup_priority = GFX_TEX_BACKUP_REQUIRED;
 			live_tex_table[idx].alpha_state = rgb_only ? TEX_ALPHA_NONZERO : TEX_ALPHA_UNKNOWN;
 			return;
 		}
@@ -520,6 +524,7 @@ static void track_live_texture(GLuint handle, int w, int h, GLenum internal_form
 		.internal_format = internal_format,
 		.skip_backup = skip_backup,
 		.rgb_only = rgb_only,
+		.backup_priority = GFX_TEX_BACKUP_REQUIRED,
 		.state = 1,
 		.alpha_state = rgb_only ? TEX_ALPHA_NONZERO : TEX_ALPHA_UNKNOWN,
 		.alpha_mask = NULL,
@@ -539,6 +544,29 @@ static struct tracked_tex_entry *find_live_texture(GLuint handle)
 		idx = (idx + 1) & mask;
 	}
 	return NULL;
+}
+
+static void demote_reloadable_texture_on_write(GLuint handle)
+{
+	struct tracked_tex_entry *e = find_live_texture(handle);
+	if (e && e->backup_priority == GFX_TEX_BACKUP_RELOADABLE)
+		e->backup_priority = GFX_TEX_BACKUP_REQUIRED;
+}
+
+void gfx_texture_set_backup_priority(struct texture *t, enum gfx_texture_backup_priority priority)
+{
+	if (!t || !t->handle)
+		return;
+	if (!gfx_remap_texture(t) && !t->handle)
+		return;
+	struct tracked_tex_entry *e = find_live_texture(t->handle);
+	if (e)
+		e->backup_priority = (uint8_t)priority;
+}
+
+void gfx_register_post_reset_redraw(gfx_post_reset_redraw_fn fn)
+{
+	post_reset_redraw_cb = fn;
 }
 
 static bool is_rgb_only_texture(GLuint handle)
@@ -914,7 +942,8 @@ static bool s_desktop_pacer_active = false;
 static bool wait_vsync = true;
 
 #define EGL_DRAW_SURFACE_ENUM 0x3059
-#define ANDROID_CONTEXT_BACKUP_BUDGET_NS 200000000LL
+#define ANDROID_CONTEXT_BACKUP_BUDGET_NS 300000000LL
+#define ANDROID_CONTEXT_BACKUP_PASS2_BUDGET_NS 150000000LL
 typedef void *(*pfn_eglGetCurrentDisplay_t)(void);
 typedef void *(*pfn_eglGetCurrentSurface_t)(int readdraw);
 typedef void *(*pfn_eglGetCurrentContext_t)(void);
@@ -1098,36 +1127,49 @@ void gfx_prepare_context_backup(void)
 			gfx_rgb_texture_format(), true, NULL, &backup_main_surface);
 	}
 
-	/* Cap auxiliary texture snapshots so backgrounding never causes OOM aborts or stalls surface teardown. */
+	/* Cap auxiliary texture snapshots so backgrounding never causes OOM aborts or stalls surface teardown.
+	 * Pass 0 snapshots irreplaceable dynamic/UI/DrawGraph textures first so reloadable CGs (Pass 1) and
+	 * rebuildable caches (Pass 2) never starve them when time or memory budgets are tight. */
 	size_t backup_budget = 64u * 1024u * 1024u;
 #ifdef __ANDROID__
 	int64_t backup_start_ns = android_monotonic_ns();
 #endif
-	for (size_t i = 0; i < live_tex_cap && backup_budget > 0; i++) {
+	for (int pass = 0; pass < 3 && backup_budget > 0; pass++) {
+		for (size_t i = 0; i < live_tex_cap && backup_budget > 0; i++) {
+			struct tracked_tex_entry *e = &live_tex_table[i];
+			if (e->state != 1 || e->skip_backup || !e->handle || e->handle == main_surface.handle)
+				continue;
+			if (e->backup_priority != (uint8_t)pass)
+				continue;
 #ifdef __ANDROID__
-		if (backup_start_ns > 0 &&
-		    (android_monotonic_ns() - backup_start_ns) >= ANDROID_CONTEXT_BACKUP_BUDGET_NS)
-			break;
-#endif
-		struct tracked_tex_entry *e = &live_tex_table[i];
-		if (e->state != 1 || e->skip_backup || !e->handle || e->handle == main_surface.handle)
-			continue;
-		struct backup_tex_entry snap;
-		if (!snapshot_texture_pixels(e->handle, e->w, e->h, e->internal_format, e->rgb_only,
-				&backup_budget, &snap))
-			continue;
-		if (backup_tex_count == backup_tex_cap) {
-			size_t ncap = backup_tex_cap ? backup_tex_cap * 2 : 64;
-			struct backup_tex_entry *nlist = realloc(backup_tex_list, ncap * sizeof(*backup_tex_list));
-			if (!nlist) {
-				free(snap.pixels);
-				break;
+			if (backup_start_ns > 0) {
+				int64_t elapsed_ns = android_monotonic_ns() - backup_start_ns;
+				int64_t limit_ns = (pass == 0)
+					? ANDROID_CONTEXT_BACKUP_BUDGET_NS
+					: ANDROID_CONTEXT_BACKUP_PASS2_BUDGET_NS;
+				if (elapsed_ns >= limit_ns)
+					goto backup_done;
 			}
-			backup_tex_list = nlist;
-			backup_tex_cap = ncap;
+#endif
+			struct backup_tex_entry snap;
+			if (!snapshot_texture_pixels(e->handle, e->w, e->h, e->internal_format, e->rgb_only,
+					&backup_budget, &snap))
+				continue;
+			snap.backup_priority = e->backup_priority;
+			if (backup_tex_count == backup_tex_cap) {
+				size_t ncap = backup_tex_cap ? backup_tex_cap * 2 : 64;
+				struct backup_tex_entry *nlist = realloc(backup_tex_list, ncap * sizeof(*backup_tex_list));
+				if (!nlist) {
+					free(snap.pixels);
+					goto backup_done;
+				}
+				backup_tex_list = nlist;
+				backup_tex_cap = ncap;
+			}
+			backup_tex_list[backup_tex_count++] = snap;
 		}
-		backup_tex_list[backup_tex_count++] = snap;
 	}
+backup_done:
 
 	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 	offscreen_read_tex = 0;
@@ -2953,6 +2995,7 @@ void gfx_fini(void)
 	free(reset_callbacks);
 	reset_callbacks = NULL;
 	nr_reset_callbacks = 0;
+	post_reset_redraw_cb = NULL;
 #if defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS)
 	if (sdl.gl.context) {
 		SDL_GL_DeleteContext(sdl.gl.context);
@@ -4344,12 +4387,14 @@ bool gfx_recover_gl_if_needed(void)
 	main_surface.handle = 0;
 	main_surface.ctx_gen = 0;
 
+	bool restored_main_surface = false;
 	gl_initialize();
 	if (mw > 0 && mh > 0) {
 		main_surface_init(mw, mh);
 		if (has_backup_main_surface && backup_main_surface.pixels &&
 		    backup_main_surface.w == mw && backup_main_surface.h == mh) {
 			upload_backup_entry(&backup_main_surface, main_surface.handle);
+			restored_main_surface = true;
 		} else {
 			glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
 			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -4367,8 +4412,11 @@ bool gfx_recover_gl_if_needed(void)
 		glGenTextures(1, &new_handle);
 		GLenum tracked_fmt = upload_backup_entry(b, new_handle);
 		track_live_texture(new_handle, b->w, b->h, tracked_fmt, false, b->rgb_only);
+		struct tracked_tex_entry *live = find_live_texture(new_handle);
+		if (live)
+			live->backup_priority = b->backup_priority;
 		if (!b->rgb_only && b->internal_format == GL_RGBA && b->pixels)
-			build_alpha_mask_from_bytes(find_live_texture(new_handle), b->pixels + 3, 4, NULL);
+			build_alpha_mask_from_bytes(live, b->pixels + 3, 4, NULL);
 		remap_insert(prev_gen, b->old_handle, gfx_ctx_gen, new_handle);
 	}
 	// Advance pre-existing multi-reset remap chains using the new mappings.
@@ -4394,6 +4442,13 @@ bool gfx_recover_gl_if_needed(void)
 	if (sdl.w > 0 && sdl.h > 0)
 		glViewport(0, 0, sdl.w, sdl.h);
 	apply_draw_target_color_mask(main_surface.handle);
+	if (!restored_main_surface && post_reset_redraw_cb && main_surface.handle && main_surface_fb) {
+		post_reset_redraw_cb();
+		glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
+		if (sdl.w > 0 && sdl.h > 0)
+			glViewport(0, 0, sdl.w, sdl.h);
+		apply_draw_target_color_mask(main_surface.handle);
+	}
 #if defined(__ANDROID__) || defined(ALICEHUB_OHOS)
 	wait_vsync = effective_wait_vsync(wait_vsync);
 	SDL_GL_SetSwapInterval(wait_vsync ? 1 : 0);
@@ -4635,6 +4690,7 @@ void gfx_update_texture_with_pixels(struct texture *t, void *pixels)
 	    live->internal_format == GL_RGBA && !live->rgb_only) {
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 		invalidate_live_texture_alpha(t->handle);
+		demote_reloadable_texture_on_write(t->handle);
 	} else {
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t->w, t->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 		track_live_texture(t->handle, t->w, t->h, GL_RGBA, false, false);
@@ -4896,6 +4952,7 @@ void gfx_begin_draw_target(Texture *t)
 		return;
 	t->opaque = false;
 	invalidate_live_texture_alpha(t->handle);
+	demote_reloadable_texture_on_write(t->handle);
 	if (pinned_draw_tex == t->handle && pinned_draw_bound && offscreen_draw_tex == t->handle)
 		return;
 	pinned_draw_tex = t->handle;
@@ -4961,6 +5018,7 @@ GLuint gfx_set_framebuffer(GLenum target, Texture *t, int x, int y, int w, int h
 		frame_presented_for_update_view = false;
 	t->opaque = false;
 	invalidate_live_texture_alpha(t->handle);
+	demote_reloadable_texture_on_write(t->handle);
 	if (target == GL_DRAW_FRAMEBUFFER && pinned_draw_bound && pinned_draw_tex == t->handle) {
 		glViewport(x, y, w, h);
 		apply_draw_target_color_mask(t->handle);

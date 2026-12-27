@@ -134,8 +134,16 @@ void gfx_mark_frame_presented(void);
 void gfx_clear_frame_presented(void);
 bool gfx_consume_frame_presented(void);
 typedef void (*gfx_reset_callback)(void *user);
+typedef void (*gfx_post_reset_redraw_fn)(void);
+enum gfx_texture_backup_priority {
+	GFX_TEX_BACKUP_REQUIRED = 0,
+	GFX_TEX_BACKUP_RELOADABLE = 1,
+	GFX_TEX_BACKUP_CACHE = 2,
+};
 void gfx_register_reset_callback(gfx_reset_callback cb, void *user);
 void gfx_unregister_reset_callback(gfx_reset_callback cb, void *user);
+void gfx_register_post_reset_redraw(gfx_post_reset_redraw_fn fn);
+void gfx_texture_set_backup_priority(struct texture *t, enum gfx_texture_backup_priority priority);
 GLuint gfx_remap_texture_handle(GLuint old_handle);
 bool gfx_remap_texture(struct texture *t);
 void gfx_prepare_context_backup(void);

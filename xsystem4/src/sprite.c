@@ -56,12 +56,21 @@ void sprite_init(struct sact_sprite *sp)
 
 static void sprite_text_ops_free(struct sact_sprite *sp);
 
+static void sprite_clear_cg_source(struct sact_sprite *sp)
+{
+	sp->cg_no = 0;
+	sp->cg_is_2x = false;
+	free(sp->cg_file_path);
+	sp->cg_file_path = NULL;
+}
+
 void sprite_free(struct sact_sprite *sp)
 {
 	scene_unregister_sprite(&sp->sp);
 	gfx_delete_texture(&sp->texture);
 	gfx_delete_texture(&sp->text.texture);
 	sprite_text_ops_free(sp);
+	sprite_clear_cg_source(sp);
 	if (sp->plugin) {
 		struct draw_plugin *plugin = sp->plugin;
 		sp->plugin = NULL;
@@ -76,10 +85,42 @@ void sprite_free(struct sact_sprite *sp)
 	sprite_init(sp);
 }
 
+static void sprite_upload_cg_2x(struct sact_sprite *sp, struct cg *cg);
+
+bool sprite_reload_cg(struct sact_sprite *sp)
+{
+	if (!sp)
+		return false;
+	if (sp->cg_no > 0) {
+		bool owned = false;
+		const struct cg *cg = sprite_cg_cache_load_by_id(sp->cg_no, &owned);
+		if (!cg)
+			return false;
+		if (sp->cg_is_2x)
+			sprite_upload_cg_2x(sp, (struct cg *)cg);
+		else
+			gfx_init_texture_with_cg(&sp->texture, (struct cg *)cg);
+		gfx_texture_set_backup_priority(&sp->texture, GFX_TEX_BACKUP_RELOADABLE);
+		if (owned)
+			cg_free((struct cg *)cg);
+		return sp->texture.handle != 0;
+	}
+	if (sp->cg_file_path && sp->cg_file_path[0]) {
+		struct cg *cg = cg_load_file(sp->cg_file_path);
+		if (!cg)
+			return false;
+		gfx_init_texture_with_cg(&sp->texture, cg);
+		gfx_texture_set_backup_priority(&sp->texture, GFX_TEX_BACKUP_RELOADABLE);
+		cg_free(cg);
+		return sp->texture.handle != 0;
+	}
+	return false;
+}
+
 static void sprite_init_texture(struct sact_sprite *sp)
 {
 	gfx_remap_texture(&sp->texture);
-	if (!sp->texture.handle) {
+	if (!sp->texture.handle && !sprite_reload_cg(sp)) {
 		if (sp->sp.has_alpha)
 			gfx_init_texture_rgba(&sp->texture, sp->rect.w, sp->rect.h, sp->color);
 		else
@@ -295,6 +336,8 @@ static void sprite_render(struct sprite *_sp)
 
 struct texture *sprite_get_texture(struct sact_sprite *sp)
 {
+	if (sp->no == -1)
+		return gfx_main_surface();
 	sprite_init_texture(sp);
 	return &sp->texture;
 }
@@ -306,6 +349,7 @@ static cJSON *_sprite_to_json(struct sprite *sp, bool verbose)
 
 void sprite_set_cg(struct sact_sprite *sp, struct cg *cg)
 {
+	sprite_clear_cg_source(sp);
 	gfx_delete_texture(&sp->texture);
 	gfx_init_texture_with_cg(&sp->texture, cg);
 	sp->rect.w = cg->metrics.w;
@@ -317,8 +361,7 @@ void sprite_set_cg(struct sact_sprite *sp, struct cg *cg)
 	sprite_dirty(sp);
 }
 
-// XXX: Only used in English Rance VI
-void sprite_set_cg_2x(struct sact_sprite *sp, struct cg *cg)
+static void sprite_upload_cg_2x(struct sact_sprite *sp, struct cg *cg)
 {
 	// load CG at 1x
 	Texture tmp;
@@ -336,15 +379,22 @@ void sprite_set_cg_2x(struct sact_sprite *sp, struct cg *cg)
 		gfx_init_texture_rgb(&sp->texture, w, h, c);
 	}
 	gfx_copy_stretch_with_alpha_map(&sp->texture, 0, 0, w, h, &tmp, 0, 0, cg->metrics.w, cg->metrics.h);
+	gfx_delete_texture(&tmp);
+}
 
-	sp->rect.w = w;
-	sp->rect.h = h;
+// XXX: Only used in English Rance VI
+void sprite_set_cg_2x(struct sact_sprite *sp, struct cg *cg)
+{
+	sprite_clear_cg_source(sp);
+	sprite_upload_cg_2x(sp, cg);
+
+	sp->rect.w = cg->metrics.w * 2;
+	sp->rect.h = cg->metrics.h * 2;
 	sp->sp.has_pixel = true;
 	sp->sp.has_alpha = cg->metrics.has_alpha;
 	sp->sp.render = sprite_render;
 	sp->sp.to_json = _sprite_to_json;
 	sprite_dirty(sp);
-	gfx_delete_texture(&tmp);
 }
 
 #define SPRITE_CG_CACHE_BUCKETS 256
@@ -846,8 +896,10 @@ int sprite_set_cg_from_asset(struct sact_sprite *sp, int cg_no)
 	const struct cg *cg = sprite_cg_cache_load_by_id(cg_no, &owned);
 	if (!cg)
 		return 0;
+	sprite_clear_cg_source(sp);
 	sprite_set_cg(sp, (struct cg *)cg);
 	sp->cg_no = cg_no;
+	gfx_texture_set_backup_priority(&sp->texture, GFX_TEX_BACKUP_RELOADABLE);
 	if (owned)
 		cg_free((struct cg *)cg);
 	return 1;
@@ -859,8 +911,11 @@ int sprite_set_cg_2x_from_asset(struct sact_sprite *sp, int cg_no)
 	const struct cg *cg = sprite_cg_cache_load_by_id(cg_no, &owned);
 	if (!cg)
 		return 0;
+	sprite_clear_cg_source(sp);
 	sprite_set_cg_2x(sp, (struct cg *)cg);
 	sp->cg_no = cg_no;
+	sp->cg_is_2x = true;
+	gfx_texture_set_backup_priority(&sp->texture, GFX_TEX_BACKUP_RELOADABLE);
 	if (owned)
 		cg_free((struct cg *)cg);
 	return 1;
@@ -873,8 +928,10 @@ int sprite_set_cg_by_name(struct sact_sprite *sp, const char *name)
 	const struct cg *cg = sprite_cg_cache_load_by_name(name, &cg_no, &owned);
 	if (!cg)
 		return 0;
-	sp->cg_no = cg_no;
 	sprite_set_cg(sp, (struct cg *)cg);
+	sp->cg_no = cg_no;
+	if (cg_no > 0)
+		gfx_texture_set_backup_priority(&sp->texture, GFX_TEX_BACKUP_RELOADABLE);
 	if (owned)
 		cg_free((struct cg *)cg);
 	return 1;
@@ -885,7 +942,10 @@ int sprite_set_cg_from_file(struct sact_sprite *sp, const char *path)
 	struct cg *cg = cg_load_file(path);
 	if (!cg)
 		return 0;
+	char *path_copy = path ? xstrdup(path) : NULL;
 	sprite_set_cg(sp, cg);
+	sp->cg_file_path = path_copy;
+	gfx_texture_set_backup_priority(&sp->texture, GFX_TEX_BACKUP_RELOADABLE);
 	cg_free(cg);
 	return 1;
 }
@@ -900,6 +960,7 @@ int sprite_save_cg(struct sact_sprite *sp, const char *path)
  */
 void sprite_init_color(struct sact_sprite *sp, int w, int h, int r, int g, int b, int a)
 {
+	sprite_clear_cg_source(sp);
 	sp->color = (SDL_Color) { .r = r, .g = g, .b = b, .a = (a >= 0 ? a : 255) };
 	sp->rect.w = w;
 	sp->rect.h = h;
@@ -939,7 +1000,11 @@ void sprite_init_copy(struct sact_sprite *dst, struct sact_sprite *src)
 	dst->rect.w = src->rect.w;
 	dst->rect.h = src->rect.h;
 	dst->surface_area = src->surface_area;
+	sprite_clear_cg_source(dst);
 	dst->cg_no = src->cg_no;
+	dst->cg_is_2x = src->cg_is_2x;
+	if (src->cg_file_path)
+		dst->cg_file_path = xstrdup(src->cg_file_path);
 	dst->sp.has_pixel = src->sp.has_pixel;
 	dst->sp.has_alpha = src->sp.has_alpha;
 	dst->sp.render = sprite_render;
@@ -1303,6 +1368,7 @@ static void sprite_text_replay(struct sact_sprite *sp)
 	// Reinitialize clean transparent text texture.
 	gfx_delete_texture(&sp->text.texture);
 	gfx_init_texture_rgba(&sp->text.texture, sp->rect.w, sp->rect.h, COLOR(0, 0, 0, 0));
+	gfx_texture_set_backup_priority(&sp->text.texture, GFX_TEX_BACKUP_CACHE);
 
 	// Partition ops into SET_POS-delimited blocks.
 	struct sprite_text_block blocks[64];
@@ -1505,8 +1571,10 @@ void sprite_text_draw(struct sact_sprite *sp, struct string *text, struct text_s
 {
 	if (!sp || !text || !ts)
 		return;
+	gfx_remap_texture(&sp->text.texture);
 	if (!sp->text.texture.handle) {
 		gfx_init_texture_rgba(&sp->text.texture, sp->rect.w, sp->rect.h, COLOR(0, 0, 0, 0));
+		gfx_texture_set_backup_priority(&sp->text.texture, GFX_TEX_BACKUP_CACHE);
 	}
 
 	ts->font_spacing = sp->text.char_space;
@@ -1644,6 +1712,8 @@ void sprite_text_copy(struct sact_sprite *dsp, struct sact_sprite *ssp)
 		gfx_init_texture_rgba(&dsp->text.texture, dsp->rect.w, dsp->rect.h, c);
 		gfx_copy(&dsp->text.texture, 0, 0, &ssp->text.texture, 0, 0, ssp->text.texture.w, ssp->text.texture.h);
 		gfx_copy_amap(&dsp->text.texture, 0, 0, &ssp->text.texture, 0, 0, ssp->text.texture.w, ssp->text.texture.h);
+		if (ssp->text.nr_ops > 0)
+			gfx_texture_set_backup_priority(&dsp->text.texture, GFX_TEX_BACKUP_CACHE);
 	}
 	dsp->text.home = ssp->text.home;
 	dsp->text.pos = ssp->text.pos;

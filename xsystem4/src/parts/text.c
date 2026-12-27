@@ -309,6 +309,22 @@ static bool atlas_verify_live_page(int p)
 	return true;
 }
 
+#if defined(__GNUC__) && defined(__ELF__)
+extern void gfx_texture_set_backup_priority(struct texture *t,
+		enum gfx_texture_backup_priority priority) __attribute__((weak));
+#endif
+
+static void parts_text_mark_cache_texture(struct texture *t)
+{
+#if defined(__GNUC__) && defined(__ELF__)
+	void (*volatile fn)(struct texture *, enum gfx_texture_backup_priority) = gfx_texture_set_backup_priority;
+	if (fn)
+		fn(t, GFX_TEX_BACKUP_CACHE);
+#else
+	gfx_texture_set_backup_priority(t, GFX_TEX_BACKUP_CACHE);
+#endif
+}
+
 static bool atlas_init_page(int p)
 {
 	struct parts_atlas_page *page = &atlas_pages[p];
@@ -320,6 +336,7 @@ static bool atlas_init_page(int p)
 		memset(page, 0, sizeof(*page));
 		return false;
 	}
+	parts_text_mark_cache_texture(&page->tex);
 	page->last_used = ++atlas_use_clock;
 	return true;
 }
@@ -944,6 +961,7 @@ static const char *parts_text_append_display_char(struct parts_text *t, const ch
 				gfx_set_draw_clip(NULL);
 			} else {
 				gfx_init_texture_rgba(&e->t_edge, tex_w, tex_h, (SDL_Color){0,0,0,0});
+				parts_text_mark_cache_texture(&e->t_edge);
 				gfx_render_text_edge_only(&e->t_edge, (float)pad_x, pad_y, glyph_bytes, &eff_ts);
 				e->edge_rect = (Rectangle){ 0, 0, tex_w, tex_h };
 			}
@@ -964,6 +982,7 @@ static const char *parts_text_append_display_char(struct parts_text *t, const ch
 			gfx_set_draw_clip(NULL);
 		} else {
 			gfx_init_texture_rgba(&e->t, tex_w, tex_h, (SDL_Color){0,0,0,0});
+			parts_text_mark_cache_texture(&e->t);
 			float raw_adv = gfx_render_text_core_only(&e->t, (float)pad_x, pad_y, glyph_bytes, &core_ts);
 			e->advance = parts_text_char_advance(raw_adv, &core_ts, glyph_bytes,
 					t->use_float_coordinates, key.outer_only_edges);

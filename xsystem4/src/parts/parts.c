@@ -620,7 +620,20 @@ static struct parts_cg_asset *parts_cg_asset_find_by_id(int cg_no)
 extern void gfx_init_texture_with_cg_ex(struct texture *t, struct cg *cg,
 		const uint8_t *prebuilt_alpha_mask, size_t prebuilt_alpha_mask_size,
 		bool prebuilt_all_opaque) __attribute__((weak));
+extern void gfx_texture_set_backup_priority(struct texture *t,
+		enum gfx_texture_backup_priority priority) __attribute__((weak));
 #endif
+
+static void parts_mark_reloadable_texture(struct texture *t)
+{
+#if defined(__GNUC__) && defined(__ELF__)
+	void (*volatile fn)(struct texture *, enum gfx_texture_backup_priority) = gfx_texture_set_backup_priority;
+	if (fn)
+		fn(t, GFX_TEX_BACKUP_RELOADABLE);
+#else
+	gfx_texture_set_backup_priority(t, GFX_TEX_BACKUP_RELOADABLE);
+#endif
+}
 
 static void parts_init_texture_with_cg(struct texture *t, struct cg *cg,
 		const uint8_t *prebuilt_alpha_mask, size_t prebuilt_alpha_mask_size,
@@ -668,6 +681,8 @@ static struct parts_cg_asset *parts_cg_asset_create_from_cg_with_mask(struct cg 
 	size_t mask_bytes = (asset->alpha_mask && asset->alpha_w > 0 && asset->alpha_h > 0)
 		? (((size_t)asset->alpha_w * (size_t)asset->alpha_h + 7u) >> 3) : 0u;
 	parts_init_texture_with_cg(&asset->texture, cg, asset->alpha_mask, mask_bytes, all_opaque);
+	if ((asset->name && asset->name[0]) || asset->cg_no > 0)
+		parts_mark_reloadable_texture(&asset->texture);
 	asset->refcount = 1;
 	TAILQ_INSERT_TAIL(&cg_asset_all, asset, all_entry);
 	if (insert_tables)
@@ -6026,6 +6041,7 @@ static void parts_cg_asset_on_gl_reset(void)
 			cg = asset_cg_load(asset->cg_no);
 		if (cg) {
 			gfx_init_texture_with_cg(&asset->texture, cg);
+			parts_mark_reloadable_texture(&asset->texture);
 			cg_free(cg);
 		} else {
 			asset->texture = (Texture){0};

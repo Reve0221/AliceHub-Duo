@@ -850,6 +850,11 @@ static Texture *cproc_find_cached_texture(struct string *cg_name)
 	return NULL;
 }
 
+#if defined(__GNUC__) && defined(__ELF__)
+extern void gfx_texture_set_backup_priority(struct texture *t,
+		enum gfx_texture_backup_priority priority) __attribute__((weak));
+#endif
+
 static Texture *cproc_store_cached_texture(struct string *cg_name, struct cg *cg)
 {
 	size_t new_bytes = cproc_texture_vram_bytes(cg->metrics.w, cg->metrics.h);
@@ -867,6 +872,13 @@ static Texture *cproc_store_cached_texture(struct string *cg_name, struct cg *cg
 	memset(&cproc_cg_cache[0], 0, sizeof(cproc_cg_cache[0]));
 	cproc_cg_cache[0].name = string_dup(cg_name);
 	gfx_init_texture_with_cg(&cproc_cg_cache[0].texture, cg);
+#if defined(__GNUC__) && defined(__ELF__)
+	void (*volatile fn)(struct texture *, enum gfx_texture_backup_priority) = gfx_texture_set_backup_priority;
+	if (fn)
+		fn(&cproc_cg_cache[0].texture, GFX_TEX_BACKUP_RELOADABLE);
+#else
+	gfx_texture_set_backup_priority(&cproc_cg_cache[0].texture, GFX_TEX_BACKUP_RELOADABLE);
+#endif
 	cproc_cg_cache[0].vram_bytes = cproc_texture_vram_bytes(
 			cproc_cg_cache[0].texture.w, cproc_cg_cache[0].texture.h);
 	cproc_cg_cache_bytes += cproc_cg_cache[0].vram_bytes;

@@ -115,25 +115,23 @@ static void sact_on_gl_reset(void *user)
 	if (sprites[-1]) {
 		Texture *ms = gfx_main_surface();
 		sprites[-1]->texture = *ms;
-		gfx_remap_texture(&sprites[-1]->text.texture);
+		bool had_text = sprites[-1]->text.texture.handle != 0;
+		bool text_ok = gfx_remap_texture(&sprites[-1]->text.texture);
+		if (had_text && !text_ok && sprites[-1]->text.nr_ops > 0)
+			sprite_text_refresh_font_scale(sprites[-1]);
 		sprite_dirty(sprites[-1]);
 	}
 	for (int i = 0; i < nr_sprites; i++) {
 		struct sact_sprite *sp = sprites[i];
 		if (!sp)
 			continue;
-		bool had_cg = sp->cg_no > 0;
 		bool remap_ok = gfx_remap_texture(&sp->texture);
-		gfx_remap_texture(&sp->text.texture);
-		if (!remap_ok && had_cg) {
-			bool owned = false;
-			const struct cg *cg = sprite_cg_cache_load_by_id(sp->cg_no, &owned);
-			if (cg) {
-				gfx_init_texture_with_cg(&sp->texture, (struct cg *)cg);
-				if (owned)
-					cg_free((struct cg *)cg);
-			}
-		}
+		bool had_text = sp->text.texture.handle != 0;
+		bool text_ok = gfx_remap_texture(&sp->text.texture);
+		if (!remap_ok && sp->sp.in_scene)
+			sprite_reload_cg(sp);
+		if (had_text && !text_ok && sp->text.nr_ops > 0)
+			sprite_text_refresh_font_scale(sp);
 		sprite_dirty(sp);
 	}
 	scene_dirty();
@@ -332,6 +330,11 @@ int sact_Effect(int type, int time, possibly_unused int key)
 	scene_is_dirty = false;
 	if (time <= 0) {
 		effect_fini();
+		if (scene_is_dirty) {
+			sprite_call_plugins();
+			scene_render();
+			scene_is_dirty = false;
+		}
 		gfx_clear_frame_presented();
 		gfx_swap();
 		gfx_mark_frame_presented();
@@ -359,6 +362,11 @@ int sact_Effect(int type, int time, possibly_unused int key)
 	}
 
 	effect_fini();
+	if (scene_is_dirty) {
+		sprite_call_plugins();
+		scene_render();
+		scene_is_dirty = false;
+	}
 	gfx_clear_frame_presented();
 	gfx_swap();
 	gfx_mark_frame_presented();
@@ -1384,7 +1392,8 @@ uint8_t *sact_quicksave_write(size_t *len_out)
 		if (text_len > 0)
 			buffer_write_bytes(&w, (const uint8_t *)sp->text.str->text, text_len);
 
-		gfx_remap_texture(&sp->texture);
+		if (!gfx_remap_texture(&sp->texture))
+			sprite_reload_cg(sp);
 		bool has_tex = sp->texture.handle && sp->texture.w > 0 && sp->texture.h > 0 &&
 		               sp->texture.w <= 4096 && sp->texture.h <= 4096;
 		buffer_write_int8(&w, has_tex ? 1 : 0);

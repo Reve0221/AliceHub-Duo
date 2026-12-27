@@ -204,7 +204,7 @@ static void transform_plugin_free(struct draw_plugin *plugin)
 static void transform_plugin_render(struct sact_sprite *sp)
 {
 	struct transform_plugin *plugin = (struct transform_plugin *)sp->plugin;
-	gfx_render_quadrilateral(&sp->texture, plugin->vertices);
+	gfx_render_quadrilateral(sprite_get_texture(sp), plugin->vertices);
 }
 
 static bool ChipmunkSpriteEngine_SP_SetSpriteTransformMode(int sp_no, int transform_mode)
