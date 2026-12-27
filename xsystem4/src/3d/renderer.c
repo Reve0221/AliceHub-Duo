@@ -1646,9 +1646,9 @@ static void render_polygon_particles(struct RE_renderer *r, struct RE_instance *
 
 static void render_s3de_billboard_particles(struct RE_renderer *r, struct RE_instance *inst,
 					    struct s3de_object *obj, struct s3de_object_state *st,
-					    mat3 camera_rot, float frame, vec3 ambient)
+					    mat3 camera_rot, float frame)
 {
-	if (!obj->texture || obj->particle_count == 0)
+	if (!obj->texture || !st->particles || obj->particle_count <= 0)
 		return;
 
 	struct billboard_texture *bt = ht_get(
@@ -1662,7 +1662,6 @@ static void render_s3de_billboard_particles(struct RE_renderer *r, struct RE_ins
 			? PARTICLE_BLEND_ADDITIVE : PARTICLE_BLEND_NORMAL,
 		.cull_face = false,
 		.nolighting = lighting_disabled(inst->plugin),
-		.instance_ambient = { ambient[0], ambient[1], ambient[2] },
 		.grayscale_rate = inst->grayscale_rate,
 	};
 
@@ -1678,10 +1677,15 @@ static void render_s3de_billboard_particles(struct RE_renderer *r, struct RE_ins
 		if (!s3de_billboard_world_transform(inst, obj, st, p, frame, camera_rot, world))
 			continue;
 
+		vec3 mul_color, add_color;
+		s3de_particle_colors(obj, st, p, frame, mul_color, add_color);
+		key.instance_ambient[0] = inst->ambient[0] + add_color[0];
+		key.instance_ambient[1] = inst->ambient[1] + add_color[1];
+		key.instance_ambient[2] = inst->ambient[2] + add_color[2];
 		float color[4] = {
-			st->multiply_color[0],
-			st->multiply_color[1],
-			st->multiply_color[2],
+			mul_color[0],
+			mul_color[1],
+			mul_color[2],
 			alpha,
 		};
 		particle_batch_push_quad(r, inst->plugin, &key, world, color);
@@ -1694,10 +1698,11 @@ static void render_s3de_polygon_particles(struct RE_renderer *r, struct RE_insta
 					  enum draw_phase phase)
 {
 	struct model *model = obj->model;
-	if (!model || obj->particle_count == 0)
+	if (!model || !st->particles || obj->particle_count <= 0)
 		return;
 
-	if (phase == DRAW_OPAQUE && st->emitter_alpha < 1.0f)
+	bool obj_additive = obj->blend_type == S3DE_BLEND_ADDITIVE;
+	if (phase == DRAW_OPAQUE && (st->emitter_alpha < 1.0f || obj_additive))
 		return;
 
 	struct reign_program *p = re_active_prog(r);
@@ -1705,10 +1710,7 @@ static void render_s3de_polygon_particles(struct RE_renderer *r, struct RE_insta
 
 	re_set_u1i(r, p->diffuse_type, RE_U_DIFFUSE_TYPE, &uc->diffuse_type,
 		lighting_disabled(inst->plugin) ? DIFFUSE_EMISSIVE : DIFFUSE_NORMAL);
-	// The .3de blend_type is ignored for polygon objects. Per-mesh additive
-	// blend modes are not yet handled.
 	re_set_blend(r, true);
-	re_set_blend_additive(r, false);
 	re_set_depth_func(r, GL_LESS);
 
 	bool can_cull = r->cam_frustum_valid && aabb_is_valid_finite(model->aabb);
@@ -1733,6 +1735,13 @@ static void render_s3de_polygon_particles(struct RE_renderer *r, struct RE_insta
 				continue;
 		}
 
+		vec3 mul_color, add_color;
+		s3de_particle_colors(obj, st, p_part, frame, mul_color, add_color);
+		re_set_u3f(r, p->instance_ambient, RE_U_INSTANCE_AMBIENT, uc->instance_ambient,
+			inst->ambient[0] + add_color[0], inst->ambient[1] + add_color[1], inst->ambient[2] + add_color[2]);
+		re_set_u3f(r, p->diffuse_mod, RE_U_DIFFUSE_MOD, uc->diffuse_mod,
+			mul_color[0], mul_color[1], mul_color[2]);
+
 		mat3 normal_transform;
 		glm_mat4_pick3(world, normal_transform);
 		re_set_u1f(r, p->alpha_mod, RE_U_ALPHA_MOD, &uc->alpha_mod, alpha);
@@ -1745,9 +1754,12 @@ static void render_s3de_polygon_particles(struct RE_renderer *r, struct RE_insta
 			struct mesh *mesh = &model->meshes[j];
 			if (mesh->hidden || mesh->material < 0 || mesh->material >= model->nr_materials)
 				continue;
-			bool is_transparent = mesh->is_transparent || alpha < 1.0f;
+			bool is_additive = obj_additive || (mesh->flags & MESH_BLEND_ADDITIVE) != 0;
+			bool is_transparent = mesh->is_transparent || alpha < 1.0f || is_additive;
 			if (phase != (is_transparent ? DRAW_TRANSPARENT : DRAW_OPAQUE))
 				continue;
+			re_set_blend_additive(r, is_additive);
+			re_set_depth_mask(r, phase != DRAW_TRANSPARENT && !(mesh->flags & MESH_NO_ZWRITE));
 			struct material *material = &model->materials[mesh->material];
 			re_set_u1i(r, p->use_vertex_color, RE_U_USE_VERTEX_COLOR, &uc->use_vertex_color, mesh->has_vertex_colors ? GL_TRUE : GL_FALSE);
 			re_set_u4f(r, p->uv_tiling, RE_U_UV_TILING, uc->uv_tiling,
@@ -1759,6 +1771,116 @@ static void render_s3de_polygon_particles(struct RE_renderer *r, struct RE_insta
 			re_set_cull_face(r, !(mesh->flags & MESH_BOTH));
 			glDrawArrays(GL_TRIANGLES, 0, mesh->nr_vertices);
 		}
+	}
+}
+
+static void render_s3de_object_at(struct RE_renderer *r, struct RE_instance *inst,
+				  struct s3de *s, struct s3de_object *obj,
+				  struct s3de_object_state *st, mat3 camera_rot,
+				  vec3 camera_pos, float frame, enum draw_phase phase,
+				  int sub_depth);
+
+static void render_s3de_folder_children(struct RE_renderer *r, struct RE_instance *child_inst,
+					struct s3de *s, int folder_uid, float rel_frame,
+					float p_alpha, vec3 p_mul, mat3 camera_rot,
+					vec3 camera_pos, enum draw_phase phase,
+					int sub_depth, int folder_depth)
+{
+	if (folder_depth >= 8)
+		return;
+	for (int c = 0; c < s->nr_objects; c++) {
+		struct s3de_object *co = &s->objects[c];
+		if (co->parent_folder_uid != folder_uid || co->self_hidden)
+			continue;
+		if (co->type == S3DE_OBJ_FOLDER) {
+			if (co->uid >= 0) {
+				render_s3de_folder_children(r, child_inst, s, co->uid, rel_frame,
+					p_alpha, p_mul, camera_rot, camera_pos, phase,
+					sub_depth, folder_depth + 1);
+			}
+			continue;
+		}
+		struct s3de_object_state cst = child_inst->s3de_effect->objects[c];
+		s3de_eval_object_state(co, &cst, rel_frame);
+		cst.emitter_alpha *= p_alpha;
+		glm_vec3_mul(cst.multiply_color, p_mul, cst.multiply_color);
+		render_s3de_object_at(r, child_inst, s, co, &cst, camera_rot, camera_pos,
+			rel_frame, phase, sub_depth + 1);
+	}
+}
+
+static void render_s3de_object_at(struct RE_renderer *r, struct RE_instance *inst,
+				  struct s3de *s, struct s3de_object *obj,
+				  struct s3de_object_state *st, mat3 camera_rot,
+				  vec3 camera_pos, float frame, enum draw_phase phase,
+				  int sub_depth)
+{
+	switch (obj->type) {
+	case S3DE_OBJ_BILLBOARD:
+		// Billboards are transparent-phase only.
+		if (phase == DRAW_TRANSPARENT)
+			render_s3de_billboard_particles(r, inst, obj, st, camera_rot, frame);
+		break;
+	case S3DE_OBJ_POLYGON: {
+		if (!obj->model || !st->particles || obj->particle_count <= 0)
+			break;
+		if (phase == DRAW_OPAQUE && (st->emitter_alpha < 1.0f || obj->blend_type == S3DE_BLEND_ADDITIVE))
+			break;
+		if (phase == DRAW_TRANSPARENT)
+			particle_batch_flush(r, inst->plugin);
+		struct reign_program *p = re_use_program(r, REIGN_PROG_NO_DISCARD);
+		struct re_program_uniform_cache *uc = re_active_ucache(r);
+		reset_draw_uniforms(r, inst->plugin);
+		re_set_u1f(r, p->grayscale_rate, RE_U_GRAYSCALE_RATE, &uc->grayscale_rate, inst->grayscale_rate);
+		re_set_depth_mask(r, phase != DRAW_TRANSPARENT);
+		render_s3de_polygon_particles(r, inst, obj, st, camera_rot, camera_pos, frame, phase);
+		break;
+	}
+	case S3DE_OBJ_SUB_EMITTER: {
+		if (sub_depth >= 2 || obj->ref_emitter_idx < 0 || obj->ref_emitter_idx >= s->nr_objects)
+			break;
+		if (!st->particles || obj->particle_count <= 0)
+			break;
+		struct s3de_object *ref_obj = &s->objects[obj->ref_emitter_idx];
+		if (phase == DRAW_OPAQUE && ref_obj->type == S3DE_OBJ_BILLBOARD)
+			break;
+		for (int i = 0; i < obj->particle_count; i++) {
+			struct s3de_particle *p = &st->particles[i];
+			float p_alpha;
+			if (!s3de_particle_alpha(st, p, frame, &p_alpha) || !isfinite(p_alpha) || p_alpha <= 0.0f)
+				continue;
+			mat4 p_world;
+			if (!s3de_mesh_world_transform(inst, obj, st, p, frame, camera_rot, camera_pos, p_world))
+				continue;
+			vec3 p_mul, p_add;
+			s3de_particle_colors(obj, st, p, frame, p_mul, p_add);
+			float rel_frame = frame - p->begin_frame;
+
+			struct RE_instance child_inst = *inst;
+			glm_mat4_copy(p_world, child_inst.local_transform);
+			child_inst.local_transform_needs_update = false;
+			child_inst.scale[0] = glm_vec3_norm(p_world[0]);
+			child_inst.scale[1] = glm_vec3_norm(p_world[1]);
+			child_inst.scale[2] = glm_vec3_norm(p_world[2]);
+			glm_vec3_add(inst->ambient, p_add, child_inst.ambient);
+
+			if (ref_obj->type == S3DE_OBJ_FOLDER && ref_obj->uid >= 0) {
+				render_s3de_folder_children(r, &child_inst, s, ref_obj->uid, rel_frame,
+					p_alpha, p_mul, camera_rot, camera_pos, phase, sub_depth, 0);
+			} else if (ref_obj->type != S3DE_OBJ_FOLDER) {
+				struct s3de_object_state cst = inst->s3de_effect->objects[obj->ref_emitter_idx];
+				s3de_eval_object_state(ref_obj, &cst, rel_frame);
+				cst.emitter_alpha *= p_alpha;
+				glm_vec3_mul(cst.multiply_color, p_mul, cst.multiply_color);
+				render_s3de_object_at(r, &child_inst, s, ref_obj, &cst, camera_rot, camera_pos,
+					rel_frame, phase, sub_depth + 1);
+			}
+		}
+		break;
+	}
+	case S3DE_OBJ_CAMERA:
+	case S3DE_OBJ_FOLDER:
+		break;
 	}
 }
 
@@ -1812,38 +1934,30 @@ static void render_s3de_effect(struct RE_instance *inst, struct RE_renderer *r, 
 	qsort(keys, s->nr_objects, sizeof(*keys), cmp_s3de_obj);
 
 	float frame = inst->motion->current_frame;
+	float loop_span = (s->loop_start_frame >= 0 && s->loop_end_frame > s->loop_start_frame)
+		? (float)(s->loop_end_frame - s->loop_start_frame) : 0.0f;
 
 	for (int k = 0; k < s->nr_objects; k++) {
 		int i = keys[k].idx;
 		struct s3de_object *obj = &s->objects[i];
 		struct s3de_object_state *st = &inst->s3de_effect->objects[i];
+		if (obj->hidden || obj->type == S3DE_OBJ_FOLDER)
+			continue;
 
-		vec3 ambient;
-		glm_vec3_add(inst->ambient, st->additive_color, ambient);
+		render_s3de_object_at(r, inst, s, obj, st, camera_rot, camera_pos, frame, phase, 0);
 
-		switch (obj->type) {
-		case S3DE_OBJ_BILLBOARD:
-			// Billboards are transparent-phase only.
-			if (phase == DRAW_TRANSPARENT)
-				render_s3de_billboard_particles(r, inst, obj, st, camera_rot, frame, ambient);
-			break;
-		case S3DE_OBJ_POLYGON: {
-			if (phase == DRAW_TRANSPARENT)
-				particle_batch_flush(r, inst->plugin);
-			struct reign_program *p = re_use_program(r, REIGN_PROG_NO_DISCARD);
-			struct re_program_uniform_cache *uc = re_active_ucache(r);
-			reset_draw_uniforms(r, inst->plugin);
-			re_set_u1f(r, p->grayscale_rate, RE_U_GRAYSCALE_RATE, &uc->grayscale_rate, inst->grayscale_rate);
-			re_set_u3f(r, p->instance_ambient, RE_U_INSTANCE_AMBIENT, uc->instance_ambient,
-				ambient[0], ambient[1], ambient[2]);
-			re_set_u3f(r, p->diffuse_mod, RE_U_DIFFUSE_MOD, uc->diffuse_mod,
-				st->multiply_color[0], st->multiply_color[1], st->multiply_color[2]);
-			re_set_depth_mask(r, phase != DRAW_TRANSPARENT);
-			render_s3de_polygon_particles(r, inst, obj, st, camera_rot, camera_pos, frame, phase);
-			break;
-		}
-		case S3DE_OBJ_CAMERA:
-			break;
+		if (obj->loop_copy_count > 0 && loop_span > 0.0f && isfinite(frame)) {
+			float lstart = (float)s->loop_start_frame;
+			for (int c = 1; c <= obj->loop_copy_count; c++) {
+				float cf = frame + loop_span * (float)c / (float)(obj->loop_copy_count + 1);
+				float wrapped = fmodf(cf - lstart, loop_span);
+				if (wrapped < 0.0f)
+					wrapped += loop_span;
+				cf = lstart + wrapped;
+				struct s3de_object_state copy_st = *st;
+				s3de_eval_object_state(obj, &copy_st, cf);
+				render_s3de_object_at(r, inst, s, obj, &copy_st, camera_rot, camera_pos, cf, phase, 0);
+			}
 		}
 	}
 }

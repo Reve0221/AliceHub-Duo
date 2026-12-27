@@ -759,6 +759,18 @@ static bool rsm_read_xpe_state(struct rsm_ir *r, struct rsm_xpe_state *st,
 			free(line);
 		}
 		st->text_joined = joined;
+		if (version >= 41) {
+			int32_t text_pos = rsm_ir_i32(r);
+			int32_t enable_tag = rsm_ir_i32(r);
+			int32_t show_time = rsm_ir_i32(r);
+			int32_t count_return = rsm_ir_i32(r);
+			int32_t en_wrap_width = rsm_ir_i32(r);
+			char *raw_text = rsm_ir_str(r, NULL);
+			free(raw_text);
+			if (r->err || text_pos != 0 || enable_tag != 0 || show_time != 0
+					|| count_return != 0 || en_wrap_width != 0)
+				return false;
+		}
 		return !r->err;
 	}
 	case 3: /* ANIMATION */
@@ -1836,7 +1848,7 @@ static bool rsm_convert_xpe_array(struct rsave *rs, int32_t heap_idx,
 
 	struct rsm_ir r = { .slots = a->slots, .n = a->nr_slots, .pos = 4, .err = false };
 	int32_t version = rsm_ir_i32(&r);
-	if (r.err || version < 12 || version > 40)
+	if (r.err || version < 12 || version > 41)
 		return false;
 
 	/* Numeral fonts */
@@ -2176,7 +2188,7 @@ static bool rsm_convert_xpp2_array(struct rsave *rs, int32_t heap_idx,
 	struct rsm_ir r = { .slots = a->slots, .n = a->nr_slots, .pos = 5, .err = false };
 	int32_t version = rsm_ir_i32(&r);
 	int32_t total_size = rsm_ir_i32(&r);
-	if (r.err || version < 32 || version > 40 || total_size != a->nr_slots)
+	if (r.err || version < 32 || version > 41 || total_size != a->nr_slots)
 		return false;
 
 	int32_t nfonts = rsm_ir_i32(&r);

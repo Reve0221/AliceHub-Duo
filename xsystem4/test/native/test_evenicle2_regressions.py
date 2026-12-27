@@ -501,6 +501,7 @@ int main(void)
 #include "parts/text.c"
 #include "parts/construction.c"
 
+struct config config = {0};
 bool game_evenicle_rance_cn;
 bool game_rance03_mg;
 bool gfx_text_advance_edges;
@@ -1832,6 +1833,7 @@ void PE_SetMessageWindowTextArea(int a, int b, int c, int d, int e) {}
 void PE_SetMessageWindowTextFont(int a, int b, int c, int d, int e, int f, float g, int h, int i, int j, float k) {}
 void PE_SetMessageWindowTextOriginPosMode(int a, int b) {}
 void PE_SetMessageWindowTextSpace(int a, int b, int c) {}
+void PE_SetEnableMessageWindowTextWrapping(int a, bool b) {}
 void PE_SetMessageWindowTextSpeed(int a, int b) {}
 void PE_SetMultiplyColor(int a, int b, int c, int d) {}
 bool PE_SetNumeralCG(int a, struct string *b, int c) { return true; }
@@ -3683,13 +3685,17 @@ int main(int argc, char **argv) {
     inst.pos[2] = 183.380f;
     inst.local_transform_needs_update = true;
 
-    // 1. Mixed .txtex.ex: hidden billboard + kind 2 sub-emitter + kind 6 group must be skipped;
-    //    only visible billboard and polygon emitters remain, and camera override stays inactive.
+    // 1. Mixed .txtex.ex: hidden billboard + kind 2 sub-emitter + kind 6 folder are kept with
+    //    their proper types/hidden flags (for goal lookup & sub-emitters), NEVER mapped to
+    //    S3DE_OBJ_CAMERA, so camera override stays inactive.
     struct s3de *mixed = s3de_load(&dummy_archive, "ParticleEffect\\mixed");
     assert(mixed != NULL);
-    assert(mixed->nr_objects == 2);
-    assert(mixed->objects[0].type == S3DE_OBJ_BILLBOARD);
-    assert(mixed->objects[1].type == S3DE_OBJ_POLYGON);
+    assert(mixed->nr_objects == 5);
+    assert(mixed->objects[0].type == S3DE_OBJ_BILLBOARD && mixed->objects[0].hidden);
+    assert(mixed->objects[1].type == S3DE_OBJ_SUB_EMITTER && !mixed->objects[1].hidden);
+    assert(mixed->objects[2].type == S3DE_OBJ_FOLDER && !mixed->objects[2].hidden);
+    assert(mixed->objects[3].type == S3DE_OBJ_BILLBOARD && !mixed->objects[3].hidden);
+    assert(mixed->objects[4].type == S3DE_OBJ_POLYGON && !mixed->objects[4].hidden);
 
     struct s3de_effect *mixed_eff = s3de_effect_create(mixed, &dummy_archive);
     assert(mixed_eff != NULL);
@@ -3700,15 +3706,15 @@ int main(int argc, char **argv) {
     s3de_effect_free(mixed_eff);
     s3de_free(mixed);
 
-    // 2. All-hidden/unsupported .txtex.ex: nr_objects == 0, NULL-safe create/update/free, no hijack.
+    // 2. All-hidden/ref .txtex.ex: no S3DE_OBJ_CAMERA objects, safe create/update/free, no hijack.
     struct s3de *hidden = s3de_load(&dummy_archive, "ParticleEffect\\all_hidden");
     assert(hidden != NULL);
-    assert(hidden->nr_objects == 0);
-    assert(hidden->objects == NULL);
+    assert(hidden->nr_objects == 2);
+    assert(hidden->objects[0].type == S3DE_OBJ_BILLBOARD && hidden->objects[0].hidden);
+    assert(hidden->objects[1].type == S3DE_OBJ_SUB_EMITTER && !hidden->objects[1].hidden);
 
     struct s3de_effect *hidden_eff = s3de_effect_create(hidden, &dummy_archive);
     assert(hidden_eff != NULL);
-    assert(hidden_eff->objects == NULL);
     inst.s3de_effect = hidden_eff;
     plugin.camera.override_active = false;
     s3de_effect_update(&inst);

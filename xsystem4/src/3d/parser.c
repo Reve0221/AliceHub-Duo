@@ -15,6 +15,7 @@
  */
 
 #include <ctype.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <cglm/cglm.h>
@@ -830,6 +831,30 @@ void txtex_opr_load(uint8_t *data, size_t size, struct pol *pol)
 	struct ex *ex = ex_read(data, size);
 	if (!ex)
 		return;
+
+	struct ex_value *scale_v = RE_ex_block(ex, "スケール");
+	float model_scale = 1.0f;
+	if (scale_v && ex_val_to_float(scale_v, &model_scale) && isfinite(model_scale) && model_scale > 0.0f)
+		pol->scale = model_scale;
+
+	struct ex_value *offset_v = RE_ex_block(ex, "オフセット位置");
+	if (offset_v && offset_v->type == EX_LIST && offset_v->list && offset_v->list->nr_items >= 3) {
+		float ox, oy, oz;
+		if (ex_val_to_float(ex_list_get(offset_v->list, 0), &ox) &&
+		    ex_val_to_float(ex_list_get(offset_v->list, 1), &oy) &&
+		    ex_val_to_float(ex_list_get(offset_v->list, 2), &oz) &&
+		    isfinite(ox) && isfinite(oy) && isfinite(oz)) {
+			pol->offset[0] = ox;
+			pol->offset[1] = oy;
+			pol->offset[2] = -oz;
+		}
+	}
+
+	struct ex_value *srad_v = RE_ex_block(ex, "影ボーン半径");
+	float srad = 0.1f;
+	if (srad_v && ex_val_to_float(srad_v, &srad) && isfinite(srad) && srad >= 0.0f)
+		pol->shadow_bone_radius = srad;
+
 	struct ex_value *meshes_v = RE_ex_block(ex, "メッシュ追加データ");
 	if (!meshes_v || meshes_v->type != EX_TREE || meshes_v->tree->is_leaf) {
 		ex_free(ex);

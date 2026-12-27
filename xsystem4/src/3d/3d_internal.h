@@ -52,6 +52,9 @@ struct model {
 	float max_outline_thickness;
 	bool has_transparent_mesh;
 	uint8_t sphere_color[4];
+	float scale;
+	vec3 offset;
+	float shadow_bone_radius;
 };
 
 struct mesh {
@@ -605,6 +608,8 @@ enum s3de_object_type {
 	S3DE_OBJ_BILLBOARD,
 	S3DE_OBJ_POLYGON,
 	S3DE_OBJ_CAMERA,
+	S3DE_OBJ_SUB_EMITTER,
+	S3DE_OBJ_FOLDER,
 };
 
 enum s3de_move_type {
@@ -642,11 +647,15 @@ enum s3de_direction_type {
 };
 
 enum s3de_posture_type {
-	S3DE_POSE_NONE,
-	S3DE_POSE_CAMERA,
-	S3DE_POSE_MOVE_DIR,
-	S3DE_POSE_MOVE_AND_FLY,
-	S3DE_POSE_FLY_AND_EMITTER_MOVE,
+	S3DE_POSE_NONE = 0,
+	S3DE_POSE_CAMERA = 1,
+	S3DE_POSE_MOVE_DIR = 2,
+	S3DE_POSE_MOVE_AND_FLY = 3,
+	S3DE_POSE_FLY_AND_EMITTER_MOVE = 4,
+	S3DE_POSE_SPAWN_DIR = 5,
+	S3DE_POSE_EMITTER_ROT = 6,
+	S3DE_POSE_VELOCITY_CAMERA = 7,
+	S3DE_POSE_MAX = S3DE_POSE_VELOCITY_CAMERA,
 };
 
 enum s3de_interp_type {
@@ -682,18 +691,30 @@ struct s3de_position_entry {
 
 struct s3de_object {
 	char *name;
+	int uid;
+	int parent_folder_uid;
+	bool self_hidden;
+	bool hidden;
 	enum s3de_object_type type;
 	enum s3de_move_type movement_type;
 	enum s3de_spawn_position_type spawn_position_type;
 	float spawn_distance;
 	int particle_count;
+	int loop_copy_count;
 
 	char *texture;
 
 	enum s3de_blend_type blend_type;
 	char *polygon_name;
+	char *ref_emitter_name;
+	int ref_emitter_idx;
 	enum s3de_emitter_link_type emitter_link_type;
 	bool soft_fog_edge;
+
+	int goal_type;
+	char *goal_emitter_name;
+	float goal_influence;
+	int goal_emitter_idx;
 
 	enum s3de_posture_type posture_type;
 	enum s3de_direction_type direction_type;
@@ -703,6 +724,8 @@ struct s3de_object {
 	struct s3de_range start_size, end_size;
 	struct s3de_range start_x_size, end_x_size;
 	struct s3de_range start_y_size, end_y_size;
+	struct s3de_range start_z_size, end_z_size;
+	bool size_interp, x_size_interp, y_size_interp, z_size_interp;
 	struct s3de_range offset_x, offset_y, offset_z;
 	struct s3de_range speed, acceleration;
 	struct s3de_range movement_distance, movement_curve;
@@ -713,6 +736,7 @@ struct s3de_object {
 	struct s3de_range start_x_rotation, end_x_rotation;
 	struct s3de_range start_y_rotation, end_y_rotation;
 	struct s3de_range start_z_rotation, end_z_rotation;
+	bool x_rot_interp, y_rot_interp, z_rot_interp;
 
 	float x_revolution_angle[2], y_revolution_angle[2], z_revolution_angle[2];
 	float x_revolution_distance[2], y_revolution_distance[2], z_revolution_distance[2];
@@ -734,6 +758,8 @@ struct s3de_object {
 	int nr_x_size_entries;
 	struct s3de_scalar_entry *y_size_list;
 	int nr_y_size_entries;
+	struct s3de_scalar_entry *z_size_list;
+	int nr_z_size_entries;
 	struct s3de_scalar_entry *alpha_list;
 	int nr_alpha_entries;
 	struct s3de_vec3_entry *rotation_list;
@@ -742,6 +768,10 @@ struct s3de_object {
 	int nr_multiply_color_entries;
 	struct s3de_vec3_entry *additive_color_list;
 	int nr_additive_color_entries;
+	struct s3de_vec3_entry *particle_multiply_color_list;
+	int nr_particle_multiply_color_entries;
+	struct s3de_vec3_entry *particle_additive_color_list;
+	int nr_particle_additive_color_entries;
 
 	struct model *model;
 };
@@ -770,7 +800,8 @@ struct s3de_particle {
 	float start_size_scale, end_size_scale;
 	float start_x_scale, end_x_scale;
 	float start_y_scale, end_y_scale;
-	float offset_x, offset_y;  // per-particle 2D quad pivot shift
+	float start_z_scale, end_z_scale;
+	float offset_x, offset_y, offset_z;  // per-particle quad/mesh pivot shift
 	vec3 start_rotation_deg, end_rotation_deg;
 	float fade_in_frames, fade_out_frames;
 };
@@ -779,7 +810,7 @@ struct s3de_particle {
 // then read (and combined with per-particle values) during rendering.
 struct s3de_object_state {
 	vec3 emitter_pos;
-	float emitter_size, emitter_x_size, emitter_y_size;
+	float emitter_size, emitter_x_size, emitter_y_size, emitter_z_size;
 	float emitter_alpha;
 	vec3 emitter_rotation_deg;
 	vec3 multiply_color;
@@ -798,9 +829,12 @@ struct s3de_effect {
 struct s3de_effect *s3de_effect_create(struct s3de *s, struct archive *aar);
 void s3de_effect_free(struct s3de_effect *eff);
 void s3de_effect_update(struct RE_instance *inst);
+void s3de_eval_object_state(const struct s3de_object *obj, struct s3de_object_state *st, float frame);
 void s3de_calc_frame_range(struct s3de *s, struct motion *motion);
 bool s3de_particle_alpha(struct s3de_object_state *st, struct s3de_particle *p,
 	float frame, float *alpha_out);
+void s3de_particle_colors(const struct s3de_object *obj, const struct s3de_object_state *st,
+	const struct s3de_particle *p, float frame, vec3 mul_out, vec3 add_out);
 bool s3de_billboard_world_transform(struct RE_instance *inst,
 	struct s3de_object *obj, struct s3de_object_state *st,
 	struct s3de_particle *p, float frame, mat3 camera_rot,
@@ -820,6 +854,9 @@ struct pol {
 	struct pol_mesh **meshes;
 	uint32_t nr_bones;
 	struct pol_bone *bones;
+	float scale;
+	vec3 offset;
+	float shadow_bone_radius;
 };
 
 enum pol_texture_type {

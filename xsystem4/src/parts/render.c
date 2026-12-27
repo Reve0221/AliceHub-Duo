@@ -2127,10 +2127,30 @@ static void parts_render_text(struct parts *parts, struct parts_text *t,
 	bool use_quad_batch = quad_shader.program != 0;
 
 	for (int pass = any_edge ? 0 : 1; pass < 2; pass++) {
-		int x = t->common.origin_offset.x + (int)t->x_offset;
 		int y = t->common.origin_offset.y;
 		for (unsigned i = 0; i < t->nr_lines; i++) {
 			struct parts_text_line *line = &t->lines[i];
+			int line_x0 = t->common.origin_offset.x + (int)t->x_offset;
+			if (message) {
+				if (line->align >= 1 && line->align <= 9) {
+					int h_align = (line->align - 1) % 3;
+					int area_x = parts->states[0].common.origin_offset.x + message->text_area.x;
+					int box_w = message->text_area.w > 0 ? message->text_area.w : t->common.w;
+					line_x0 = area_x + (int)lroundf(((float)box_w - line->width) * h_align / 2.0f);
+				} else if (message->text_origin >= 1 && message->text_origin <= 9) {
+					int h_align = (message->text_origin - 1) % 3;
+					if (h_align > 0)
+						line_x0 += (int)lroundf(((float)t->common.w - line->width) * h_align / 2.0f);
+				}
+			} else {
+				int align_mode = (line->align >= 1 && line->align <= 9) ? line->align : t->text_pos;
+				if (align_mode >= 1 && align_mode <= 9) {
+					int h_align = (align_mode - 1) % 3;
+					if (h_align > 0)
+						line_x0 += (int)lroundf(((float)t->common.w - line->width) * h_align / 2.0f);
+				}
+			}
+			int x = line_x0;
 			for (int j = 0; j < line->nr_chars; j++) {
 				struct parts_text_char *ch = &line->chars[j];
 				Texture *tex = (pass == 0) ? &ch->t_edge : &ch->t;
@@ -2210,7 +2230,6 @@ static void parts_render_text(struct parts *parts, struct parts_text *t,
 				}
 				x += ch->advance;
 			}
-			x = t->common.origin_offset.x + (int)t->x_offset;
 			y += gfx_scale_line_pitch((float)line->height + line->line_space);
 		}
 	}

@@ -4178,6 +4178,7 @@ static bool npe_state_is_native_supported(const struct parts_state *state, int m
 		return state->text.x_offset == 0.0f
 			&& !state->text.use_float_coordinates
 			&& !state->text.ts.no_advance_edges
+			&& state->text.en_wrap_width == 0
 			&& (state->text.ts.scale_x == 0.0f || fabsf(state->text.ts.scale_x - 1.0f) < 0.001f)
 			&& (state->text.ts.space_scale_x == 0.0f || fabsf(state->text.ts.space_scale_x - 1.0f) < 0.001f)
 			&& fabsf(state->text.ts.font_spacing - roundf(state->text.ts.font_spacing)) < 0.001f;
@@ -4236,7 +4237,11 @@ static void npe_write_empty_cg_sprite(struct native_pe_writer *w)
 
 static struct string *npe_collect_parts_text(const struct parts_text *text)
 {
-	if (!text || text->nr_lines == 0)
+	if (!text)
+		return string_ref(&EMPTY_STRING);
+	if (text->raw_text)
+		return string_ref(text->raw_text);
+	if (text->nr_lines == 0)
 		return string_ref(&EMPTY_STRING);
 	struct string *out = make_string("", 0);
 	for (unsigned i = 0; i < text->nr_lines; i++) {

@@ -492,6 +492,10 @@ void particle_object_calc_local_transform(struct RE_instance *i, struct particle
 }
 float pae_object_calc_alpha(struct pae_object *po, struct particle_instance *pi, float frame) { (void)po; (void)pi; (void)frame; return 1.0f; }
 bool s3de_particle_alpha(struct s3de_object_state *s, struct s3de_particle *p, float f, float *o) { (void)s; (void)p; (void)f; *o = 1.0f; return false; }
+void s3de_particle_colors(const struct s3de_object *obj, const struct s3de_object_state *s, const struct s3de_particle *p, float f, vec3 m, vec3 a) {
+    (void)obj; (void)p; (void)f; glm_vec3_copy((float *)s->multiply_color, m); glm_vec3_copy((float *)s->additive_color, a);
+}
+void s3de_eval_object_state(const struct s3de_object *obj, struct s3de_object_state *s, float f) { (void)obj; (void)s; (void)f; }
 bool s3de_billboard_world_transform(struct RE_instance *i, struct s3de_object *o, struct s3de_object_state *s, struct s3de_particle *p, float f, mat3 r, mat4 out) {
     (void)i; (void)o; (void)s; (void)p; (void)f; (void)r; glm_mat4_identity(out); return false;
 }

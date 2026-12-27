@@ -501,15 +501,15 @@ int main(void) {{
     _run_copy_shader(&s, &dst, &src, src.w, src.h, &d1);
     assert(render_calls == 1 && saw_scissor_on_render && !scissor_enabled);
     assert(created_tmp_textures == 0 && deleted_tmp_textures == 0 && feedback_loops == 0);
-    assert(last_vp[0] == 684 && last_vp[1] == 79 && last_vp[2] == 116 && last_vp[3] == 44);
+    assert(last_vp[0] == 0 && last_vp[1] == 0 && last_vp[2] == 800 && last_vp[3] == 600);
     assert(last_sc[0] == 684 && last_sc[1] == 79 && last_sc[2] == 116 && last_sc[3] == 44);
 
-    // 2. Negative destination x (scrolling background): viewport stays negative, scissor clamps to [0, 0, 800, 600].
+    // 2. Negative destination x (scrolling background): viewport stays full dst [0, 0, 800, 600], scissor clamps to [0, 0, 800, 600].
     struct copy_data d2 = {{ .dx = -449, .dy = 0, .sx = 0, .sy = 0, .w = 1267, .h = 600,
                              .vpx = -449, .vpy = 0, .vpw = 1267, .vph = 600, .sw = 1267, .sh = 600 }};
     _run_copy_shader(&s, &dst, &src, 1267, 600, &d2);
     assert(render_calls == 2 && saw_scissor_on_render && !scissor_enabled);
-    assert(last_vp[0] == -449 && last_vp[2] == 1267);
+    assert(last_vp[0] == 0 && last_vp[1] == 0 && last_vp[2] == 800 && last_vp[3] == 600);
     assert(last_sc[0] == 0 && last_sc[1] == 0 && last_sc[2] == 800 && last_sc[3] == 600);
 
     // 3. Partially off bottom-right edge clamps scissor to remaining intersection.

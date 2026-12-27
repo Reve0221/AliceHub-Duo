@@ -718,6 +718,9 @@ static struct pol *load_pol_with_opr(struct archive *aar, const char *path)
 		archive_free_data(pol_file);
 		return NULL;
 	}
+	pol->scale = 1.0f;
+	glm_vec3_zero(pol->offset);
+	pol->shadow_bone_radius = 0.1f;
 	archive_free_data(pol_file);
 
 	struct archive_data *opr_file = RE_get_aar_entry(aar, path, basename, ".opr");
@@ -814,6 +817,9 @@ struct model *model_load(struct archive *aar, const char *path, enum RE_plugin_v
 
 	struct model *model = xcalloc(1, sizeof(struct model));
 	model->path = strdup(path);
+	model->scale = pol->scale > 0.0f ? pol->scale : 1.0f;
+	glm_vec3_copy(pol->offset, model->offset);
+	model->shadow_bone_radius = pol->shadow_bone_radius;
 	glm_aabb_invalidate(model->unweighted_aabb);
 
 	// Bones
@@ -997,6 +1003,8 @@ static void init_sphere_mesh(struct mesh *mesh)
 struct model *model_create_sphere(int r, int g, int b, int a)
 {
 	struct model *model = xcalloc(1, sizeof(struct model));
+	model->scale = 1.0f;
+	model->shadow_bone_radius = 0.1f;
 	glm_aabb_invalidate(model->unweighted_aabb);
 
 	model->nr_meshes = 1;

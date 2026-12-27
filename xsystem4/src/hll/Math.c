@@ -34,6 +34,26 @@
 
 static struct mt19937 mt;
 static bool mt_initialized;
+static struct mt19937 mt2002;
+static bool mt2002_initialized;
+
+static void mt2002_init(uint32_t seed)
+{
+	mt2002.st[0] = seed;
+	for (int i = 1; i < MT19937_STATE_SIZE; i++) {
+		uint32_t prev = mt2002.st[i - 1];
+		mt2002.st[i] = 1812433253u * (prev ^ (prev >> 30)) + (uint32_t)i;
+	}
+	mt2002.i = MT19937_STATE_SIZE;
+	mt2002_initialized = true;
+}
+
+static uint32_t mt2002_genrand(void)
+{
+	if (!mt2002_initialized)
+		mt2002_init(5489u);
+	return mt19937_genrand(&mt2002);
+}
 
 uint32_t math_entropy_seed(void)
 {
@@ -118,17 +138,28 @@ static void Math_SetSeed(int seed)
 	mt_initialized = true;
 }
 
+static void Math_MTSetSeed(int seed)
+{
+	mt2002_init((uint32_t)seed);
+}
+
 void math_seed_for_new_session(void)
 {
 	uint32_t seed = math_entropy_seed() | 1u;
 	if (seed == 4357u)
 		seed = (seed ^ 0x9e3779b8u) | 1u;
 	Math_SetSeed((int)seed);
+	mt2002_init(math_entropy_seed());
 }
 
 static void Math_SetSeedByCurrentTime(void)
 {
 	Math_SetSeed((int)math_entropy_seed());
+}
+
+static void Math_MTSetSeedByCurrentTime(void)
+{
+	mt2002_init(math_entropy_seed());
 }
 
 static int Math_Min(int a, int b)
@@ -245,6 +276,16 @@ static float Math_RandF(void)
 	return (float)(math_genrand() * (1.0 / 4294967296.0));
 }
 
+static int Math_MTRand(void)
+{
+	return (int)(mt2002_genrand() >> 1);
+}
+
+static float Math_MTRandF(void)
+{
+	return (float)((double)mt2002_genrand() * (1.0 / 4294967296.0));
+}
+
 static void shuffle_array(int *a, int len)
 {
 	for (int i = len - 1; i > 0; i--) {
@@ -306,6 +347,7 @@ static void Math_ModuleFini(void)
 	}
 	shuffle_tables = NULL;
 	mt_initialized = false;
+	mt2002_initialized = false;
 }
 
 //void Math_RandTable2Init(int num, struct page *array);
@@ -342,7 +384,8 @@ static int Math_Round(float f)
 
 static float Math_MTRandFInclude1(void)
 {
-	return (float)(math_genrand() * (1.0 / 4294967295.0));
+	// Matches System 4.3 (Evenicle 2): MT19937-2002 scaled by 2^-32.
+	return (float)((double)mt2002_genrand() * (1.0 / 4294967296.0));
 }
 
 static bool Math_BezierCurve(struct page **x_array, struct page **y_array, int num, float t, int *result_x, int *result_y)
@@ -388,10 +431,10 @@ HLL_LIBRARY(Math,
 	    //HLL_EXPORT(SetRandMode, Math_SetRandMode),
 	    HLL_EXPORT(Rand, Math_Rand),
 	    HLL_EXPORT(RandF, Math_RandF),
-	    HLL_EXPORT(MTSetSeed, Math_SetSeed),
-	    HLL_EXPORT(MTSetSeedByCurrentTime, Math_SetSeedByCurrentTime),
-	    HLL_EXPORT(MTRand, Math_Rand),
-	    HLL_EXPORT(MTRandF, Math_RandF),
+	    HLL_EXPORT(MTSetSeed, Math_MTSetSeed),
+	    HLL_EXPORT(MTSetSeedByCurrentTime, Math_MTSetSeedByCurrentTime),
+	    HLL_EXPORT(MTRand, Math_MTRand),
+	    HLL_EXPORT(MTRandF, Math_MTRandF),
 	    HLL_EXPORT(MTRandFInclude1, Math_MTRandFInclude1),
 	    HLL_EXPORT(RandTableInit, Math_RandTableInit),
 	    HLL_EXPORT(RandTable, Math_RandTable),

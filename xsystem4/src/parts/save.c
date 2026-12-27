@@ -31,7 +31,7 @@
 #include "sprite.h"
 #include "../hll/iarray.h"
 
-#define CURRENT_SAVE_VERSION 40
+#define CURRENT_SAVE_VERSION 41
 #define MIN_SINGLE_PART_SAVE_VERSION 32
 
 static struct parts_context *back_scene;
@@ -106,6 +106,12 @@ static void save_parts_text(struct iarray_writer *w, struct parts_text *text)
 		iarray_write_string(w, s);
 		free_string(s);
 	}
+	iarray_write(w, text->text_pos);
+	iarray_write(w, text->enable_tag ? 1 : 0);
+	iarray_write(w, text->show_time);
+	iarray_write(w, text->count_return ? 1 : 0);
+	iarray_write(w, text->en_wrap_width);
+	iarray_write_string_or_null(w, text->raw_text);
 }
 
 static void load_parts_text(struct iarray_reader *r, struct parts *parts,
@@ -127,6 +133,7 @@ static void load_parts_text(struct iarray_reader *r, struct parts *parts,
 
 	text->nr_lines = 0;
 	text->lines = NULL;
+	text->raw_text = NULL;
 	text->cursor.x = 0;
 	text->cursor.y = 0;
 
@@ -135,16 +142,46 @@ static void load_parts_text(struct iarray_reader *r, struct parts *parts,
 		r->error = 1;
 		return;
 	}
+	struct string **saved_lines = nr_lines > 0 ? xcalloc((size_t)nr_lines, sizeof(*saved_lines)) : NULL;
 	for (int i = 0; i < nr_lines && !r->error; i++) {
-		struct string *line = iarray_read_string(r);
-		if (i > 0) {
-			struct string *nl = make_string("\n", 1);
-			parts_text_append(parts, text, nl);
-			free_string(nl);
-		}
-		parts_text_append(parts, text, line);
-		free_string(line);
+		saved_lines[i] = iarray_read_string(r);
 	}
+	struct string *raw_text = NULL;
+	if (version >= 41) {
+		text->text_pos = iarray_read(r);
+		text->enable_tag = !!iarray_read(r);
+		text->show_time = iarray_read(r);
+		text->count_return = !!iarray_read(r);
+		text->en_wrap_width = iarray_read(r);
+		raw_text = iarray_read_string_or_null(r);
+	} else {
+		text->text_pos = 0;
+		text->enable_tag = false;
+		text->show_time = 0;
+		text->count_return = false;
+		text->en_wrap_width = 0;
+	}
+	if (!r->error) {
+		if (raw_text) {
+			parts_text_append_translated(parts, text, raw_text);
+		} else {
+			for (int i = 0; i < nr_lines; i++) {
+				if (i > 0) {
+					struct string *nl = make_string("\n", 1);
+					parts_text_append_translated(parts, text, nl);
+					free_string(nl);
+				}
+				parts_text_append_translated(parts, text, saved_lines[i]);
+			}
+		}
+	}
+	if (raw_text)
+		free_string(raw_text);
+	for (int i = 0; i < nr_lines; i++) {
+		if (saved_lines[i])
+			free_string(saved_lines[i]);
+	}
+	free(saved_lines);
 }
 
 static void save_parts_animation(struct iarray_writer *w, struct parts_animation *anim)
@@ -1353,6 +1390,7 @@ static void save_message_window(struct iarray_writer *w, struct parts *parts, st
 	iarray_write_text_style(w, &m->label.text.ruby_ts);
 	iarray_write(w, m->label.text.ruby_char_space);
 	iarray_write(w, m->ruby_line_space);
+	iarray_write(w, m->enable_word_wrap ? 1 : 0);
 	save_parts_state(w, parts, &m->key_wait);
 }
 
@@ -1398,6 +1436,7 @@ static void load_message_window(struct iarray_reader *r, struct parts *parts, in
 		m->label.text.ruby_char_space = iarray_read(r);
 		m->ruby_line_space = iarray_read(r);
 	}
+	m->enable_word_wrap = version >= 41 ? !!iarray_read(r) : true;
 	parts_message_window_rebuild_text(parts);
 	load_parts_state(r, parts, &m->key_wait, version, fonts);
 	// Sys43 resumes a loaded message fully visible, without its wait marker.

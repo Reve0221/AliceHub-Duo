@@ -1150,6 +1150,7 @@ static void load_state(struct parts *p, struct ex_tree *tree, int state)
 		pt->enable_tag = !!number(tree, "タグ処理有効", 0);
 		pt->show_time = number(tree, "一文字辺りの表示時間", 0);
 		pt->count_return = !!number(tree, "改行を表示する", 0);
+		pt->en_wrap_width = (int)number(tree, "英文自動折り返しサイズ", 0);
 		struct ex_tree *rstyle = node(tree, "ルビ装飾");
 		if (rstyle) {
 			pt->ruby_ts.face = number2(rstyle, "字体类型", "フォントタイプ", 0);
@@ -1538,6 +1539,8 @@ static void load_part(struct activity *a, struct ex_tree *tree, int parent, bool
 		PE_SetMessageWindowTextSpeed(no, number(info, "字速度", 23));
 		PE_SetMessageWindowTextSpace(no, number2(info, "文字间距", "文字間隔", 0),
 				number2(info, "行间距", "行間隔", 3));
+		if (field2(info, "折り返し", "自動折り返し"))
+			PE_SetEnableMessageWindowTextWrapping(no, !!number2(info, "折り返し", "自動折り返し", 1));
 		struct ex_tree *ruby = node(info, "ルビ");
 		if (ruby) {
 			PE_SetMessageWindowRubyFont(no,
@@ -2630,7 +2633,7 @@ static bool parse_binary_pact_stream_impl(struct string *act_name, const uint8_t
 						for (int j = 0; j < 5; j++) pbr_i32(r);
 					const char *tx_c = pbr_cstr(r);
 					bool b1 = pbr_bool(r), b2 = pbr_bool(r);
-					(void)b1;
+					(void)b2;
 					if (apply) {
 						PE_SetPartsFontType(no, f1.type, state);
 						PE_SetPartsFontSize(no, f1.size, state);
@@ -2643,8 +2646,8 @@ static bool parse_binary_pact_stream_impl(struct string *act_name, const uint8_t
 						struct parts_text *pt = parts_get_text(p, state - 1);
 						pt->show_time = v7[1];
 						pt->text_pos = v7[2];
-						pt->enable_tag = b0;
-						pt->count_return = b2;
+						pt->count_return = b0;
+						pt->enable_tag = b1;
 						pt->ruby_ts.face = f2.type;
 						pt->ruby_ts.size = f2.size;
 						pt->ruby_ts.color = (SDL_Color){ f2.r, f2.g, f2.b, 255 };

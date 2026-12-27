@@ -993,6 +993,7 @@ void PE_SetMessageWindowTextArea(int a, int b, int c, int d, int e) {}
 void PE_SetMessageWindowTextFont(int a, int b, int c, int d, int e, int f, float g, int h, int i, int j, float k) {}
 void PE_SetMessageWindowTextOriginPosMode(int a, int b) {}
 void PE_SetMessageWindowTextSpace(int a, int b, int c) {}
+void PE_SetEnableMessageWindowTextWrapping(int a, bool b) {}
 void PE_SetMessageWindowTextSpeed(int a, int b) {}
 void PE_SetMultiplyColor(int a, int b, int c, int d) {}
 bool PE_SetNumeralCG(int a, struct string *b, int c) { return true; }

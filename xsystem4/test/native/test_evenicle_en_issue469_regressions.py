@@ -888,7 +888,7 @@ int main(void)
         """
         save_src = (XSYS4_ROOT / "src/parts/save.c").read_text(encoding="utf-8")
         native_src = (XSYS4_ROOT / "src/parts/save_native.inc").read_text(encoding="utf-8")
-        self.assertIn("#define CURRENT_SAVE_VERSION 40", save_src)
+        self.assertIn("#define CURRENT_SAVE_VERSION 41", save_src)
 
         def extract_fn(src: str, sig: str) -> str:
             idx = src.index(sig)
@@ -915,8 +915,8 @@ int main(void)
         self.assertIn("op->text.style.no_advance_edges = !!iarray_read(r);", save_src)
 
         rsm_src = (XSYS4_ROOT / "src/savedata_pc_rsm.inc").read_text(encoding="utf-8")
-        self.assertIn("if (r.err || version < 12 || version > 40)", rsm_src)
-        self.assertIn("if (r.err || version < 32 || version > 40 || total_size != a->nr_slots)", rsm_src)
+        self.assertIn("if (r.err || version < 12 || version > 41)", rsm_src)
+        self.assertIn("if (r.err || version < 32 || version > 41 || total_size != a->nr_slots)", rsm_src)
         self.assertIn("rsm_ts_is_native_supported", rsm_src)
 
         harness = (
@@ -1002,7 +1002,7 @@ int main(void)
     assert(iarray_init_reader(&r, pg, "XPE"));
     struct parts dummy = {0};
     struct parts_text dst = {0};
-    load_parts_text(&r, &dummy, &dst, 40);
+    load_parts_text(&r, &dummy, &dst, 41);
     assert(!r.error && iarray_end(&r));
     assert(fabsf(dst.x_offset - 12.5f) < 0.001f);
     assert(dst.use_float_coordinates == true);

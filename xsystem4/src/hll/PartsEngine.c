@@ -1250,7 +1250,12 @@ static void PartsEngine_Parts_SetTextPos(int parts_no, int pos, int state)
 {
 	if (!parts_state_valid(--state))
 		return;
-	parts_get_text(parts_get(parts_no), state)->text_pos = pos;
+	struct parts *parts = parts_get(parts_no);
+	struct parts_text *t = parts_get_text(parts, state);
+	if (t->text_pos == pos)
+		return;
+	t->text_pos = pos;
+	parts_dirty(parts);
 }
 
 static int PartsEngine_Parts_GetTextPos(int parts_no, int state)
@@ -1267,7 +1272,13 @@ static void PartsEngine_Parts_SetTextEnableTag(int parts_no, bool enable, int st
 {
 	if (!parts_state_valid(--state))
 		return;
-	parts_get_text(parts_get(parts_no), state)->enable_tag = enable;
+	struct parts *parts = parts_get(parts_no);
+	struct parts_text *t = parts_get_text(parts, state);
+	if (t->enable_tag == enable)
+		return;
+	t->enable_tag = enable;
+	parts_text_rerender_all(parts, t);
+	parts_dirty(parts);
 }
 
 static bool PartsEngine_Parts_IsTextEnableTag(int parts_no, int state)
@@ -3648,6 +3659,8 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(GetMessageWindowTextSpeed, PE_GetMessageWindowTextSpeed),
 	    HLL_EXPORT(SetMessageWindowTextSpace, PE_SetMessageWindowTextSpace),
 	    HLL_EXPORT(GetMessageWindowTextSpace, PE_GetMessageWindowTextSpace),
+	    HLL_EXPORT(SetEnableMessageWindowTextWrapping, PE_SetEnableMessageWindowTextWrapping),
+	    HLL_EXPORT(IsEnableMessageWindowTextWrapping, PE_IsEnableMessageWindowTextWrapping),
 	    HLL_EXPORT(SetCheckBoxSize, PE_SetCheckBoxSize),
 	    HLL_EXPORT(GetCheckBoxButtonWidth, PE_GetCheckBoxButtonWidth),
 	    HLL_EXPORT(GetCheckBoxButtonHeight, PE_GetCheckBoxButtonHeight),

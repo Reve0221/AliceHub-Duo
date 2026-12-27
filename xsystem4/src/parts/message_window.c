@@ -50,6 +50,7 @@ void parts_message_window_create(struct parts *parts)
 		parts_state_reset(&parts->states[i], PARTS_UNINITIALIZED);
 	struct parts_message_window *w = parts->message_box = xcalloc(1, sizeof(*w));
 	w->inactive_color[0] = w->inactive_color[1] = w->inactive_color[2] = 255;
+	w->enable_word_wrap = true;
 	w->text_origin = 1;
 	w->text_speed = 23;
 	w->text_area = (Rectangle){10, 15, 0, 0};
@@ -110,37 +111,6 @@ struct message_font_frame {
 	int line_space;
 };
 
-static void font_tag(struct parts_text *text, char *tag)
-{
-	struct text_style *ts = &text->ts;
-	while (*tag) {
-		while (isspace((unsigned char)*tag)) tag++;
-		char *key = tag;
-		while (*tag && *tag != '=' && !isspace((unsigned char)*tag)) tag++;
-		if (*tag != '=') break;
-		*tag++ = 0;
-		char *end;
-		double value = strtod(tag, &end);
-		if (end == tag || !isfinite(value)) break;
-		tag = end;
-		// The script constructs these attributes separately, and can nest them.
-		if (!strcmp(key, "type")) ts->face = value;
-		else if (!strcmp(key, "size")) ts->size = min(512., max(1., value));
-		else if (!strcmp(key, "r")) ts->color.r = min(255., max(0., value));
-		else if (!strcmp(key, "g")) ts->color.g = min(255., max(0., value));
-		else if (!strcmp(key, "b")) ts->color.b = min(255., max(0., value));
-		else if (!strcmp(key, "bold")) {
-			ts->bold_width = min(32., max(0., value)); ts->weight = ts->bold_width * 1000;
-		} else if (!strcmp(key, "edge")) text_style_set_edge_width(ts, min(32., max(0., value)));
-		else if (!strcmp(key, "er")) ts->edge_color.r = min(255., max(0., value));
-		else if (!strcmp(key, "eg")) ts->edge_color.g = min(255., max(0., value));
-		else if (!strcmp(key, "eb")) ts->edge_color.b = min(255., max(0., value));
-		else if (!strcmp(key, "tracking")) ts->font_spacing = min(4096., max(-4096., value));
-		else if (!strcmp(key, "leading")) text->line_space = min(4096., max(-4096., value));
-	}
-	ts->font_size = NULL;
-}
-
 void parts_message_window_rebuild_text(struct parts *parts)
 {
 	struct parts_message_window *w = parts->message_box;
@@ -160,65 +130,129 @@ void parts_message_window_rebuild_text(struct parts *parts)
 	}
 	t->ruby_char_space = ruby_char_space;
 	t->line_space = line_space;
-	struct message_font_frame *fonts = NULL;
-	double *times = NULL, time = floor(max(0, w->text_speed) * w->speed_rate);
-	int nr_fonts = 0, nr_times = 0;
+	struct message_font_frame fonts_inline[8];
+	struct message_font_frame *fonts = fonts_inline;
+	double times_inline[8];
+	double *times = times_inline, time = floor(max(0, w->text_speed) * w->speed_rate);
+	int pos_inline[8];
+	int *pos_stack = pos_inline;
+	int nr_fonts = 0, cap_fonts = 8;
+	int nr_times = 0, cap_times = 8;
+	int nr_pos = 0, cap_pos = 8, cur_pos = 0;
 	double cursor = 0;
 	w->finish_time = 0;
 	const char *src = w->text->text;
 	char *display_text = parts_prepare_display_text(src);
+	bool just_wrapped = false;
 	while (*src) {
 		if (src[0] == '$' && src[1] == '{') {
-			const char *end = strchr(src + 2, '}');
+			const char *end = parts_find_tag_end(src + 2);
 			if (end) {
-				char *tag = xmalloc(end - src - 1);
-				memcpy(tag, src + 2, end - src - 2);
-				tag[end - src - 2] = 0;
+				size_t tag_len = (size_t)(end - (src + 2));
+				char tag_buf[128];
+				char *tag = tag_len < sizeof(tag_buf) ? tag_buf : xmalloc(tag_len + 1);
+				memcpy(tag, src + 2, tag_len);
+				tag[tag_len] = 0;
 				bool handled = true;
 				if (!strncmp(tag, "font ", 5)) {
-					fonts = xrealloc(fonts, (nr_fonts + 1) * sizeof(*fonts));
+					if (nr_fonts >= cap_fonts) {
+						cap_fonts *= 2;
+						if (fonts == fonts_inline) {
+							fonts = xmalloc((size_t)cap_fonts * sizeof(*fonts));
+							memcpy(fonts, fonts_inline, (size_t)nr_fonts * sizeof(*fonts));
+						} else {
+							fonts = xrealloc(fonts, (size_t)cap_fonts * sizeof(*fonts));
+						}
+					}
 					fonts[nr_fonts++] = (struct message_font_frame){t->ts, t->line_space};
-					font_tag(t, tag + 5);
+					parts_parse_font_tag(t, tag + 5);
 				} else if (!strcmp(tag, "/font")) {
 					if (nr_fonts) {
 						t->ts = fonts[--nr_fonts].style;
+						t->ts.font_size = NULL;
 						t->line_space = fonts[nr_fonts].line_space;
 					}
 				} else if (!strncmp(tag, "time ", 5)) {
-					times = xrealloc(times, (nr_times + 1) * sizeof(*times));
+					if (nr_times >= cap_times) {
+						cap_times *= 2;
+						if (times == times_inline) {
+							times = xmalloc((size_t)cap_times * sizeof(*times));
+							memcpy(times, times_inline, (size_t)nr_times * sizeof(*times));
+						} else {
+							times = xrealloc(times, (size_t)cap_times * sizeof(*times));
+						}
+					}
 					times[nr_times++] = time;
 					double value = strtod(tag + 5, NULL);
 					time = isfinite(value) ? floor(min(INT_MAX, max(0., value)) * w->speed_rate) : 0;
 				} else if (!strcmp(tag, "/time")) {
 					if (nr_times) time = times[--nr_times];
+				} else if (!strncmp(tag, "pos ", 4)) {
+					int p = parts_parse_pos_tag(tag + 4);
+					if (p > 0) {
+						if (nr_pos >= cap_pos) {
+							cap_pos *= 2;
+							if (pos_stack == pos_inline) {
+								pos_stack = xmalloc((size_t)cap_pos * sizeof(*pos_stack));
+								memcpy(pos_stack, pos_inline, (size_t)nr_pos * sizeof(*pos_stack));
+							} else {
+								pos_stack = xrealloc(pos_stack, (size_t)cap_pos * sizeof(*pos_stack));
+							}
+						}
+						pos_stack[nr_pos++] = cur_pos;
+						cur_pos = p;
+						if (t->nr_lines && t->lines[t->nr_lines - 1].nr_chars == 0)
+							t->lines[t->nr_lines - 1].align = cur_pos;
+					} else {
+						handled = false;
+					}
+				} else if (!strcmp(tag, "/pos")) {
+					cur_pos = nr_pos > 0 ? pos_stack[--nr_pos] : 0;
+					if (t->nr_lines && t->lines[t->nr_lines - 1].nr_chars == 0)
+						t->lines[t->nr_lines - 1].align = cur_pos;
+				} else if (!strncmp(tag, "ruby ", 5) || !strcmp(tag, "/ruby")) {
+					// Consumed cleanly so ruby tags never leak verbatim.
 				} else handled = false;
-				free(tag);
+				if (tag != tag_buf)
+					free(tag);
 				if (handled) { src = end + 1; continue; }
 			}
 		}
 		if (*src == '\r') { src++; continue; }
-		if (*src == '\n') { src = parts_text_append_char(t, src); continue; }
-		const char *disp_src = display_text ? (display_text + (src - w->text->text)) : src;
-		// A zero area dimension means unbounded, as in the game's PACTs.
-		if (w->text_area.w > 0 && t->nr_lines && t->lines[t->nr_lines - 1].nr_chars) {
-			char ch[3] = {disp_src[0], 0, 0};
-			if (SJIS_2BYTE(src[0]) && src[1] && disp_src[1]) ch[1] = disp_src[1];
-			struct text_style eff_ts = parts_get_effective_text_style(&t->ts);
-			if (t->lines[t->nr_lines - 1].width + gfx_size_char(&eff_ts, ch) > w->text_area.w)
-				parts_text_append_char(t, "\n");
+		if (*src == '\n') {
+			src = parts_text_append_char(t, src);
+			if (t->nr_lines)
+				t->lines[t->nr_lines - 1].align = cur_pos;
+			just_wrapped = false;
+			continue;
 		}
+		if (just_wrapped && t->nr_lines && t->lines[t->nr_lines - 1].nr_chars == 0 &&
+				(*src == ' ' || *src == '\t')) {
+			src++;
+			continue;
+		}
+		const char *disp_src = display_text ? (display_text + (src - w->text->text)) : src;
 		src = parts_text_append_display_char_raw(t, src, disp_src);
 		struct parts_text_line *line = &t->lines[t->nr_lines - 1];
 		line->line_space = t->line_space;
+		if (cur_pos > 0 && line->nr_chars == 1)
+			line->align = cur_pos;
 		struct parts_text_char *ch = &line->chars[line->nr_chars - 1];
 		ch->fade_start = cursor;
 		ch->fade_time = time > 0 ? 200. : 0;
 		w->finish_time = max(w->finish_time, cursor + ch->fade_time);
 		cursor += time;
+		// A zero area dimension means unbounded, as in the game's PACTs.
+		just_wrapped = (w->text_area.w > 0)
+			&& parts_text_wrap_last_char(t, w->text_area.w, w->enable_word_wrap, cur_pos);
 	}
 	free(display_text);
-	free(fonts);
-	free(times);
+	if (fonts != fonts_inline)
+		free(fonts);
+	if (times != times_inline)
+		free(times);
+	if (pos_stack != pos_inline)
+		free(pos_stack);
 	t->ts = base;
 	t->ts.font_size = NULL;
 	t->ruby_ts = ruby_base;
@@ -536,3 +570,12 @@ void PE_SetMessageWindowRubyLineSpace(int no, int space)
 	parts_message_window_rebuild_text(parts_get(no));
 }
 int PE_GetMessageWindowRubyLineSpace(int no) { return window(no)->ruby_line_space; }
+void PE_SetEnableMessageWindowTextWrapping(int no, bool enable)
+{
+	struct parts_message_window *w = window(no);
+	if (w->enable_word_wrap == enable)
+		return;
+	w->enable_word_wrap = enable;
+	parts_message_window_rebuild_text(parts_get(no));
+}
+bool PE_IsEnableMessageWindowTextWrapping(int no) { return window(no)->enable_word_wrap; }

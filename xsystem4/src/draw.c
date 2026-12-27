@@ -53,6 +53,8 @@ struct copy_data {
 	float threshold;
 	float threshold2;
 	GLuint dst_texture;
+	int dst_origin_x, dst_origin_y;
+	int dst_w, dst_h;
 	int blur_dx, blur_dy, blur_radius, blur_mode;
 #ifdef __vita__
 	float vita_mul[4];
@@ -429,12 +431,12 @@ static void prepare_copy_straight_alpha_shader(possibly_unused struct gfx_render
 {
 	struct copy_data *d = data;
 	glUniform1i(copy_straight_alpha_dst, 1);
-	glUniform2i(copy_straight_alpha_origin, d->dx, d->dy);
+	glUniform2i(copy_straight_alpha_origin, d->dst_origin_x, d->dst_origin_y);
 #ifdef __vita__
 	if (GFX_UNIFORM_VALID(copy_straight_alpha_shader.vita_dst_size))
 		glUniform2f(copy_straight_alpha_shader.vita_dst_size,
-			(GLfloat)(d->w > 0 ? d->w : 1),
-			(GLfloat)(d->h > 0 ? d->h : 1));
+			(GLfloat)(d->dst_w > 0 ? d->dst_w : 1),
+			(GLfloat)(d->dst_h > 0 ? d->dst_h : 1));
 #endif
 	glActiveTexture(GL_TEXTURE1);
 	glBindTexture(GL_TEXTURE_2D, d->dst_texture);
@@ -883,10 +885,17 @@ static void run_draw_shader(Shader *s, Texture *dst, Texture *src, mat4 mw_trans
 	}
 	if (sc_x1 <= sc_x0 || sc_y1 <= sc_y0)
 		return;
+	if (dst->w <= 0 || dst->h <= 0)
+		return;
 	Texture self_src = {0};
 	if (!snapshot_self_copy_src(dst, src, &self_src))
 		return;
-	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, data->vpx, data->vpy, data->vpw, data->vph);
+	// Render in the full destination texture viewport and rely on glScissor for
+	// destination clipping. Passing (vpx, vpy, vpw, vph) directly to glViewport
+	// breaks when games pass sentinel dimensions such as 9999x9999 (e.g.
+	// Evenicle / Evenicle 2 CutCG ops) on GPUs whose GL_MAX_VIEWPORT_DIMS is
+	// 8192, silently shrinking the rendered image by max_viewport / vpw.
+	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, 0, 0, dst->w, dst->h);
 	glEnable(GL_SCISSOR_TEST);
 	glScissor((GLint)sc_x0, (GLint)sc_y0, (GLsizei)(sc_x1 - sc_x0), (GLsizei)(sc_y1 - sc_y0));
 
@@ -908,17 +917,19 @@ static void run_draw_shader(Shader *s, Texture *dst, Texture *src, mat4 mw_trans
 
 static void _run_copy_shader(Shader *s, Texture *dst, Texture *src, GLfloat src_w, GLfloat src_h, struct copy_data *data)
 {
+	if (!dst || dst->w <= 0 || dst->h <= 0)
+		return;
 	if (data->w <= 0 || data->h <= 0 || data->sw <= 0 || data->sh <= 0)
 		return;
 	GLfloat scale_x = (GLfloat)data->w / data->sw;
 	GLfloat scale_y = (GLfloat)data->h / data->sh;
 
 	mat4 mw_transform = MAT4(
-	     src_w * scale_x, 0,               0, -data->sx * scale_x,
-	     0,               src_h * scale_y, 0, -data->sy * scale_y,
+	     src_w * scale_x, 0,               0, data->dx - data->sx * scale_x,
+	     0,               src_h * scale_y, 0, data->dy - data->sy * scale_y,
 	     0,               0,               1, 0,
 	     0,               0,               0, 1);
-	mat4 wv_transform = WV_TRANSFORM(data->w, data->h);
+	mat4 wv_transform = WV_TRANSFORM(dst->w, dst->h);
 	run_draw_shader(s, dst, src, mw_transform, wv_transform, data);
 }
 
@@ -932,29 +943,73 @@ static void run_copy_shader(Shader *s, Texture *dst, Texture *src, struct copy_d
 
 static void run_fill_shader(Shader *s, Texture *dst, struct copy_data *data)
 {
-	if (!dst || !dst->handle || data->w <= 0 || data->h <= 0)
+	if (!dst || !dst->handle || dst->w <= 0 || dst->h <= 0 || data->w <= 0 || data->h <= 0)
 		return;
+	int64_t cx0 = data->dx;
+	int64_t cy0 = data->dy;
+	int64_t cx1 = cx0 + data->w;
+	int64_t cy1 = cy0 + data->h;
+	if (cx0 < 0) cx0 = 0;
+	if (cy0 < 0) cy0 = 0;
+	if (cx1 > dst->w) cx1 = dst->w;
+	if (cy1 > dst->h) cy1 = dst->h;
+	if (draw_clip_active) {
+		int64_t rx0 = draw_clip_rect.x;
+		int64_t ry0 = draw_clip_rect.y;
+		int64_t rx1 = rx0 + draw_clip_rect.w;
+		int64_t ry1 = ry0 + draw_clip_rect.h;
+		if (rx0 > cx0) cx0 = rx0;
+		if (ry0 > cy0) cy0 = ry0;
+		if (rx1 < cx1) cx1 = rx1;
+		if (ry1 < cy1) cy1 = ry1;
+	}
+	if (cx1 <= cx0 || cy1 <= cy0)
+		return;
+	int cw = (int)(cx1 - cx0);
+	int ch = (int)(cy1 - cy0);
+
 	ensure_draw_shader(&copy_shader.s);
 	ensure_draw_shader(s);
-	// Copy the target sub-region of `dst` into a temporary texture first so `dst`
-	// is never simultaneously bound as the draw FBO attachment and GL_TEXTURE0
-	// (avoiding GLES 3.0 feedback loops) and UVs map directly to `(dx, dy, w, h)`.
+	// Copy the clipped target sub-region of `dst` into a temporary texture first
+	// so `dst` is never simultaneously bound as the draw FBO attachment and
+	// GL_TEXTURE0 (avoiding GLES 3.0 feedback loops) and sentinel dimensions
+	// (e.g. 9999x9999) never exceed GL_MAX_TEXTURE_SIZE.
 	Texture tmp = {0};
-	if (data->dx < 0 || data->dy < 0 ||
-			(int64_t)data->dx + data->w > dst->w ||
-			(int64_t)data->dy + data->h > dst->h) {
-		gfx_init_texture_rgba(&tmp, data->w, data->h, (SDL_Color){0, 0, 0, 0});
-	} else {
-		gfx_init_texture_blank(&tmp, data->w, data->h);
-	}
+	gfx_init_texture_blank(&tmp, cw, ch);
 	glBindTexture(GL_TEXTURE_2D, tmp.handle);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
-	struct copy_data copy = COPY_DATA(0, 0, data->dx, data->dy, data->w, data->h);
+	struct copy_data copy = COPY_DATA(0, 0, (int)cx0, (int)cy0, cw, ch);
+	bool prev_clip = draw_clip_active;
+	draw_clip_active = false;
 	run_copy_shader(&copy_shader.s, &tmp, dst, &copy);
+	draw_clip_active = prev_clip;
+
+	struct copy_data fill = *data;
+	if (s == &fill_amap_gradation_ud_shader.s) {
+		float t0 = (float)(cy0 - data->dy) / (float)data->h;
+		float t1 = (float)(cy1 - data->dy) / (float)data->h;
+		float orig0 = data->threshold;
+		float orig1 = data->threshold2;
+		fill.threshold = orig0 + (orig1 - orig0) * t0;
+		fill.threshold2 = orig0 + (orig1 - orig0) * t1;
+	}
+	fill.dx = (int)cx0;
+	fill.dy = (int)cy0;
+	fill.sx = 0;
+	fill.sy = 0;
+	fill.w = cw;
+	fill.h = ch;
+	fill.sw = cw;
+	fill.sh = ch;
+	fill.vpx = (int)cx0;
+	fill.vpy = (int)cy0;
+	fill.vpw = cw;
+	fill.vph = ch;
+
 	glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ZERO);
-	_run_copy_shader(s, dst, &tmp, data->w, data->h, data);
+	_run_copy_shader(s, dst, &tmp, cw, ch, &fill);
 	gfx_delete_texture(&tmp);
 }
 
@@ -1746,14 +1801,14 @@ void gfx_copy_rotate_x_use_amap(Texture *dst, Texture *front, Texture *back, int
 
 void gfx_copy_reverse_LR(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h)
 {
-	if (!dst || !src || w <= 0 || h <= 0)
+	if (!dst || !src || dst->w <= 0 || dst->h <= 0 || w <= 0 || h <= 0)
 		return;
 	mat4 mw_transform = MAT4(
-	     -src->w, 0,      0, sx + w,
-	     0,       src->h, 0, -sy,
+	     -src->w, 0,      0, dx + sx + w,
+	     0,       src->h, 0, dy - sy,
 	     0,       0,      1, 0,
 	     0,       0,      0, 1);
-	mat4 wv_transform = WV_TRANSFORM(w, h);
+	mat4 wv_transform = WV_TRANSFORM(dst->w, dst->h);
 
 	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ZERO, GL_ONE);
 
@@ -1765,14 +1820,14 @@ void gfx_copy_reverse_LR(Texture *dst, int dx, int dy, Texture *src, int sx, int
 
 void gfx_copy_reverse_UD(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h)
 {
-	if (!dst || !src || w <= 0 || h <= 0)
+	if (!dst || !src || dst->w <= 0 || dst->h <= 0 || w <= 0 || h <= 0)
 		return;
 	mat4 mw_transform = MAT4(
-	     src->w, 0,       0, -sx,
-	     0,      -src->h, 0, sy + h,
+	     src->w, 0,       0, dx - sx,
+	     0,      -src->h, 0, dy + sy + h,
 	     0,      0,       1, 0,
 	     0,      0,       0, 1);
-	mat4 wv_transform = WV_TRANSFORM(w, h);
+	mat4 wv_transform = WV_TRANSFORM(dst->w, dst->h);
 
 	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ZERO, GL_ONE);
 
@@ -1784,14 +1839,14 @@ void gfx_copy_reverse_UD(Texture *dst, int dx, int dy, Texture *src, int sx, int
 
 void gfx_copy_reverse_amap_LR(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h)
 {
-	if (!dst || !src || w <= 0 || h <= 0)
+	if (!dst || !src || dst->w <= 0 || dst->h <= 0 || w <= 0 || h <= 0)
 		return;
 	mat4 mw_transform = MAT4(
-	     -src->w, 0,      0, sx + w,
-	     0,       src->h, 0, -sy,
+	     -src->w, 0,      0, dx + sx + w,
+	     0,       src->h, 0, dy - sy,
 	     0,       0,      1, 0,
 	     0,       0,      0, 1);
-	mat4 wv_transform = WV_TRANSFORM(w, h);
+	mat4 wv_transform = WV_TRANSFORM(dst->w, dst->h);
 
 	glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ZERO);
 
@@ -1803,14 +1858,14 @@ void gfx_copy_reverse_amap_LR(Texture *dst, int dx, int dy, Texture *src, int sx
 
 void gfx_copy_reverse_amap_UD(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h)
 {
-	if (!dst || !src || w <= 0 || h <= 0)
+	if (!dst || !src || dst->w <= 0 || dst->h <= 0 || w <= 0 || h <= 0)
 		return;
 	mat4 mw_transform = MAT4(
-	     src->w, 0,       0, -sx,
-	     0,      -src->h, 0, sy + h,
+	     src->w, 0,       0, dx - sx,
+	     0,      -src->h, 0, dy + sy + h,
 	     0,      0,       1, 0,
 	     0,      0,       0, 1);
-	mat4 wv_transform = WV_TRANSFORM(w, h);
+	mat4 wv_transform = WV_TRANSFORM(dst->w, dst->h);
 
 	glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ZERO);
 
@@ -1822,14 +1877,14 @@ void gfx_copy_reverse_amap_UD(Texture *dst, int dx, int dy, Texture *src, int sx
 
 void gfx_copy_reverse_LR_with_alpha_map(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h)
 {
-	if (!dst || !src || w <= 0 || h <= 0)
+	if (!dst || !src || dst->w <= 0 || dst->h <= 0 || w <= 0 || h <= 0)
 		return;
 	mat4 mw_transform = MAT4(
-	     -src->w, 0,      0, sx + w,
-	     0,       src->h, 0, -sy,
+	     -src->w, 0,      0, dx + sx + w,
+	     0,       src->h, 0, dy - sy,
 	     0,       0,      1, 0,
 	     0,       0,      0, 1);
-	mat4 wv_transform = WV_TRANSFORM(w, h);
+	mat4 wv_transform = WV_TRANSFORM(dst->w, dst->h);
 
 	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
 
@@ -1997,14 +2052,14 @@ void gfx_copy_grayscale_with_alpha_map(Texture *dst, int dx, int dy, Texture *sr
 
 void gfx_copy_grayscale_reverse_LR_with_alpha_map(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h)
 {
-	if (!dst || !src || w <= 0 || h <= 0)
+	if (!dst || !src || dst->w <= 0 || dst->h <= 0 || w <= 0 || h <= 0)
 		return;
 	mat4 mw_transform = MAT4(
-	     -src->w, 0,      0, sx + w,
-	     0,       src->h, 0, -sy,
+	     -src->w, 0,      0, dx + sx + w,
+	     0,       src->h, 0, dy - sy,
 	     0,       0,      1, 0,
 	     0,       0,      0, 1);
-	mat4 wv_transform = WV_TRANSFORM(w, h);
+	mat4 wv_transform = WV_TRANSFORM(dst->w, dst->h);
 
 	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
 
@@ -2981,22 +3036,49 @@ void gfx_fill_rects_batch(Texture *dst, enum gfx_fill_rect_mode mode,
 void gfx_copy_stretch_blend_straight_alpha(Texture *dst, int dx, int dy, int dw, int dh,
 		Texture *src, int sx, int sy, int sw, int sh)
 {
-	if (!dst || !dst->handle || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
+	if (!dst || !dst->handle || dst->w <= 0 || dst->h <= 0 || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
 		return;
 
-	Texture under = {0};
-	if (dx < 0 || dy < 0 ||
-			(int64_t)dx + dw > dst->w ||
-			(int64_t)dy + dh > dst->h) {
-		gfx_init_texture_rgba(&under, dw, dh, (SDL_Color){0, 0, 0, 0});
-	} else {
-		gfx_init_texture_blank(&under, dw, dh);
+	int64_t ux0 = dx;
+	int64_t uy0 = dy;
+	int64_t ux1 = ux0 + dw;
+	int64_t uy1 = uy0 + dh;
+	if (ux0 < 0) ux0 = 0;
+	if (uy0 < 0) uy0 = 0;
+	if (ux1 > dst->w) ux1 = dst->w;
+	if (uy1 > dst->h) uy1 = dst->h;
+	if (draw_clip_active) {
+		int64_t rx0 = draw_clip_rect.x;
+		int64_t ry0 = draw_clip_rect.y;
+		int64_t rx1 = rx0 + draw_clip_rect.w;
+		int64_t ry1 = ry0 + draw_clip_rect.h;
+		if (rx0 > ux0) ux0 = rx0;
+		if (ry0 > uy0) uy0 = ry0;
+		if (rx1 < ux1) ux1 = rx1;
+		if (ry1 < uy1) uy1 = ry1;
 	}
-	gfx_copy_with_alpha_map(&under, 0, 0, dst, dx, dy, dw, dh);
+	if (ux1 <= ux0 || uy1 <= uy0)
+		return;
+	int uw = (int)(ux1 - ux0);
+	int uh = (int)(uy1 - uy0);
+
+	Texture under = {0};
+	gfx_init_texture_blank(&under, uw, uh);
+	glBindTexture(GL_TEXTURE_2D, under.handle);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	bool prev_clip = draw_clip_active;
+	draw_clip_active = false;
+	gfx_copy_with_alpha_map(&under, 0, 0, dst, (int)ux0, (int)uy0, uw, uh);
+	draw_clip_active = prev_clip;
 
 	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
 	struct copy_data data = STRETCH_DATA(dx, dy, dw, dh, sx, sy, sw, sh);
 	data.dst_texture = under.handle;
+	data.dst_origin_x = (int)ux0;
+	data.dst_origin_y = (int)uy0;
+	data.dst_w = uw;
+	data.dst_h = uh;
 	run_copy_shader(&copy_straight_alpha_shader, dst, src, &data);
 	gfx_delete_texture(&under);
 	restore_blend_mode();

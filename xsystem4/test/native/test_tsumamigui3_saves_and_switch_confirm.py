@@ -237,15 +237,15 @@ class TestTsumamigui3ActivitySaveLoad(unittest.TestCase):
         self.assertIn("parts_activity_recover_legacy_named", save_native_src)
 
         save_src = (ROOT / "src/parts/save.c").read_text(encoding="utf-8")
-        self.assertIn("#define CURRENT_SAVE_VERSION 40", save_src)
+        self.assertIn("#define CURRENT_SAVE_VERSION 41", save_src)
         self.assertIn("parts_motion_save_snapshot_fn(&is_motion, &motion_t, &motion_end_t,", save_src)
         self.assertIn("parts_motion_restore_state(is_motion, motion_t, motion_end_t);", save_src)
         self.assertIn("parts_motion_add_global_fn", save_src)
 
         rsm_inc_src = (ROOT / "src/savedata_pc_rsm.inc").read_text(encoding="utf-8")
         self.assertIn("if (r.err || na != 0) goto fail_parts;", rsm_inc_src)
-        self.assertIn("if (r.err || version < 12 || version > 40)", rsm_inc_src)
-        self.assertIn("if (r.err || version < 32 || version > 40 || total_size != a->nr_slots)", rsm_inc_src)
+        self.assertIn("if (r.err || version < 12 || version > 41)", rsm_inc_src)
+        self.assertIn("if (r.err || version < 32 || version > 41 || total_size != a->nr_slots)", rsm_inc_src)
         self.assertIn("if (version >= 38)", rsm_inc_src)
 
         c_code = r"""
@@ -468,6 +468,7 @@ void PE_SetMessageWindowTextOriginPosMode(int no, int m) {}
 void PE_SetMessageWindowTextFont(int no, int t, int sz, int r, int g, int b, float bold, int er, int eg, int eb, float edge) {}
 void PE_SetMessageWindowTextSpeed(int no, int s) {}
 void PE_SetMessageWindowTextSpace(int no, int c, int l) {}
+void PE_SetEnableMessageWindowTextWrapping(int no, bool enable) {}
 void PE_SetMessageWindowRubyFont(int no, int t, int sz, int r, int g, int b, float bold, int er, int eg, int eb, float edge) {}
 void PE_SetMessageWindowRubyCharSpace(int no, int s) {}
 void PE_SetMessageWindowRubyLineSpace(int no, int s) {}

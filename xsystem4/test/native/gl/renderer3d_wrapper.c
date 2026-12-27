@@ -953,6 +953,19 @@ bool s3de_particle_alpha(struct s3de_object_state *st, struct s3de_particle *p,
     return true;
 }
 
+void s3de_particle_colors(const struct s3de_object *obj, const struct s3de_object_state *st,
+                          const struct s3de_particle *p, float frame, vec3 mul_out, vec3 add_out)
+{
+    (void)obj; (void)p; (void)frame;
+    glm_vec3_copy((float *)st->multiply_color, mul_out);
+    glm_vec3_copy((float *)st->additive_color, add_out);
+}
+
+void s3de_eval_object_state(const struct s3de_object *obj, struct s3de_object_state *st, float frame)
+{
+    (void)obj; (void)st; (void)frame;
+}
+
 bool s3de_billboard_world_transform(struct RE_instance *inst, struct s3de_object *obj,
         struct s3de_object_state *st, struct s3de_particle *p, float frame, mat3 camera_rot, mat4 out)
 {
