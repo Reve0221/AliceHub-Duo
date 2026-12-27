@@ -2898,5 +2898,25 @@
 	<string>UID 格式無效：請輸入 1–32 位純數字（或 DKuid:數字）</string>
 	<key>AsraTest.ini 包含 System 4 启动配置，为防损坏未执行写入</key>
 	<string>AsraTest.ini 包含 System 4 啟動設定，為防損壞未執行寫入</string>
+	<key>个人战等级</key>
+	<string>個人戰等級</string>
+	<key>个人战等级上限</key>
+	<string>個人戰等級上限</string>
+	<key>个人战 HP</key>
+	<string>個人戰 HP</string>
+	<key>个人战最大 HP</key>
+	<string>個人戰最大 HP</string>
+	<key>迷宫技数</key>
+	<string>迷宮技數</string>
+	<key>我方满兵力/个人HP与技数</key>
+	<string>我方滿兵力/個人HP與技數</string>
+	<key>敌方 1 兵/1 HP</key>
+	<string>敵方 1 兵/1 HP</string>
+	<key>全军一键强化 (含个人战LV99)</key>
+	<string>全軍一鍵強化 (含個人戰LV99)</string>
+	<key>我方回满兵力/个人HP与技数</key>
+	<string>我方回滿兵力/個人HP與技數</string>
+	<key>敌方兵力/个人HP设为 1</key>
+	<string>敵方兵力/個人HP設為 1</string>
 </dict>
 </plist>

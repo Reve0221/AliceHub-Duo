@@ -1532,8 +1532,8 @@ class GameModifierActivity : ThemedActivity(), GameAccentHost {
                 GameModifierBridge.LOCK_SR_INF_GOLD to tr("无限金钱 · 保底 999999", "金無限・999999維持", "Infinite Gold"),
                 GameModifierBridge.LOCK_SR_INF_AP to tr("无限行动次数 · 锁定满行动点", "行動回数無限", "Infinite Actions (AP)"),
                 GameModifierBridge.LOCK_SR_MAX_SAT to tr("最大满足度 · 保底 999", "満足度999維持", "Max Satisfaction"),
-                GameModifierBridge.LOCK_SR_ALLY_FULL_HP to tr("我方合战满兵力与技数", "味方兵数・技回数維持", "Party Full Troops & Skills"),
-                GameModifierBridge.LOCK_SR_ONE_HIT_KILL to tr("敌方 1 兵秒杀", "敵兵数1", "Enemy 1 Troop"),
+                GameModifierBridge.LOCK_SR_ALLY_FULL_HP to tr("我方合战满兵力/个人HP与技数", "味方兵数・個人HP・技回数維持", "Party Full Troops / Solo HP & Skills"),
+                GameModifierBridge.LOCK_SR_ONE_HIT_KILL to tr("敌方 1 兵/1 HP 秒杀", "敵兵数・個人HP 1", "Enemy 1 Troop / 1 HP"),
                 GameModifierBridge.LOCK_SR_UNLIM_ACTION to tr("我方全员无限行动", "味方全員無限行動", "Unlimited Char Actions")
             )
             showBitmaskLockDialog(

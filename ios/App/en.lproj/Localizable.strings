@@ -1606,3 +1606,13 @@
 "已清除 UID 文件" = "UID files cleared";
 "UID 格式无效：请输入 1–32 位纯数字（或 DKuid:数字）" = "Invalid UID: enter 1–32 digits (or DKuid:digits)";
 "AsraTest.ini 包含 System 4 启动配置，为防损坏未执行写入" = "AsraTest.ini contains a System 4 launch config and was not modified";
+"个人战等级" = "Solo Battle LV";
+"个人战等级上限" = "Solo Battle LV Cap";
+"个人战 HP" = "Solo Battle HP";
+"个人战最大 HP" = "Solo Battle Max HP";
+"迷宫技数" = "Dungeon Skill Uses";
+"我方满兵力/个人HP与技数" = "Full Ally Troops, Solo HP & Skills";
+"敌方 1 兵/1 HP" = "Enemy 1 Troop / 1 HP";
+"全军一键强化 (含个人战LV99)" = "Boost All Forces (incl. Solo LV99)";
+"我方回满兵力/个人HP与技数" = "Heal Ally Troops, Solo HP & Skills";
+"敌方兵力/个人HP设为 1" = "Set Enemy Troops / Solo HP to 1";

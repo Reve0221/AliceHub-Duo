@@ -75,6 +75,7 @@ class SengokuRanceItemPickerTests(unittest.TestCase):
         sr_macros = "\n".join([
             extract_macros("xsystem4/src/modifier.c", "#define SR_G_"),
             extract_macros("xsystem4/src/modifier.c", "#define SR_M_ITEM_"),
+            extract_macros("xsystem4/src/modifier.c", "#define SR_M_CHARA_"),
             extract_macros("xsystem4/src/modifier.c", "#define SR_FN_"),
             extract_macros("xsystem4/src/modifier.c", "#define SR_MAX_ITEMS"),
         ])
@@ -86,6 +87,13 @@ class SengokuRanceItemPickerTests(unittest.TestCase):
             "static void vm_inspect_sr_ain(",
             "static struct page *sr_faction_char_array(",
             "static struct page *sr_get_chara_page(",
+            "static bool sr_is_solo_battle(",
+            "static int32_t sr_calc_solo_max_hp(",
+            "static void sr_heal_chara_unit(",
+            "static void sr_boost_chara_unit(",
+            "static void sr_collect_battle_ally_copies(",
+            "static struct page *sr_match_battle_ally_copy(",
+            "static struct page *sr_find_battle_ally_copy(",
             "static struct page *sr_items_array(",
             "static void sr_clean_item_text(",
             "static struct page *sr_get_item_page(",
@@ -225,12 +233,15 @@ static int s_sr_glob_troop_lim = -1;
 static int s_sr_glob_ap = -1;
 static int s_sr_glob_ap_max = -1;
 static int s_sr_glob_battle = -1;
+static int s_sr_glob_battle_type = -1;
+static int s_sr_glob_dungeon_battle = -1;
+static int s_sr_glob_pii = -1;
 static int s_sr_glob_system_bar = -1, s_sr_glob_battle_place = -1;
 static int s_sr_glob_gm = -1, s_sr_glob_gsave = -1;
 static int s_sr_glob_cg_mode = -1, s_sr_glob_music_mode = -1;
 static int s_sr_glob_prolog = -1, s_sr_glob_end_flag = -1;
 static int s_sr_glob_global_data = -1;
-static int s_sr_fn_set_number = -1, s_sr_fn_set_battle_hp = -1, s_sr_fn_get_busho_no = -1;
+static int s_sr_fn_set_number = -1, s_sr_fn_set_battle_hp = -1, s_sr_fn_set_battle_level = -1, s_sr_fn_get_busho_no = -1;
 static int s_sr_fn_save_global = -1, s_sr_fn_global_data_save = -1, s_sr_fn_clear_flag = -1;
 static int s_sr_st_chara = -1;
 static int s_sr_st_seiryoku = -1;
@@ -241,8 +252,23 @@ static int s_sr_m_item_desc = -1;
 static int s_sr_m_item_type = -1;
 static int s_sr_m_item_found = -1;
 static int s_sr_m_chara_item = -1;
+static int s_sr_m_chara_meikyu = -1;
+static int s_sr_m_chara_s_hp = -1;
+static int s_sr_m_chara_s_hp_max = -1;
+static int s_sr_m_chara_s_lv = -1;
+static int s_sr_m_chara_s_lv_max = -1;
+static int s_sr_m_chara_s_class = -1;
+static int s_sr_m_chara_s_exp = -1;
+static int s_sr_m_chara_aa = -1;
+static int s_sr_m_chara_bb = -1;
+static int s_sr_m_chara_kojin = -1;
 static bool s_sr_extra_gm_scanned = false;
 static uint64_t s_sr_extra_gm_lo = 0, s_sr_extra_gm_hi = 0;
+
+struct sr_battle_ally_cache {
+    struct page *copies[9];
+    int count;
+};
 
 '''
             + extracted

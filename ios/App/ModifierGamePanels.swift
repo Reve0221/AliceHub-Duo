@@ -192,10 +192,13 @@ struct ModifierGamePanel {
     private static let level = ModifierField("lv", "等级")
     private static let experience = ModifierField("exp", "经验")
     private static let sr = ModifierCharacters(prefix: "sr", fields: [
+        .init("sLevel", "个人战等级"), .init("sLevelMax", "个人战等级上限"),
+        .init("sHp", "个人战 HP"), .init("sHpMax", "个人战最大 HP"), .init("meikyuWaza", "迷宫技数"),
         .init("troops", "当前兵力"), .init("troopsMax", "最大兵力"), .init("atk", "攻击"), .init("def", "防御"),
         .init("intel", "智力"), .init("spd", "速度"), .init("love", "好感度"), .init("wazaNow", "当前技数"),
         .init("wazaMax", "最大技数"), .init("resetAction", "重置行动（1）"),
-    ], boost: ["troops": 9999, "troopsMax": 9999, "atk": 99, "def": 99, "intel": 99, "spd": 99, "love": 99, "resetAction": 1])
+    ], boost: ["sLevel": 99, "sLevelMax": 99, "sHp": 9999, "sHpMax": 9999,
+               "troops": 9999, "troopsMax": 9999, "atk": 99, "def": 99, "intel": 99, "spd": 99, "love": 99, "resetAction": 1])
     private static let r02 = ModifierCharacters(prefix: "r02", fields: [level, experience] + hp + [
         .init("sp", "当前 SP"), .init("spMax", "最大 SP"), .init("atk", "攻击"), .init("def", "防御"),
         .init("know", "魔力知性"), .init("hit", "命中"), .init("eva", "回避"), .init("luck", "幸运"),
@@ -603,13 +606,13 @@ struct ModifierGamePanel {
 
     static let corePanels: [ModifierGamePanel] = [
         ModifierGamePanel("sengokurance", "战国兰斯", MODIFIER_LOCK_SENGOKURANCE,
-            locks: ["无限金钱", "无限行动次数", "最大满足度", "我方满兵力与技数", "敌方 1 兵", "我方无限行动"],
+            locks: ["无限金钱", "无限行动次数", "最大满足度", "我方满兵力/个人HP与技数", "敌方 1 兵/1 HP", "我方无限行动"],
             cheats: goldCheats("sr", max: 999999, add: [100_000, 1_000_000]) + [
                 cheat("补满行动次数", ["srRefillAp": true]),
                 cheat("行动次数设为 9", ["srApMax": 9, "srAp": 9], highRisk: true),
                 cheat("满足度设为 999", ["srSatisfaction": 999], highRisk: true),
                 cheat("兵数上限设为 9999", ["srTroopLimit": 9999], highRisk: true),
-                srResetActions, srHealTroops, cheat("全军一键强化", ["srBoostAllParty": true], highRisk: true),
+                srResetActions, srHealTroops, cheat("全军一键强化 (含个人战LV99)", ["srBoostAllParty": true], highRisk: true),
                 cheat("解锁二周目与通关奖励", ["srUnlockNgPlus": true], highRisk: true, isGlobalSave: true),
                 cheat("解锁全 CG 与 BGM", ["srUnlockGallery": true], highRisk: true, isGlobalSave: true),
             ], resourceTitle: "资源与行动", resources: [
@@ -667,9 +670,9 @@ struct ModifierGamePanel {
     ]
 
     private static let srResetActions = cheat("重置我方行动", ["srResetAllActions": true])
-    private static let srHealTroops = cheat("我方回满兵力与技数", ["srHealAllTroops": true])
+    private static let srHealTroops = cheat("我方回满兵力/个人HP与技数", ["srHealAllTroops": true])
     static let srBattleActions = [
-        cheat("敌方兵力设为 1", ["srBattle1HpEnemies": true]), srHealTroops, srResetActions,
+        cheat("敌方兵力/个人HP设为 1", ["srBattle1HpEnemies": true]), srHealTroops, srResetActions,
     ]
     static let srItemBatchCheats = [
         cheat("全部消耗品 ×99", ["srGiveAllConsumables": true], highRisk: true),

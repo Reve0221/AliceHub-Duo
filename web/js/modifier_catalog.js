@@ -2157,15 +2157,15 @@ export const SYS4_FULL_CATALOG = Object.freeze({
       },
       {
         "bit": 8,
-        "zh": "我方兵力与技数全满",
-        "en": "Full troops and skill uses",
-        "ja": "味方の兵数と技回数を最大に固定"
+        "zh": "我方兵力/个人HP与技数全满",
+        "en": "Full troops, solo HP & skills",
+        "ja": "味方の兵数・個人HP・技回数を最大に固定"
       },
       {
         "bit": 16,
-        "zh": "敌方兵力锁定为 1",
-        "en": "Set enemy troops to 1",
-        "ja": "敵兵数を 1 に固定"
+        "zh": "敌方兵力/个人HP锁定为 1",
+        "en": "Set enemy troops / solo HP to 1",
+        "ja": "敵兵数・個人HPを 1 に固定"
       },
       {
         "bit": 32,
@@ -2178,8 +2178,8 @@ export const SYS4_FULL_CATALOG = Object.freeze({
       "Infinite war funds",
       "Infinite action points",
       "Max satisfaction",
-      "Full troops and skill uses",
-      "Set enemy troops to 1",
+      "Full troops, solo HP & skills",
+      "Set enemy troops / solo HP to 1",
       "Unlimited commander actions"
     ],
     "actions": [
@@ -2193,9 +2193,9 @@ export const SYS4_FULL_CATALOG = Object.freeze({
         "confirm": false
       },
       {
-        "zh": "全武将回满兵力",
-        "en": "Heal All Troops",
-        "ja": "全武将兵数回復",
+        "zh": "全武将回满兵力与个人HP",
+        "en": "Heal All Troops & Solo HP",
+        "ja": "全武将兵数・個人HP回復",
         "payload": {
           "srHealAllTroops": true
         },
@@ -2211,9 +2211,9 @@ export const SYS4_FULL_CATALOG = Object.freeze({
         "confirm": false
       },
       {
-        "zh": "全武将强化",
-        "en": "Boost All Generals",
-        "ja": "全武将強化",
+        "zh": "全武将超强化 (含个人战LV99)",
+        "en": "Boost All Generals (incl. Solo LV99)",
+        "ja": "全武将超強化 (個人戦LV99含む)",
         "payload": {
           "srBoostAllParty": true
         },
@@ -2298,6 +2298,36 @@ export const SYS4_FULL_CATALOG = Object.freeze({
         "en": "Generals",
         "ja": "武将",
         "fields": [
+          {
+            "key": "sLevel",
+            "zh": "个人战等级",
+            "en": "Solo LV",
+            "ja": "個人戦LV"
+          },
+          {
+            "key": "sLevelMax",
+            "zh": "个人战等级上限",
+            "en": "Solo LV Cap",
+            "ja": "個人戦LV上限"
+          },
+          {
+            "key": "sHp",
+            "zh": "个人战 HP",
+            "en": "Solo HP",
+            "ja": "個人戦HP"
+          },
+          {
+            "key": "sHpMax",
+            "zh": "个人战最大 HP",
+            "en": "Solo Max HP",
+            "ja": "個人戦最大HP"
+          },
+          {
+            "key": "meikyuWaza",
+            "zh": "迷宫技数",
+            "en": "Dungeon Skills",
+            "ja": "迷宮技回数"
+          },
           {
             "key": "troops",
             "zh": "兵力",

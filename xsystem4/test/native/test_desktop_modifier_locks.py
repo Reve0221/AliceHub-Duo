@@ -11,8 +11,8 @@ ROOT = Path(__file__).resolve().parents[3]
 LOCKS = {
     "sengokurance": {
         "SR_INF_GOLD": "无限军资金", "SR_INF_AP": "无限行动次数",
-        "SR_MAX_SAT": "最大满足度", "SR_ALLY_FULL_HP": "我方兵力与技数全满",
-        "SR_ONE_HIT_KILL": "敌方兵力锁定为 1", "SR_UNLIM_ACTION": "武将无限行动",
+        "SR_MAX_SAT": "最大满足度", "SR_ALLY_FULL_HP": "我方兵力/个人HP与技数全满",
+        "SR_ONE_HIT_KILL": "敌方兵力/个人HP锁定为 1", "SR_UNLIM_ACTION": "武将无限行动",
     },
     "rance01": {
         "R01_FULL_HP": "锁定我方满 HP", "R01_ONE_HIT_KILL": "敌方 1 血秒杀",

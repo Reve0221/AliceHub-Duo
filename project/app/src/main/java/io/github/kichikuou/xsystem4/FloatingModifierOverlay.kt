@@ -2383,8 +2383,8 @@ class FloatingModifierOverlay(private val activity: Activity) {
             GameModifierBridge.LOCK_SR_INF_GOLD to tr("无限金钱 · 保底 999999", "金無限・999999維持", "Infinite Gold"),
             GameModifierBridge.LOCK_SR_INF_AP to tr("无限行动次数 · 回合行动点满值", "行動回数無限", "Infinite Actions (AP)"),
             GameModifierBridge.LOCK_SR_MAX_SAT to tr("最大满足度 · 保底 999", "満足度999維持", "Max Satisfaction"),
-            GameModifierBridge.LOCK_SR_ALLY_FULL_HP to tr("我方合战满兵力与满技数", "味方兵数・技回数維持", "Party Full Troops & Skills"),
-            GameModifierBridge.LOCK_SR_ONE_HIT_KILL to tr("敌方 1 兵秒杀 · 合战敌兵设为 1", "敵兵数1・一撃撃破", "Enemy 1 Troop"),
+            GameModifierBridge.LOCK_SR_ALLY_FULL_HP to tr("我方满兵力/个人HP与技数", "味方兵数・個人HP・技維持", "Party Full Troops/Solo HP & Skills"),
+            GameModifierBridge.LOCK_SR_ONE_HIT_KILL to tr("敌方 1 兵/1 HP 秒杀", "敵兵数・個人HP 1 (一撃撃破)", "Enemy 1 Troop / 1 HP"),
             GameModifierBridge.LOCK_SR_UNLIM_ACTION to tr("我方全员无限行动 · 清除已行动", "味方全員無限行動", "Unlimited Char Actions")
         )
         showBitmaskLocksDialog(
@@ -2403,8 +2403,8 @@ class FloatingModifierOverlay(private val activity: Activity) {
             tr("满足度拉满 999", "満足度 999", "Max Satisfaction 999"),
             tr("个人兵数上限设为 9999", "個人兵数限界 9999", "Set Troop Limit 9999"),
             tr("重置全阵营角色本回合行动状态", "味方行動済み解除", "Reset All Actions"),
-            tr("我方全员兵力与技数补满", "味方全員兵数・技回復", "Heal All Party Troops & Skills"),
-            tr("一键全军超强化 (9999兵/99四维/99好感)", "全武将超強化 (兵9999/全能力99)", "Super Boost All Party Generals"),
+            tr("我方全员兵力/个人HP与技数补满", "味方全員兵数・個人HP・技回復", "Heal All Party Troops, Solo HP & Skills"),
+            tr("一键全军超强化 (9999兵/LV99/9999HP/99四维)", "全武将超強化 (兵9999/LV99/個人HP9999)", "Super Boost All Party (incl. Solo LV99)"),
             tr("解锁二周目与全部通关奖励 (支持大战国)", "2周目・全クリア特典解放 (大戦国対応)", "Unlock NG+ & All Clear Bonuses (incl. DSR)"),
             tr("解锁全 CG / 回想与 BGM", "全CG・回想・BGM解放", "Unlock All CG, Replay & BGM")
         )
@@ -2428,9 +2428,9 @@ class FloatingModifierOverlay(private val activity: Activity) {
                         sendDohnaInGameAction(JSONObject().put("srTroopLimit", 9999), tr("兵数上限已设为 9999", "兵数限界を9999に設定", "Troop limit set to 9999"))
                     }
                     7 -> sendDohnaInGameAction(JSONObject().put("srResetAllActions", true), tr("已重置全员行动状态", "行動済みを解除しました", "All actions reset"))
-                    8 -> sendDohnaInGameAction(JSONObject().put("srHealAllTroops", true), tr("已回满全体兵力与技数", "全員の兵数・技を回復しました", "Party troops healed"))
+                    8 -> sendDohnaInGameAction(JSONObject().put("srHealAllTroops", true), tr("已回满全体兵力、个人HP与技数", "全員の兵数・個人HP・技を回復しました", "Party troops & solo HP healed"))
                     9 -> confirmHighRiskAction(items[9]) {
-                        sendDohnaInGameAction(JSONObject().put("srBoostAllParty", true), tr("全军超强化已完成", "全武将を強化しました", "All party generals boosted"))
+                        sendDohnaInGameAction(JSONObject().put("srBoostAllParty", true), tr("全军与个人战超强化已完成", "全武将(個人戦含む)を強化しました", "All party generals boosted (incl. solo)"))
                     }
                     10 -> confirmHighRiskAction(
                         items[10],
@@ -2460,8 +2460,8 @@ class FloatingModifierOverlay(private val activity: Activity) {
 
     private fun showSrBattleQuickDialog() {
         val items = arrayOf(
-            tr("合战敌方全员兵力设为 1", "敵全員の兵数を1にする", "Set All Enemies Troops to 1"),
-            tr("合战我方全员满兵力与技数", "味方全員の兵数・技を回復", "Heal All Ally Troops & Skills"),
+            tr("敌方全员兵力/个人HP设为 1", "敵全員の兵数・個人HPを1にする", "Set All Enemies Troops / Solo HP to 1"),
+            tr("我方全员满兵力/个人HP与技数", "味方全員の兵数・個人HP・技を回復", "Heal All Ally Troops, Solo HP & Skills"),
             tr("重置我方全员行动状态", "味方全員を行動可能にする", "Reset All Character Actions")
         )
         dialogBuilder()
@@ -2470,12 +2470,12 @@ class FloatingModifierOverlay(private val activity: Activity) {
                 when (which) {
                     0 -> sendDohnaInGameAction(
                         JSONObject().put("srBattle1HpEnemies", true),
-                        tr("敌方全员兵力已设为 1", "敵兵数を1にしました", "Enemies set to 1 troop"),
+                        tr("敌方全员兵力/个人HP已设为 1", "敵の兵数・個人HPを1にしました", "Enemies set to 1 troop / 1 HP"),
                         requireBattle = true
                     )
                     1 -> sendDohnaInGameAction(
                         JSONObject().put("srHealAllTroops", true),
-                        tr("我方已回满兵力与技数", "味方兵数・技を回復しました", "Allies healed"),
+                        tr("我方已回满兵力、个人HP与技数", "味方の兵数・個人HP・技を回復しました", "Allies healed"),
                         requireBattle = true
                     )
                     2 -> sendDohnaInGameAction(
@@ -2534,11 +2534,14 @@ class FloatingModifierOverlay(private val activity: Activity) {
             val name = c.optString("name", "#$cid")
             val trp = c.optInt("troops", 0)
             val tmax = c.optInt("troopsMax", 0)
+            val slv = c.optInt("sLevel", 0)
+            val shp = c.optInt("sHp", 0)
+            val shpMax = c.optInt("sHpMax", 0)
             val atk = c.optInt("atk", 0)
             val def = c.optInt("def", 0)
             val intel = c.optInt("intel", 0)
             val spd = c.optInt("spd", 0)
-            options.add(Triple(cid, c, "$name · 兵 $trp/$tmax · 攻$atk 防$def 智$intel 速$spd"))
+            options.add(Triple(cid, c, "$name · LV$slv HP $shp/$shpMax · 兵 $trp/$tmax · 攻$atk 防$def 智$intel 速$spd"))
         }
         dialogBuilder()
             .setTitle(tr("武将属性", "武将編集", "Generals"))
@@ -2554,6 +2557,11 @@ class FloatingModifierOverlay(private val activity: Activity) {
     private fun showSrEditCharDialog(factionIdx: Int, charIdx: Int, c: JSONObject?, title: String) {
         val single = c != null
         val fields = listOf(
+            Triple("sLevel", tr("个人战等级 LV", "個人戦LV", "Solo LV"), c?.optInt("sLevel", 1) ?: 99),
+            Triple("sLevelMax", tr("个人战等级上限", "個人戦LV上限", "Solo LV Cap"), c?.optInt("sLevelMax", 30) ?: 99),
+            Triple("sHp", tr("个人战当前 HP", "個人戦現在HP", "Solo HP"), c?.optInt("sHp", 100) ?: 9999),
+            Triple("sHpMax", tr("个人战最大 HP", "個人戦最大HP", "Solo Max HP"), c?.optInt("sHpMax", 100) ?: 9999),
+            Triple("meikyuWaza", tr("迷宫技数", "迷宮技回数", "Dungeon Skill Uses"), c?.optInt("meikyuWaza", 0) ?: 9),
             Triple("troops", tr("当前兵力", "現在兵数", "Troops"), c?.optInt("troops", 100) ?: 9999),
             Triple("troopsMax", tr("最大兵力", "最大兵数", "Max Troops"), c?.optInt("troopsMax", 100) ?: 9999),
             Triple("atk", tr("攻击", "攻撃", "ATK"), c?.optInt("atk", 5) ?: 99),
@@ -2583,6 +2591,10 @@ class FloatingModifierOverlay(private val activity: Activity) {
                     val boost = JSONObject().apply {
                         put("factionIdx", factionIdx)
                         put("charIdx", charIdx)
+                        put("sLevel", 99)
+                        put("sLevelMax", 99)
+                        put("sHp", 9999)
+                        put("sHpMax", 9999)
                         put("troops", 9999)
                         put("troopsMax", 9999)
                         put("atk", 99)
