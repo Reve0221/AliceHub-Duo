@@ -138,6 +138,7 @@ struct parts_widget {
 
 struct parts {
 	struct parts *parent;
+	struct { struct parts *tqh_first; } children;
 	int state;
 	struct parts_state states[PARTS_NR_STATES];
 	struct parts_params local;
@@ -165,8 +166,10 @@ static int dirty_calls = 0;
 static int warning_calls = 0;
 
 static bool parts_flat_is_origin_centered(const struct parts_flat *f) { (void)f; return false; }
+static struct parts_state *parts_display_state(struct parts *p) { return &p->states[p->state]; }
 
 #define WARNING(...) do { warning_calls++; } while (0)
+#define TAILQ_FIRST(head) ((head)->tqh_first)
 
 static bool SDL_PointInRect(const Point *p, const Rectangle *r) {
 	return p->x >= r->x && p->x < r->x + r->w && p->y >= r->y && p->y < r->y + r->h;

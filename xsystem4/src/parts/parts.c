@@ -1829,6 +1829,10 @@ static void parts_common_recalculate_hitbox(struct parts *parts, struct parts_co
 		common->origin_offset = calculate_offset(parts->origin_mode, width, height);
 		common->hitbox = (Rectangle){common->origin_offset.x, common->origin_offset.y, width, height};
 		if (common->origin_offset.x != old_off.x || common->origin_offset.y != old_off.y) {
+			parts_mark_transform_dirty(parts);
+			if (parts->parent && parts->parent->component_type == 15 &&
+					TAILQ_FIRST(&parts->parent->children) == parts)
+				parts_mark_transform_dirty(parts->parent);
 			parts_render_gen++;
 			if (parts_subtree_has_text(parts))
 				parts_text_layout_dirty();
@@ -1873,6 +1877,9 @@ static void parts_common_recalculate_hitbox(struct parts *parts, struct parts_co
 	}
 	if (common->origin_offset.x != old_off.x || common->origin_offset.y != old_off.y) {
 		parts_mark_transform_dirty(parts);
+		if (parts->parent && parts->parent->component_type == 15 &&
+				TAILQ_FIRST(&parts->parent->children) == parts)
+			parts_mark_transform_dirty(parts->parent);
 		parts_render_gen++;
 		if (parts_subtree_has_text(parts))
 			parts_text_layout_dirty();
@@ -1906,9 +1913,32 @@ SDL_FPoint parts_local_position(struct parts *parts)
 static void parts_apply_local_matrix(struct parts *parts, mat4 out)
 {
 	float tx = 0.0f, ty = 0.0f;
-	if (parts->parent && (parts->parent->component_type == 15 ||
-			(parts->parent->states[0].type == PARTS_LAYOUT_BOX &&
-			parts->parent->states[0].layout_box.layout_type == PARTS_LAYOUT_FREE))) {
+	if (parts->parent && parts->parent->component_type == 15) {
+		Point off = parts->parent->states[0].common.origin_offset;
+		struct parts *first = TAILQ_FIRST(&parts->parent->children);
+		if (first) {
+			// The user component inherits its size from its first child; if that child
+			// already carries its own origin_offset (e.g. Rance 10 SituationGauge with
+			// origin_mode=5 inside Gauge_0..7 with origin_mode=5), subtract its origin
+			// alignment (excluding surface_area crop compensation) on aligned axes so
+			// the shift is not applied twice while leaving origin_mode=1 containers
+			// (e.g. NumberJp2) free to preserve child alignment.
+			struct parts_state *fst = first->states[0].type == PARTS_LAYOUT_BOX
+				? &first->states[0] : parts_display_state(first);
+			Point child_off = fst->common.origin_offset;
+			if (fst->common.surface_area.w || fst->common.surface_area.h) {
+				child_off.x += fst->common.surface_area.x;
+				child_off.y += fst->common.surface_area.y;
+			}
+			if (off.x != 0)
+				off.x -= child_off.x;
+			if (off.y != 0)
+				off.y -= child_off.y;
+		}
+		tx += off.x;
+		ty += off.y;
+	} else if (parts->parent && parts->parent->states[0].type == PARTS_LAYOUT_BOX &&
+			parts->parent->states[0].layout_box.layout_type == PARTS_LAYOUT_FREE) {
 		Point off = parts->parent->states[0].common.origin_offset;
 		tx += off.x;
 		ty += off.y;
@@ -2813,8 +2843,20 @@ void parts_set_state(struct parts *parts, enum parts_state_type state)
 		state--;
 	}
 	if (parts->state != state) {
+		struct parts_common *old_c = &parts_display_state(parts)->common;
+		Point old_off = old_c->origin_offset;
+		Rectangle old_sa = old_c->surface_area;
 		parts->state = state;
 		parts_mark_transform_dirty(parts);
+		struct parts_common *new_c = &parts_display_state(parts)->common;
+		Point new_off = new_c->origin_offset;
+		Rectangle new_sa = new_c->surface_area;
+		if ((new_off.x != old_off.x || new_off.y != old_off.y ||
+				new_sa.x != old_sa.x || new_sa.y != old_sa.y ||
+				new_sa.w != old_sa.w || new_sa.h != old_sa.h) &&
+				parts->parent && parts->parent->component_type == 15 &&
+				TAILQ_FIRST(&parts->parent->children) == parts)
+			parts_mark_transform_dirty(parts->parent);
 		parts_dirty(parts);
 	}
 }

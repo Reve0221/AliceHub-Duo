@@ -118,6 +118,8 @@ struct parts_widget {
 };
 
 struct parts {
+	struct parts *parent;
+	struct { struct parts *tqh_first; } children;
 	struct parts_state states[PARTS_NR_STATES];
 	struct parts_params local;
 	int origin_mode;
@@ -127,6 +129,7 @@ struct parts {
 	void *scrollbar;
 	void *message_box;
 };
+#define TAILQ_FIRST(head) ((head)->tqh_first)
 
 struct fake_ain { int version; };
 static struct fake_ain g_ain = { 12 };

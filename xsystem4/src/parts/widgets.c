@@ -412,13 +412,31 @@ void PE_SetButtonSize(int no, int width, int height)
 	rebuild_background(parts_get(no));
 }
 
+static void notify_uc_parent_display_state_changed(struct parts *parts,
+		Point old_off, Rectangle old_sa)
+{
+	if (!parts->parent || parts->parent->component_type != 15 ||
+			TAILQ_FIRST(&parts->parent->children) != parts)
+		return;
+	struct parts_common *c = &parts_display_state(parts)->common;
+	if (c->origin_offset.x != old_off.x || c->origin_offset.y != old_off.y ||
+			c->surface_area.x != old_sa.x || c->surface_area.y != old_sa.y ||
+			c->surface_area.w != old_sa.w || c->surface_area.h != old_sa.h)
+		parts_mark_transform_dirty(parts->parent);
+}
+
 void PE_SetButtonEnable(int no, bool enabled)
 {
 	struct parts_widget *w = button(no);
 	if (w->enabled == enabled) return;
+	struct parts *parts = parts_get(no);
+	struct parts_common *old_c = &parts_display_state(parts)->common;
+	Point old_off = old_c->origin_offset;
+	Rectangle old_sa = old_c->surface_area;
 	w->enabled = enabled;
-	if (!enabled) parts_set_state(parts_get(no), PARTS_STATE_DEFAULT);
-	parts_dirty(parts_get(no));
+	if (!enabled) parts_set_state(parts, PARTS_STATE_DEFAULT);
+	notify_uc_parent_display_state_changed(parts, old_off, old_sa);
+	parts_dirty(parts);
 }
 
 bool PE_IsButtonEnable(int no) { return button(no)->enabled; }
@@ -555,10 +573,14 @@ void PE_SetCheckBoxEnable(int no, bool enabled)
 {
 	struct parts_widget *w = checkbox(no);
 	if (w->enabled == enabled) return;
-	w->enabled = enabled;
 	struct parts *parts = parts_get(no);
+	struct parts_common *old_c = &parts_display_state(parts)->common;
+	Point old_off = old_c->origin_offset;
+	Rectangle old_sa = old_c->surface_area;
+	w->enabled = enabled;
 	if (!enabled) parts_set_state(parts, PARTS_STATE_DEFAULT);
 	parts_recalculate_hitbox(parts);
+	notify_uc_parent_display_state_changed(parts, old_off, old_sa);
 	parts_dirty(parts);
 }
 bool PE_IsCheckBoxEnable(int no) { return checkbox(no)->enabled; }
@@ -599,7 +621,11 @@ void parts_widget_check(struct parts *parts, bool checked)
 			}
 		}
 	}
+	struct parts_common *old_c = &parts_display_state(parts)->common;
+	Point old_off = old_c->origin_offset;
+	Rectangle old_sa = old_c->surface_area;
 	w->checked = checked;
+	notify_uc_parent_display_state_changed(parts, old_off, old_sa);
 	parts_msg_push(parts, PARTS_MSG_CHECK_CHANGED, "b", checked);
 	parts_dirty(parts);
 }

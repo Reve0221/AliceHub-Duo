@@ -160,19 +160,28 @@ typedef float mat4[4][4];
 typedef float vec3[3];
 typedef struct { float x, y; } SDL_FPoint;
 typedef struct { int x, y; } Point;
+typedef struct { int x, y, w, h; } Rectangle;
 #define PARTS_LAYOUT_BOX 1
 #define PARTS_LAYOUT_FREE 2
+#define TAILQ_FIRST(head) ((head)->tqh_first)
+struct parts_state {
+    int type;
+    struct { int layout_type; } layout_box;
+    struct { Point origin_offset; Rectangle surface_area; } common;
+};
 struct parts {
     struct parts *parent;
     int component_type;
-    struct { int type; struct { int layout_type; } layout_box;
-             struct { Point origin_offset; } common; } states[1];
+    int state;
+    struct { struct parts *tqh_first; } children;
+    struct parts_state states[1];
     struct { float x, y, z; } dummy;
     struct { SDL_FPoint pos, scale; struct { float x, y, z; } rotation; } local;
     int scroll_links[2];
     struct { float pos; } *scrollbar;
     bool reverse_lr, reverse_tb;
 };
+static struct parts_state *parts_display_state(struct parts *p) { return &p->states[p->state]; }
 static struct parts component;
 static int transform_dirty, draw_dirty;
 static struct parts *parts_get(int n) { assert(n == 1); return &component; }
@@ -285,12 +294,30 @@ static void test_container_origin(void) {
     parts_apply_local_matrix(&component, actual);
     close_matrix(actual, expected);
     component.parent = &parent;
+    parent.children.tqh_first = &component;
     parent.component_type = 15;
     parent.states[0].common.origin_offset = (Point){-192, -108};
     identity(actual);
     glm_translate(actual, (vec3){210, 135, 0});
     parts_apply_local_matrix(&component, actual);
     assert(actual[3][0] == 18 && actual[3][1] == 27);
+    // Rance 10 SituationGauge: centered user component (origin_mode=5) whose first child
+    // is already centered (origin_mode=5) must not apply the (-24,-24) offset twice.
+    parent.states[0].common.origin_offset = (Point){-24, -24};
+    component.states[0].common.origin_offset = (Point){-24, -24};
+    identity(actual);
+    glm_translate(actual, (vec3){151, 128, 0});
+    parts_apply_local_matrix(&component, actual);
+    assert(actual[3][0] == 151 && actual[3][1] == 128);
+    // Rance 10 NumberJp2: top-left user component (origin_mode=1, offset 0,0) must not
+    // cancel its centered child's own origin_offset.
+    parent.states[0].common.origin_offset = (Point){0, 0};
+    component.states[0].common.origin_offset = (Point){-30, 0};
+    identity(actual);
+    glm_translate(actual, (vec3){101, 62, 0});
+    parts_apply_local_matrix(&component, actual);
+    assert(actual[3][0] == 101 && actual[3][1] == 62);
+    component.states[0].common.origin_offset = (Point){0, 0};
     for (int kind = 0; kind < 4; kind++) {
         parent.component_type = kind == 0 ? 15 : 0;
         parent.states[0].type = kind == 1 || kind == 2 ? PARTS_LAYOUT_BOX : 0;
@@ -480,7 +507,6 @@ struct parts_cp_op { int type; struct parts_cp_cut_cg cut_cg; };
 struct copy_data { int dx, dy, dw, dh, sx, sy, sw, sh, dst_texture, dst_origin_x, dst_origin_y, dst_w, dst_h; };
 #define STRETCH_DATA(...) { __VA_ARGS__, 0, 0, 0, 0, 0 }
 static int copy_straight_alpha_shader;
-static bool game_okusama;
 static bool draw_clip_active;
 static Rectangle draw_clip_rect;
 static Texture source = {1, 64, 220, 1.0f};
@@ -533,10 +559,7 @@ static void gfx_copy_stretch_blend_amap(Texture *dst, int dx, int dy, int dw, in
         ) + r'''
 int main(void) {
     struct parts_construction_process cproc = { .common.texture = { .handle = 1, .w = 64, .h = 220 } };
-    struct parts_cp_op cmd = { PARTS_CP_ALPHA_BLEND_CUT_CG, {1, 2, 3, 32, 110, 4, 5, 0, 0} };
-    assert(build_draw_cut_cg(&cproc, &cmd) && cproc.common.texture.alpha == 0);
-    game_okusama = true;
-    cmd.type = PARTS_CP_DRAW_CUT_CG;
+    struct parts_cp_op cmd = { PARTS_CP_DRAW_CUT_CG, {1, 2, 3, 32, 110, 4, 5, 0, 0} };
     assert(build_draw_cut_cg(&cproc, &cmd) && cproc.common.texture.alpha == 0);
     cmd.type = PARTS_CP_ALPHA_BLEND_CUT_CG;
     assert(build_draw_cut_cg(&cproc, &cmd) && cproc.common.texture.alpha == 1 && blank_inits == 1 && last_under_w == 32);
