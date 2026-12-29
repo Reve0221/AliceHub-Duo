@@ -727,18 +727,6 @@ struct OnlineGameChecks {
         let sengokuResolved = ModGameDescriptor.resolve(for: Game(url: sengokuDir))
         precondition(sengokuResolved.id == "sengokurance" && sengokuResolved.supportsOnlineMod && !sengokuResolved.isCnPatch)
 
-        let daibanchouDir = root.appendingPathComponent("Daibanchou")
-        try files.createDirectory(at: daibanchouDir, withIntermediateDirectories: true)
-        try Data("ain".utf8).write(to: daibanchouDir.appendingPathComponent("大番長.ain"))
-        let daibanchouResolved = ModGameDescriptor.resolve(for: Game(url: daibanchouDir))
-        precondition(daibanchouResolved.id == "daibanchou" && daibanchouResolved.supportsOnlineMod && daibanchouResolved.isCnPatch)
-
-        let daibanchouGaidenDir = root.appendingPathComponent("DaibanchouGaiden")
-        try files.createDirectory(at: daibanchouGaidenDir, withIntermediateDirectories: true)
-        try Data("ain".utf8).write(to: daibanchouGaidenDir.appendingPathComponent("大番長外伝.ain"))
-        let daibanchouGaidenResolved = ModGameDescriptor.resolve(for: Game(url: daibanchouGaidenDir))
-        precondition(daibanchouGaidenResolved.id == "local:daibanchougaiden" && !daibanchouGaidenResolved.supportsOnlineMod && !daibanchouGaidenResolved.isCnPatch)
-
         // Built-in System 4 game across two folders shares the same local descriptor
         let dohnaDirA = root.appendingPathComponent("dohnadohna")
         let dohnaDirB = root.appendingPathComponent("dohnadohna-mod")

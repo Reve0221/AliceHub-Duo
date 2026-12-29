@@ -485,33 +485,6 @@ internal static class OverlayChecks
                 $"OverlayCatalog identifies Haruka via {marker}");
         }
 
-        // 4b. Daibanchou CN patch catalog markers & Daibanchou Gaiden exclusion (no uncensored patch)
-        check(OverlayCatalog.HasMods("daibanchou") && OverlayCatalog.IsTranslation("daibanchou") &&
-            !OverlayCatalog.HasUncensoredPatch("daibanchou"),
-            "OverlayCatalog exposes Daibanchou as a CN patch title without uncensored patch");
-        foreach (string marker in new[] { "大番長.ain", "大番长.ain", "Daibanchou.ain", "BigBangAge.ain", "戝斣挿.ain", "大番長GA.ald" })
-        {
-            string dbDir = Directory.CreateDirectory(Path.Combine(parent, "daibanchou-" + Guid.NewGuid().ToString("N"))).FullName;
-            File.WriteAllText(Path.Combine(dbDir, marker), "daibanchou");
-            var dbGame = new GameEntry { Id = "daibanchou", Title = "Daibanchou", Engine = GameEngine.System4, FolderPath = dbDir };
-            check(OverlayCatalog.IdentifyGame(dbGame) == "daibanchou",
-                $"OverlayCatalog identifies Daibanchou via {marker}");
-        }
-        foreach (string gaidenMarker in new[] { "大番長外伝.ain", "大番长外传.ain", "DaibanchouGaiden.ain", "戝斣挿奜揱.ain", "大番長外伝GA.ald" })
-        {
-            string dbgDir = Directory.CreateDirectory(Path.Combine(parent, "daibanchougaiden-" + Guid.NewGuid().ToString("N"))).FullName;
-            File.WriteAllText(Path.Combine(dbgDir, gaidenMarker), "gaiden");
-            File.WriteAllText(Path.Combine(dbgDir, "大番長.ain"), "collision");
-            var dbgGame = new GameEntry { Id = "daibanchougaiden", Title = "Daibanchou Gaiden", Engine = GameEngine.System4, FolderPath = dbgDir };
-            check(OverlayCatalog.IdentifyGame(dbgGame) is null,
-                $"OverlayCatalog excludes Daibanchou Gaiden marker {gaidenMarker}");
-        }
-        var dbReleases = OverlayCatalog.ParseMods("""
-            {"releases":[{"fileId":1,"version":"V1.00","group":"大番长完整汉化版","fileName":"大番长完整汉化补丁_V1.00.zip","key":"cn-patch/daibanchou-cn-v1.00.zip","size":285670120}]}
-            """, "daibanchou");
-        check(dbReleases.Count == 1 && dbReleases[0].Url.EndsWith("/daibanchou/files/cn-patch/daibanchou-cn-v1.00.zip"),
-            "OverlayCatalog parses Daibanchou CN patch release manifest");
-
         // 5. ZIP entry encoding: GBK (CP936) and Info-ZIP 0x7075 Unicode Path Extra Field in MOD ZIPs
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         string gbkModZip = Path.Combine(parent, "gbk-mod.zip");

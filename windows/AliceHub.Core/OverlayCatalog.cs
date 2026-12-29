@@ -31,8 +31,6 @@ public static class OverlayCatalog
         ("rance08", ["rance8.ain", "rance08.ain", "rancequest.ain", "ランス・クエスト.ain", "ランス・クエストcg.afa",
             "儔儞僗丒僋僄僗僩.ain", "儔儞僗丒僋僄僗僩cg.afa"]),
         ("rance09", ["rance9.ain", "rance09.ain"]),
-        ("daibanchou", ["大番長.ain", "大番长.ain", "daibanchou.ain", "bigbangage.ain", "戝斣挿.ain",
-            "大番長ga.ald", "大番长ga.ald", "戝斣挿ga.ald", "大番長op.alk", "戝斣挿op.alk"]),
     ];
 
     public static string? IdentifyGame(GameEntry game)
@@ -45,20 +43,18 @@ public static class OverlayCatalog
             return null;
         var names = Directory.EnumerateFiles(dir).Select(Path.GetFileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (new[] { "rance6after.ain", "rance1.ain", "evenicle2rance.ain", "eveniclerance.ain", "evenicleapc.ain",
-            "eveniclegaiden.ain", "eveniclegaiten.ain", "ハルカvs.ain", "疾風!?忍者大作戦.ain",
-            "大番長外伝.ain", "大番长外传.ain", "daibanchougaiden.ain", "戝斣挿奜揱.ain",
-            "大番長外伝ga.ald", "大番长外传ga.ald", "戝斣挿奜揱ga.ald" }.Any(names.Contains))
+            "eveniclegaiden.ain", "eveniclegaiten.ain", "ハルカvs.ain", "疾風!?忍者大作戦.ain" }.Any(names.Contains))
             return null;
         return Titles.FirstOrDefault(title =>
             game.Engine == (title.Id == "rance5d" ? GameEngine.System35 : GameEngine.System4) &&
             title.Markers.Any(names.Contains)).Id;
     }
 
-    public static bool HasMods(string? id) => id is "rance10" or "sengokurance" or "evenicle" or "evenicle2" or "daibanchou";
+    public static bool HasMods(string? id) => id is "rance10" or "sengokurance" or "evenicle" or "evenicle2";
 
-    public static bool HasUncensoredPatch(string? id) => id is not null and not ("evenicle2" or "daibanchou") && Titles.Any(t => t.Id == id);
+    public static bool HasUncensoredPatch(string? id) => id is not null and not "evenicle2" && Titles.Any(t => t.Id == id);
 
-    public static bool IsTranslation(string id) => id is "evenicle" or "evenicle2" or "daibanchou";
+    public static bool IsTranslation(string id) => id is "evenicle" or "evenicle2";
 
     public static readonly IReadOnlyList<string> ArchiveExtensions =
         Array.AsReadOnly(new[] { ".zip", ".rar", ".7z", ".tar", ".tar.gz", ".tar.xz", ".tgz", ".txz" });

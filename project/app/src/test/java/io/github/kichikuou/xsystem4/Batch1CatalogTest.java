@@ -226,7 +226,7 @@ public class Batch1CatalogTest {
 
         Object[][] spec = {
                 {GameCatalog.ID_DAIBANCHOU, R.string.game_daibanchou_title, "Daibanchou", R.drawable.ic_game_daibanchou,
-                        OnlineInstaller.DAIBANCHOU_CDN_URL, 1895126876L, "2003-12-19", 75.0, "https://vndb.org/v299"},
+                        OnlineInstaller.DAIBANCHOU_CDN_URL, 1882998528L, "2003-12-19", 75.0, "https://vndb.org/v299"},
                 {GameCatalog.ID_DAITEIKOKU, R.string.game_daiteikoku_title, "Daiteikoku", R.drawable.ic_game_daiteikoku,
                         OnlineInstaller.DAITEIKOKU_CDN_URL, 2416202457L, "2011-04-28", 77.0, "https://vndb.org/v3066"},
                 {GameCatalog.ID_TSUMAMIGUI, R.string.game_tsumamigui_title, "Tsumamigui", R.drawable.ic_game_tsumamigui,

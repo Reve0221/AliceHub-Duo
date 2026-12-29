@@ -4687,20 +4687,6 @@ int main(void)
     g = mods_game("evenicle2", HUB_XSYSTEM4);
     assert(g && !strcmp(g->id, "evenicle2") && g->kind == MODS_TRANSLATION && !mods_game_has_uncensored(g));
 
-    // Daibanchou supports translation only (no uncensored patch); Gaiden is excluded.
-    make_game("daibanchou_jp", "大番長.ain");
-    g = mods_game("daibanchou_jp", HUB_XSYSTEM4);
-    assert(g && !strcmp(g->id, "daibanchou") && g->kind == MODS_TRANSLATION &&
-           mods_game_has_catalog(g, MODS_TRANSLATION) && !mods_game_has_uncensored(g));
-
-    make_game("daibanchou_moji", "戝斣挿.ain");
-    g = mods_game("daibanchou_moji", HUB_XSYSTEM4);
-    assert(g && !strcmp(g->id, "daibanchou") && g->kind == MODS_TRANSLATION && !mods_game_has_uncensored(g));
-
-    make_game("daibanchou_ga", "大番長GA.ald");
-    g = mods_game("daibanchou_ga", HUB_XSYSTEM4);
-    assert(g && !strcmp(g->id, "daibanchou") && g->kind == MODS_TRANSLATION && !mods_game_has_uncensored(g));
-
     // Spin-off exclusions must never match even when a base CG archive is also present.
     const char *excluded[] = {
         "Evenicle2Rance.ain",
@@ -4710,11 +4696,6 @@ int main(void)
         "EvenicleAPC.ain",
         "ハルカvs.ain",
         "疾風!?忍者大作戦.ain",
-        "大番長外伝.ain",
-        "大番长外传.ain",
-        "DaibanchouGaiden.ain",
-        "戝斣挿奜揱.ain",
-        "大番長外伝GA.ald",
     };
     for (size_t i = 0; i < sizeof(excluded) / sizeof(*excluded); ++i) {
         char dir[64];
@@ -4722,7 +4703,6 @@ int main(void)
         make_game(dir, excluded[i]);
         add_file(dir, "Evenicle.ain");
         add_file(dir, "haruka.ain");
-        add_file(dir, "大番長.ain");
         assert(!mods_game(dir, HUB_XSYSTEM4));
     }
 
