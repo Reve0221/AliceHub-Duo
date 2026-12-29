@@ -13,13 +13,38 @@ struct SaveSyncChecks {
         let documents = root.appendingPathComponent("Documents")
         let support = root.appendingPathComponent("Support")
         if CommandLine.arguments.count >= 3 {
-            let config = WebDavConfig(enabled: true, serverUrl: CommandLine.arguments[2])
+            let env = ProcessInfo.processInfo.environment
+            let config = WebDavConfig(
+                enabled: true,
+                serverUrl: CommandLine.arguments[2],
+                username: env["WEBDAV_USER"] ?? "",
+                password: env["WEBDAV_PASS"] ?? ""
+            )
             let action = CommandLine.arguments.count >= 4 ? CommandLine.arguments[3] : "sync"
             do {
                 switch action {
                 case "sync":
                     let summary = try WebDavSaveSync.sync(game: "Test", documents: documents, support: support, configOverride: config)
                     print("SYNC \(summary.pulled) \(summary.pushed) \(summary.conflicts) \(summary.skipped)")
+                case "sync-cancel-after-ms":
+                    let delayMs = Int(CommandLine.arguments.count >= 5 ? CommandLine.arguments[4] : "150") ?? 150
+                    let cancelHandle = SaveSyncCancelHandle()
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(delayMs)) {
+                        cancelHandle.cancel()
+                    }
+                    do {
+                        _ = try WebDavSaveSync.sync(
+                            game: "Test",
+                            documents: documents,
+                            support: support,
+                            configOverride: config,
+                            timeout: 10,
+                            cancelHandle: cancelHandle
+                        )
+                        print("CANCELLED_OR_DONE \(cancelHandle.isCancelled ? 1 : 0)")
+                    } catch WebDavError.cancelled {
+                        print("CANCELLED")
+                    }
                 case "list-conflicts":
                     let list = WebDavSaveSync.listConflicts(game: "Test", documents: documents, support: support, configOverride: config)
                     for item in list {
@@ -540,6 +565,52 @@ struct SaveSyncChecks {
         check(parsedEntries.count == 2)
         check(parsedEntries.contains { $0.isDirectory && $0.name == "兰斯10" })
         check(parsedEntries.contains { !$0.isDirectory && $0.name == "save 1.asd" && $0.size == 128 && $0.etag == "\"v1\"" })
+
+        // Multiple 200 OK propstat blocks within a single response must merge (RFC 4918),
+        // while non-200 propstat blocks must be ignored.
+        let multiPropXml = Data("""
+        <?xml version="1.0" encoding="utf-8"?>
+        <D:multistatus xmlns:D="DAV:">
+          <D:response>
+            <D:href>/dav/AliceHub/Saves/multi.asd</D:href>
+            <D:propstat>
+              <D:prop><D:resourcetype/><D:getcontentlength>256</D:getcontentlength></D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+            <D:propstat>
+              <D:prop><D:getetag>"multi-v1"</D:getetag><D:getlastmodified>Thu, 10 Dec 2026 10:00:00 GMT</D:getlastmodified></D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+            <D:propstat>
+              <D:prop><D:getetag>"ignored-404"</D:getetag><D:getcontentlength>999</D:getcontentlength></D:prop>
+              <D:status>HTTP/1.1 404 Not Found</D:status>
+            </D:propstat>
+          </D:response>
+        </D:multistatus>
+        """.utf8)
+        let multiEntries = WebDavClient.parsePropfindXml(multiPropXml, requestedPath: "/dav/AliceHub/Saves/", parentRelPath: "")
+        check(multiEntries.count == 1)
+        check(multiEntries[0].name == "multi.asd" && !multiEntries[0].isDirectory)
+        check(multiEntries[0].size == 256 && multiEntries[0].etag == "\"multi-v1\"")
+        check(multiEntries[0].lastModified == "Thu, 10 Dec 2026 10:00:00 GMT")
+
+        // SaveSyncCancelHandle write gate prevents any local save writes once cancelled.
+        let cancelGate = SaveSyncCancelHandle()
+        var gateRan = 0
+        check((try cancelGate.runWriteIfActive { gateRan += 1; return 42 }) == 42)
+        check(gateRan == 1)
+        cancelGate.cancel()
+        check(cancelGate.isCancelled)
+        check((try cancelGate.runWriteIfActive { gateRan += 1; return 99 }) == nil)
+        check(gateRan == 1)
+
+        // Pre-cancelled SaveSyncCancelHandle skips SaveSync pull without touching local saves.
+        let preCancelGame = "pre-cancel-game"
+        try put(cloud, "\(preCancelGame)/slot.asd", "remote-only", 10)
+        let preCancelSync = SaveSync(game: preCancelGame, documents: documents, folder: cloud,
+                                     state: support.appendingPathComponent("pre-cancel.json"))
+        check(try preCancelSync.sync(cancelHandle: cancelGate) == SaveSync.Summary())
+        check(get(documents, "Saves/\(preCancelGame)/slot.asd") == nil)
 
         // Offline WebDAV conflict listing returns empty when unconfigured.
         check(WebDavSaveSync.listConflicts(game: "Test", documents: documents, support: webdavSupport).isEmpty)

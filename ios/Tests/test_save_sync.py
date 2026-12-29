@@ -3,8 +3,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from urllib.parse import quote, unquote
+import os
 import subprocess
 import tempfile
+import time
 import unittest
 import zipfile
 
@@ -27,6 +29,7 @@ class SaveSyncChecks(unittest.TestCase):
 
             self.check_webdav(binary, Path(temporary) / "webdav")
             self.check_webdav_conflict_resolution(binary, Path(temporary) / "webdav-conflicts")
+            self.check_webdav_http_edge_cases(binary, Path(temporary) / "webdav-http")
 
     def check_webdav(self, binary, root):
         slot = root / 'Documents/Saves/Test/slot.asd'
@@ -307,6 +310,222 @@ class SaveSyncChecks(unittest.TestCase):
                 gets_before, puts_before = counters['get'], counters['put']
                 self.assertEqual(run_cmd('sync'), 'SYNC 0 0 0 0')
                 self.assertEqual((counters['get'], counters['put']), (gets_before, puts_before))
+            finally:
+                server.shutdown()
+
+    def check_webdav_http_edge_cases(self, binary, root):
+        # 1. Stalled WebDAV request aborts promptly when SaveSyncCancelHandle.cancel() fires.
+        stall_root = root / 'stall'
+        (stall_root / 'Documents/Saves/Test').mkdir(parents=True, exist_ok=True)
+
+        class StallServer(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_PROPFIND(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                if length:
+                    self.rfile.read(length)
+                time.sleep(6.0)
+                try:
+                    self.send_response(404)
+                    self.end_headers()
+                except OSError:
+                    pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), StallServer) as server:
+            Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                t0 = time.monotonic()
+                res = subprocess.run(
+                    [str(binary), str(stall_root), f'http://127.0.0.1:{server.server_port}', 'sync-cancel-after-ms', '150'],
+                    capture_output=True, text=True, timeout=15
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn('CANCELLED', res.stdout)
+                self.assertLess(elapsed, 3.0, f'Expected prompt cancel, took {elapsed:.2f}s')
+            finally:
+                server.shutdown()
+
+        # 2. Failed preemptive Basic auth must not send a duplicate request on 401.
+        auth_root = root / 'auth401'
+        (auth_root / 'Documents/Saves/Test').mkdir(parents=True, exist_ok=True)
+        auth_requests = [0]
+
+        class RejectBasicServer(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_PROPFIND(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                if length:
+                    self.rfile.read(length)
+                auth_requests[0] += 1
+                self.send_response(401)
+                self.send_header('WWW-Authenticate', 'Basic realm="Test"')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), RejectBasicServer) as server:
+            Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                env = os.environ.copy()
+                env['WEBDAV_USER'] = 'alice'
+                env['WEBDAV_PASS'] = 'wrong'
+                res = subprocess.run(
+                    [str(binary), str(auth_root), f'http://127.0.0.1:{server.server_port}', 'sync'],
+                    capture_output=True, text=True, timeout=15, env=env
+                )
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertEqual(auth_requests[0], 1, f'Expected 1 request on Basic 401, got {auth_requests[0]}')
+            finally:
+                server.shutdown()
+
+        # 3. Same-origin 301 PROPFIND redirect preserves method/Depth/Authorization,
+        #    and HTTP 412 equal-hash caches fresh ETag so the next sync performs 0 GETs.
+        redir_root = root / 'redir412'
+        slot = redir_root / 'Documents/Saves/Test/slot.asd'
+        slot.parent.mkdir(parents=True, exist_ok=True)
+        state = {
+            'data': b'remote-v1',
+            'etag': '"r-1"',
+            'force_412': False,
+            'gets': 0,
+            'puts': 0,
+            'redirect_propfind_ok': False,
+        }
+        expected_auth = 'Basic YWxpY2U6czNjcjN0'  # alice:s3cr3t
+
+        class RedirectAnd412Server(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _check_auth(self):
+                if self.headers.get('Authorization') != expected_auth:
+                    self.send_response(401)
+                    self.send_header('WWW-Authenticate', 'Basic realm="Test"')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return False
+                return True
+
+            def _redirect_if_alias(self, code=301):
+                if self.path.startswith('/alias'):
+                    target = '/dav' + self.path[len('/alias'):]
+                    self.send_response(code)
+                    self.send_header('Location', target)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return True
+                return False
+
+            def do_PROPFIND(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                if length:
+                    self.rfile.read(length)
+                if not self._check_auth():
+                    return
+                if self._redirect_if_alias():
+                    return
+                if self.path.startswith('/dav/') and self.headers.get('Depth') == '1':
+                    state['redirect_propfind_ok'] = True
+                data = state['data']
+                xml = (
+                    '<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">'
+                    '<D:response><D:href>/dav/AliceHub/Saves/Test/</D:href>'
+                    '<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>'
+                    '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+                    '<D:response><D:href>/dav/AliceHub/Saves/Test/slot.asd</D:href>'
+                    f'<D:propstat><D:prop><D:resourcetype/><D:getcontentlength>{len(data)}</D:getcontentlength></D:prop>'
+                    '<D:status>HTTP/1.1 200 OK</D:status></D:propstat>'
+                    f'<D:propstat><D:prop><D:getetag>{state["etag"]}</D:getetag></D:prop>'
+                    '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+                    '</D:multistatus>'
+                ).encode()
+                self.send_response(207)
+                self.send_header('Content-Type', 'application/xml; charset=utf-8')
+                self.send_header('Content-Length', str(len(xml)))
+                self.end_headers()
+                self.wfile.write(xml)
+
+            def do_MKCOL(self):
+                if not self._check_auth():
+                    return
+                self.send_response(405)
+                self.end_headers()
+
+            def do_GET(self):
+                if not self._check_auth():
+                    return
+                if self._redirect_if_alias():
+                    return
+                state['gets'] += 1
+                data = state['data']
+                self.send_response(200)
+                self.send_header('ETag', state['etag'])
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_PUT(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                body = self.rfile.read(length) if length else b''
+                if not self._check_auth():
+                    return
+                if self._redirect_if_alias(307):
+                    return
+                if state['force_412']:
+                    state['force_412'] = False
+                    state['data'] = body
+                    state['etag'] = '"r-412-same"'
+                    self.send_response(412)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                state['puts'] += 1
+                state['data'] = body
+                state['etag'] = '"r-put"'
+                self.send_response(201)
+                self.send_header('ETag', state['etag'])
+                self.end_headers()
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), RedirectAnd412Server) as server:
+            Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                env = os.environ.copy()
+                env['WEBDAV_USER'] = 'alice'
+                env['WEBDAV_PASS'] = 's3cr3t'
+                url = f'http://127.0.0.1:{server.server_port}/alias'
+                # First sync follows 301 redirect for PROPFIND+GET and merges multi-propstat.
+                res1 = subprocess.run(
+                    [str(binary), str(redir_root), url, 'sync'],
+                    capture_output=True, text=True, timeout=15, env=env
+                )
+                self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+                self.assertEqual(res1.stdout.strip(), 'SYNC 1 0 0 0')
+                self.assertTrue(state['redirect_propfind_ok'])
+                self.assertEqual(slot.read_bytes(), b'remote-v1')
+
+                # Modify locally and trigger HTTP 412 where remote already holds identical bytes.
+                slot.write_bytes(b'same-v2')
+                state['force_412'] = True
+                res2 = subprocess.run(
+                    [str(binary), str(redir_root), url, 'sync'],
+                    capture_output=True, text=True, timeout=15, env=env
+                )
+                self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+                self.assertEqual(res2.stdout.strip(), 'SYNC 0 0 0 0')
+
+                # Next sync must fast-path skip using fresh.etag cached after 412 (0 GETs, 0 PUTs).
+                gets_before, puts_before = state['gets'], state['puts']
+                res3 = subprocess.run(
+                    [str(binary), str(redir_root), url, 'sync'],
+                    capture_output=True, text=True, timeout=15, env=env
+                )
+                self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+                self.assertEqual(res3.stdout.strip(), 'SYNC 0 0 0 0')
+                self.assertEqual((state['gets'], state['puts']), (gets_before, puts_before))
             finally:
                 server.shutdown()
 

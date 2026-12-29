@@ -21,7 +21,8 @@ enum ModifierBridge {
 }
 func xsystem35_set_font_scale(_ font_pct: Int32) {}
 enum SaveSyncSession {
-    static func begin(game: String, ready: @escaping () -> Void) {}
+    static func begin(game: String, onSyncStateChange: ((Bool) -> Void)? = nil, ready: @escaping () -> Void) {}
+    static func skipLaunchSync() {}
     static func end() {}
 }
 func system3_main(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32 { fatalError() }

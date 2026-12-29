@@ -102,7 +102,6 @@ struct LauncherView: View {
                 }
                 .padding(20).frame(maxWidth: 1000).frame(maxWidth: .infinity)
             }
-            .background(navigationHost)
             .background(HubTheme.background.ignoresSafeArea())
             .navigationTitle("AliceHub").navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -116,6 +115,7 @@ struct LauncherView: View {
                 LauncherImportButton(download: onlineDownload) { importPresented = true }
             }
             .disabled(library.importing || library.launching)
+            .background(navigationHost)
             .overlay { if library.importing || library.launching { progressOverlay } }
         }
         .navigationViewStyle(.stack)
@@ -401,10 +401,20 @@ struct LauncherView: View {
             Color.black.opacity(0.25).ignoresSafeArea()
             VStack(spacing: 20) {
                 ProgressView().scaleEffect(1.2)
-                Text(localized(library.importing ? "正在导入游戏" : "正在启动游戏")).font(.headline)
+                Text(localized(library.importing ? "正在导入游戏" : (library.launchSyncing ? "正在同步…" : "正在启动游戏"))).font(.headline)
                 if library.importing {
                     Text(library.importProgress).font(.caption).foregroundColor(HubTheme.secondary)
                         .multilineTextAlignment(.center).lineLimit(4)
+                } else if library.launchSyncing {
+                    Button(localized("跳过同步")) {
+                        library.skipLaunchSync()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(HubTheme.primary)
+                    .padding(.horizontal, 18).padding(.vertical, 8)
+                    .background(HubTheme.primary.opacity(0.12))
+                    .clipShape(Capsule())
                 }
             }.padding(28).frame(maxWidth: 320).background(HubTheme.surface)
                 .clipShape(RoundedRectangle(cornerRadius: 24)).padding()

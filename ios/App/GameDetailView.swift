@@ -427,14 +427,31 @@ struct GameDetailView: View {
         .navigationTitle("游戏详情").navigationBarTitleDisplayMode(.inline)
         .disabled(library.launching || library.importing)
         .overlay {
-            if library.importing {
+            if library.importing || library.launching {
                 ZStack {
                     Color.black.opacity(0.25).ignoresSafeArea()
                     VStack(spacing: 16) {
                         ProgressView().scaleEffect(1.2)
-                        Text(library.importProgress.isEmpty ? localized("正在处理…") : library.importProgress)
-                            .font(.subheadline).foregroundColor(HubTheme.text)
-                            .multilineTextAlignment(.center)
+                        if library.importing {
+                            Text(library.importProgress.isEmpty ? localized("正在处理…") : library.importProgress)
+                                .font(.subheadline).foregroundColor(HubTheme.text)
+                                .multilineTextAlignment(.center)
+                        } else {
+                            Text(localized(library.launchSyncing ? "正在同步…" : "正在启动游戏"))
+                                .font(.headline).foregroundColor(HubTheme.text)
+                                .multilineTextAlignment(.center)
+                            if library.launchSyncing {
+                                Button(localized("跳过同步")) {
+                                    library.skipLaunchSync()
+                                }
+                                .buttonStyle(.plain)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(HubTheme.primary)
+                                .padding(.horizontal, 18).padding(.vertical, 8)
+                                .background(HubTheme.primary.opacity(0.12))
+                                .clipShape(Capsule())
+                            }
+                        }
                     }
                     .padding(24).frame(maxWidth: 300)
                     .background(HubTheme.surface)

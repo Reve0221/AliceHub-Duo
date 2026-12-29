@@ -233,7 +233,7 @@ public:
     Q_INVOKABLE QVariantList conflicts(int engine, const QString &name) const;
     Q_INVOKABLE bool resolveConflict(int engine, const QString &name, const QString &relPath, bool keepCloud);
     using SyncDone = std::function<void(bool ok, const QString &message)>;
-    void syncGame(int engine, const QString &name, bool uploadOnly, SyncDone done);
+    void syncGame(int engine, const QString &name, bool uploadOnly, SyncDone done, int timeoutMs = 0);
 signals:
     void changed();
     void conflictsChanged();

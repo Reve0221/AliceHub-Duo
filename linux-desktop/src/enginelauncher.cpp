@@ -233,7 +233,7 @@ QString EngineLauncher::launch(int engine, const QString &name)
             const QString err = self->start(engine, name);
             if (!err.isEmpty()) emit self->gameFinished(name, -1, false, err);
             emit self->runningChanged();
-        });
+        }, /*timeoutMs=*/15000);
         return {};
     }
     return start(engine, name);

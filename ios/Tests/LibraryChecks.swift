@@ -29,10 +29,12 @@ enum ModifierBridge {
 }
 enum SaveSyncSession {
     static var syncedGames = [String]()
-    static func begin(game: String, ready: @escaping () -> Void) {
+    static func begin(game: String, onSyncStateChange: ((Bool) -> Void)? = nil, ready: @escaping () -> Void) {
+        onSyncStateChange?(false)
         syncedGames.append(game)
         ready()
     }
+    static func skipLaunchSync() {}
     static func end() {}
 }
 

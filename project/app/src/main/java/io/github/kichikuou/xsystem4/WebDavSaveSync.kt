@@ -860,13 +860,13 @@ object WebDavSaveSync {
                 if (remoteHash == localHash) {
                     records[relPath] = FileRecord(
                         hash = localHash,
-                        remoteEtag = null,
-                        remoteModified = null,
+                        remoteEtag = fresh.etag,
+                        remoteModified = fresh.lastModified,
                         remoteSize = remoteBytes.size.toLong()
                     )
                     stateDirty = true
                 } else {
-                    recordConflict(relPath, base, localHash, remoteBytes, remoteHash, null, null)
+                    recordConflict(relPath, base, localHash, remoteBytes, remoteHash, fresh.etag, fresh.lastModified)
                 }
             }
         }

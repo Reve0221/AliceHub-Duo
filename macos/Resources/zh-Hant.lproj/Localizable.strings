@@ -1596,6 +1596,8 @@
 	<string>正在加載…</string>
 	<key>正在同步…</key>
 	<string>正在同步…</string>
+	<key>跳过同步</key>
+	<string>跳過同步</string>
 	<key>正在同步本地存档…</key>
 	<string>正在同步本地存檔…</string>
 	<key>正在启动游戏</key>

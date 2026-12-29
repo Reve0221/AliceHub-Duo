@@ -945,9 +945,22 @@ final class GameLibrary: ObservableObject {
 #if os(macOS) && !ALICEHUB_IOS_TESTS
     @Published var macRunningGamePaths: Set<String> = []
     var macLaunch: ((Game) -> Void)?
+    var macSkipLaunchSync: (() -> Void)?
     func launch(_ game: Game) { macLaunch?(game) }
+    func skipLaunchSync() { macSkipLaunchSync?() }
+#else
+    func skipLaunchSync() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { SaveSyncSession.skipLaunchSync() }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { SaveSyncSession.skipLaunchSync() }
+            }
+        }
+    }
 #endif
     @Published var launching = false
+    @Published var launchSyncing = false
     @Published var error: String?
     private let files = FileManager.default
     private let documents: URL
@@ -2084,8 +2097,10 @@ final class GameLibrary: ObservableObject {
             setenv("XSYSTEM35_FONT_FALLBACK", resources.appendingPathComponent("fonts/HanaMinA.ttf").path, 1)
             setenv("XSYSTEM35_SOUNDFONT", resources.appendingPathComponent("soundfonts/TimGM6mb.sf2").path, 1)
             launching = true
-            SaveSyncSession.begin(game: saveName) {
-                Timer.scheduledTimer(withTimeInterval: 0.01, repeats: false) { _ in
+            SaveSyncSession.begin(game: saveName, onSyncStateChange: { [weak self] syncing in
+                self?.launchSyncing = syncing
+            }) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
                     let previousDirectory = open(".", O_RDONLY)
                     let previousStdout = dup(STDOUT_FILENO)
                     let previousStderr = dup(STDERR_FILENO)
@@ -2097,6 +2112,7 @@ final class GameLibrary: ObservableObject {
                         if previousStderr >= 0 { dup2(previousStderr, STDERR_FILENO); close(previousStderr) }
                         close(descriptor)
                         MainActor.assumeIsolated { SaveSyncSession.end() }
+                        self.launchSyncing = false
                         self.launching = false
                     }
                     guard previousDirectory >= 0, chdir(workingDirectory) == 0 else {

@@ -45,6 +45,63 @@ fileprivate struct SyncFileStamp: Codable, Equatable {
     }
 }
 
+/// Thread-safe cancellation gate that aborts active network I/O and guarantees no further
+/// local save file mutations can occur once `cancel()` returns.
+final class SaveSyncCancelHandle: @unchecked Sendable {
+    private let stateLock = NSLock()
+    private let writeLock = NSLock()
+    private var cancelled = false
+    private var writesDisallowed = false
+    private weak var activeTransport: RemoteSaveTransport?
+
+    var isCancelled: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return cancelled
+    }
+
+    func attach(_ transport: RemoteSaveTransport) {
+        let shouldCancel: Bool
+        stateLock.lock()
+        activeTransport = transport
+        shouldCancel = cancelled
+        stateLock.unlock()
+        if shouldCancel {
+            transport.cancel()
+        }
+    }
+
+    func detach(_ transport: RemoteSaveTransport) {
+        stateLock.lock()
+        if activeTransport === transport {
+            activeTransport = nil
+        }
+        stateLock.unlock()
+    }
+
+    func cancel() {
+        stateLock.lock()
+        cancelled = true
+        let transport = activeTransport
+        stateLock.unlock()
+
+        writeLock.lock()
+        writesDisallowed = true
+        writeLock.unlock()
+
+        transport?.cancel()
+    }
+
+    func runWriteIfActive<T>(_ body: () throws -> T) throws -> T? {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        if writesDisallowed || isCancelled {
+            return nil
+        }
+        return try body()
+    }
+}
+
 /// Two-way mirror between Documents/Saves/<game> and
 /// <sync folder>/<game>, where the sync folder is any folder the user picked in
 /// Files (typically iCloud Drive). A file counts as changed only when its content
@@ -266,7 +323,10 @@ final class SaveSync {
     }
 
     private func coordinatedWrite(_ snapshot: Snapshot, path: [String], under root: URL, expected: Data?,
-                                  isCancelled: () -> Bool, sourceStillMatches: () -> Bool = { true }) throws -> WriteResult {
+                                  isCancelled: () -> Bool,
+                                  cancelHandle: SaveSyncCancelHandle? = nil,
+                                  gateLocalWrite: Bool = false,
+                                  sourceStillMatches: () -> Bool = { true }) throws -> WriteResult {
         let url = try checkedURL(path, under: root)
         try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let coordinator = NSFileCoordinator()
@@ -277,12 +337,18 @@ final class SaveSync {
                 guard !isCancelled() else { return .cancelled }
                 let target = try checkedURL(path, under: root)
                 guard canonical(coordinatedURL).pathComponents == canonical(target).pathComponents else { throw Failure.unsafePath }
-                guard try existingBytes(at: coordinatedURL) == expected else { throw Failure.targetChanged }
-                guard sourceStillMatches() else { return .sourceChanged }
-                guard !isCancelled() else { return .cancelled }
-                try snapshot.data.write(to: coordinatedURL, options: .atomic)
-                try files.setAttributes([.modificationDate: snapshot.modified], ofItemAtPath: coordinatedURL.path)
-                return .written
+                func performWrite() throws -> WriteResult {
+                    guard try self.existingBytes(at: coordinatedURL) == expected else { throw Failure.targetChanged }
+                    guard sourceStillMatches() else { return .sourceChanged }
+                    guard !isCancelled() else { return .cancelled }
+                    try snapshot.data.write(to: coordinatedURL, options: .atomic)
+                    try self.files.setAttributes([.modificationDate: snapshot.modified], ofItemAtPath: coordinatedURL.path)
+                    return .written
+                }
+                if gateLocalWrite, let cancelHandle {
+                    return try cancelHandle.runWriteIfActive { try performWrite() } ?? .cancelled
+                }
+                return try performWrite()
             }
         }
         if let error { throw error }
@@ -415,9 +481,12 @@ final class SaveSync {
         try result.get()
     }
 
-    @discardableResult func sync(mode: Mode = .twoWay, isCancelled: () -> Bool = { false }) throws -> Summary {
+    @discardableResult func sync(mode: Mode = .twoWay,
+                                 isCancelled: () -> Bool = { false },
+                                 cancelHandle: SaveSyncCancelHandle? = nil) throws -> Summary {
+        func checkCancelled() -> Bool { isCancelled() || (cancelHandle?.isCancelled ?? false) }
         var summary = Summary()
-        guard !isCancelled() else { return summary }
+        guard !checkCancelled() else { return summary }
         _ = try checkedURL(["Saves", game], under: documents)
         _ = try checkedURL([game], under: folder)
         let mine = try scan(local)
@@ -429,7 +498,7 @@ final class SaveSync {
         var reconciledRemote: [String: String] = [:]
         let syncNowSec = Int64(Date().timeIntervalSince1970)
         paths: for path in mine.union(theirs).sorted() {
-            guard !isCancelled() else { break }
+            guard !checkCancelled() else { break }
             if mode == .uploadOnly && !mine.contains(path) { continue }
             let parts = path.split(separator: "/").map(String.init)
             let localPath = ["Saves", game] + parts
@@ -498,11 +567,14 @@ final class SaveSync {
             if pull, let b {
                 guard mode == .twoWay else { continue }
                 if a != nil && !backedUp {
+                    guard !checkCancelled() else { break }
                     try beforeLocalChange()
                     backedUp = true
                 }
                 guard try coordinatedWrite(b, path: localPath, under: documents, expected: a?.data,
-                                           isCancelled: isCancelled) == .written else { break }
+                                           isCancelled: { checkCancelled() },
+                                           cancelHandle: cancelHandle,
+                                           gateLocalWrite: true) == .written else { break }
                 let hash = Self.digest(b.data)
                 let updatedLocalStamp = (try? checkedURL(localPath, under: documents)).flatMap(SyncFileStamp.read(at:))
                 records[path] = Record(hash: hash, localStamp: updatedLocalStamp, remoteStamp: remoteStamp)
@@ -511,7 +583,7 @@ final class SaveSync {
             } else if let a {
                 let hash = Self.digest(a.data)
                 let result = try coordinatedWrite(a, path: remotePath, under: folder, expected: b?.data,
-                                                  isCancelled: isCancelled) {
+                                                  isCancelled: { checkCancelled() }) {
                     guard let source = try? checkedURL(localPath, under: documents),
                           let current = stableLocalSnapshot(source) else { return false }
                     return current.data.count == a.data.count && current.modified == a.modified
@@ -530,15 +602,15 @@ final class SaveSync {
             }
         }
         for rename in pendingRenames {
-            guard !isCancelled() else { break }
+            guard !checkCancelled() else { break }
             var destinationPath = rename.destination
             var visited: Set<String> = [rename.source]
             while !theirs.contains(destinationPath), !mine.contains(destinationPath),
-                  visited.insert(destinationPath).inserted, !isCancelled(),
+                  visited.insert(destinationPath).inserted, !checkCancelled(),
                   let next = try publishedRename(source: destinationPath, hash: rename.hash) {
                 destinationPath = next.destination
             }
-            guard !isCancelled() else { break }
+            guard !checkCancelled() else { break }
             guard let destinationHash = reconciledRemote[destinationPath] else {
                 if records[destinationPath]?.conflict == nil { summary.conflicts += 1 }
                 continue
@@ -546,16 +618,30 @@ final class SaveSync {
             let source = try checkedURL(["Saves", game] + rename.source.components(separatedBy: "/"), under: documents)
             let destination = try checkedURL(["Saves", game] + destinationPath.components(separatedBy: "/"), under: documents)
             if !backedUp {
+                guard !checkCancelled() else { break }
                 try beforeLocalChange()
                 backedUp = true
             }
-            guard !isCancelled() else { break }
-            guard let current = stableLocalSnapshot(source), Self.digest(current.data) == rename.hash,
-                  let target = stableLocalSnapshot(destination), Self.digest(target.data) == destinationHash else {
+            guard !checkCancelled() else { break }
+            func removeRenameSource() throws -> Bool {
+                guard let current = self.stableLocalSnapshot(source), Self.digest(current.data) == rename.hash,
+                      let target = self.stableLocalSnapshot(destination), Self.digest(target.data) == destinationHash else {
+                    return false
+                }
+                try self.files.removeItem(at: source)
+                return true
+            }
+            let removed: Bool
+            if let cancelHandle {
+                guard let outcome = try cancelHandle.runWriteIfActive({ try removeRenameSource() }) else { break }
+                removed = outcome
+            } else {
+                removed = try removeRenameSource()
+            }
+            guard removed else {
                 summary.skipped += 1
                 continue
             }
-            try files.removeItem(at: source)
             records.removeValue(forKey: rename.source)
         }
         return summary
@@ -875,10 +961,15 @@ enum SaveSyncFolder {
     /// the first one is overwritten.
     @discardableResult static func sync(game: String, mode: SaveSync.Mode = .twoWay,
                                        documents: URL? = nil, support: URL? = nil,
-                                       isCancelled: () -> Bool = { false }) throws -> SaveSync.Summary? {
-        guard !isCancelled() else { return nil }
+                                       isCancelled: () -> Bool = { false },
+                                       cancelHandle: SaveSyncCancelHandle? = nil) throws -> SaveSync.Summary? {
+        guard !isCancelled(), !(cancelHandle?.isCancelled ?? false) else { return nil }
         return try withFolder { folder in
-            try make(game: game, folder: folder, documents: documents, support: support).sync(mode: mode, isCancelled: isCancelled)
+            try make(game: game, folder: folder, documents: documents, support: support).sync(
+                mode: mode,
+                isCancelled: isCancelled,
+                cancelHandle: cancelHandle
+            )
         }
     }
 
@@ -1302,9 +1393,12 @@ protocol RemoteSaveTransport: AnyObject {
     func download(_ relativeFilePath: String, expected: WebDavEntry, isCancelled: () -> Bool) throws -> Data
     func upload(_ relativeFilePath: String, data: Data, expectedEtag: String?, createOnly: Bool,
                 isCancelled: () -> Bool) throws -> (etag: String?, lastModified: String?)
+    func cancel()
 }
 
 extension RemoteSaveTransport {
+    func cancel() {}
+
     func ensureDirectory(_ relativeDirPath: String) throws {
         try ensureDirectory(relativeDirPath, isCancelled: { false })
     }
@@ -1505,6 +1599,11 @@ final class WebDavClient: RemoteSaveTransport {
                     chosenSize = propstatSize
                     chosenEtag = propstatEtag
                     chosenLastMod = propstatLastMod
+                } else if is200 && chosenOk {
+                    chosenIsDir = chosenIsDir || propstatIsDir
+                    if propstatSize >= 0 { chosenSize = propstatSize }
+                    if let etag = propstatEtag { chosenEtag = etag }
+                    if let lastMod = propstatLastMod { chosenLastMod = lastMod }
                 }
                 inPropstat = false
             } else if name == "response" && inResponse {
@@ -1584,7 +1683,9 @@ final class WebDavClient: RemoteSaveTransport {
                         didReceive challenge: URLAuthenticationChallenge,
                         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
             let method = challenge.protectionSpace.authenticationMethod
-            if (method == NSURLAuthenticationMethodHTTPBasic || method == NSURLAuthenticationMethodHTTPDigest),
+            let alreadySentAuth = task.originalRequest?.value(forHTTPHeaderField: "Authorization") != nil
+            if ((method == NSURLAuthenticationMethodHTTPBasic && !alreadySentAuth) ||
+                method == NSURLAuthenticationMethodHTTPDigest),
                challenge.previousFailureCount == 0,
                (!username.isEmpty || !password.isEmpty) {
                 completionHandler(.useCredential, URLCredential(user: username, password: password, persistence: .forSession))
@@ -1605,7 +1706,41 @@ final class WebDavClient: RemoteSaveTransport {
             }
             let port = url.port ?? (scheme == "https" ? 443 : 80)
             if scheme == originScheme && host == originHost && port == originPort {
-                completionHandler(request)
+                var redirected = request
+                if let orig = task.originalRequest {
+                    if redirected.value(forHTTPHeaderField: "Authorization") == nil,
+                       let auth = orig.value(forHTTPHeaderField: "Authorization") {
+                        redirected.setValue(auth, forHTTPHeaderField: "Authorization")
+                    }
+                    if orig.httpMethod == "PROPFIND" {
+                        redirected.httpMethod = "PROPFIND"
+                        if redirected.value(forHTTPHeaderField: "Depth") == nil,
+                           let depth = orig.value(forHTTPHeaderField: "Depth") {
+                            redirected.setValue(depth, forHTTPHeaderField: "Depth")
+                        }
+                        if redirected.value(forHTTPHeaderField: "Content-Type") == nil,
+                           let contentType = orig.value(forHTTPHeaderField: "Content-Type") {
+                            redirected.setValue(contentType, forHTTPHeaderField: "Content-Type")
+                        }
+                        if redirected.httpBody == nil {
+                            redirected.httpBody = orig.httpBody
+                        }
+                    } else if response.statusCode == 307 || response.statusCode == 308 {
+                        if let method = orig.httpMethod {
+                            redirected.httpMethod = method
+                        }
+                        for header in ["Content-Type", "If-Match", "If-None-Match", "Depth"] {
+                            if redirected.value(forHTTPHeaderField: header) == nil,
+                               let val = orig.value(forHTTPHeaderField: header) {
+                                redirected.setValue(val, forHTTPHeaderField: header)
+                            }
+                        }
+                        if redirected.httpBody == nil {
+                            redirected.httpBody = orig.httpBody
+                        }
+                    }
+                }
+                completionHandler(redirected)
             } else {
                 completionHandler(nil)
             }
@@ -1634,12 +1769,16 @@ final class WebDavClient: RemoteSaveTransport {
 
         let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.timeoutIntervalForRequest = timeout
-        sessionConfig.timeoutIntervalForResource = max(timeout * 2, 30)
+        sessionConfig.timeoutIntervalForResource = max(timeout * 2, 10)
         sessionConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
         sessionConfig.urlCache = nil
         sessionConfig.httpCookieStorage = nil
         let delegate = SessionDelegate(username: self.username, password: self.password, baseURL: url)
         self.session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil)
+    }
+
+    func cancel() {
+        session.invalidateAndCancel()
     }
 
     deinit {
@@ -1708,14 +1847,19 @@ final class WebDavClient: RemoteSaveTransport {
             semaphore.signal()
         }
         task.resume()
-        while semaphore.wait(timeout: .now() + 0.15) == .timedOut {
+        while semaphore.wait(timeout: .now() + 0.05) == .timedOut {
             if isCancelled() {
                 task.cancel()
                 throw WebDavError.cancelled
             }
         }
+        if isCancelled() { throw WebDavError.cancelled }
         let outcome = box.get()
         if let outError = outcome.error {
+            let nsError = outError as NSError
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+                throw WebDavError.cancelled
+            }
             throw WebDavError.network(outError.localizedDescription)
         }
         guard let http = outcome.response as? HTTPURLResponse else {
@@ -2559,7 +2703,8 @@ enum WebDavSaveSync {
     }
 
     private static func installData(_ data: Data, at target: URL, replacing original: Data? = nil,
-                                    isCancelled: () -> Bool) throws {
+                                    isCancelled: () -> Bool,
+                                    cancelHandle: SaveSyncCancelHandle? = nil) throws {
         let fm = FileManager.default
         if isCancelled() { throw WebDavError.cancelled }
         let parent = target.deletingLastPathComponent()
@@ -2568,16 +2713,25 @@ enum WebDavSaveSync {
         defer { try? fm.removeItem(at: staged) }
         try data.write(to: staged)
         // The game may have saved while GET, backup or staging was in progress.
-        if let original {
-            guard readStableData(target) == original else { throw SaveSync.Failure.targetChanged }
-            if isCancelled() { throw WebDavError.cancelled }
-            guard rename(staged.path, target.path) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        func commit() throws {
+            if let original {
+                guard readStableData(target) == original else { throw SaveSync.Failure.targetChanged }
+                if isCancelled() { throw WebDavError.cancelled }
+                guard rename(staged.path, target.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            } else {
+                if isCancelled() { throw WebDavError.cancelled }
+                // moveItem refuses to overwrite a newly created save.
+                try fm.moveItem(at: staged, to: target)
+            }
+        }
+        if let cancelHandle {
+            guard (try cancelHandle.runWriteIfActive { try commit() }) != nil else {
+                throw WebDavError.cancelled
             }
         } else {
-            if isCancelled() { throw WebDavError.cancelled }
-            // moveItem refuses to overwrite a newly created save.
-            try fm.moveItem(at: staged, to: target)
+            try commit()
         }
     }
 
@@ -2619,14 +2773,19 @@ enum WebDavSaveSync {
                      documents: URL? = nil, support: URL? = nil,
                      localDirectory: URL? = nil,
                      configOverride: WebDavConfig? = nil,
+                     timeout: TimeInterval = 10,
+                     cancelHandle: SaveSyncCancelHandle? = nil,
                      isCancelled: () -> Bool = { false }) throws -> SaveSync.Summary {
-        guard !isCancelled(), isSafeSegment(game) else { return SaveSync.Summary() }
+        func checkCancelled() -> Bool { isCancelled() || (cancelHandle?.isCancelled ?? false) }
+        guard !checkCancelled(), isSafeSegment(game) else { return SaveSync.Summary() }
         let config = configOverride ?? loadConfig(support: support)
         guard config.isConfigured else { return SaveSync.Summary() }
 
         let root = documents ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let localDir = localDirectory ?? root.appendingPathComponent("Saves").appendingPathComponent(game)
-        let client = try makeTransport(config: config, timeout: 10)
+        let client = try makeTransport(config: config, timeout: timeout)
+        cancelHandle?.attach(client)
+        defer { cancelHandle?.detach(client) }
         return try syncGameInternal(
             client: client,
             config: config,
@@ -2635,7 +2794,8 @@ enum WebDavSaveSync {
             documents: root,
             support: support,
             mode: mode,
-            isCancelled: isCancelled
+            cancelHandle: cancelHandle,
+            isCancelled: { checkCancelled() }
         )
     }
 
@@ -2894,6 +3054,7 @@ enum WebDavSaveSync {
                                          game: String, localDir: URL,
                                          documents: URL, support: URL?,
                                          mode: SaveSync.Mode,
+                                         cancelHandle: SaveSyncCancelHandle? = nil,
                                          isCancelled: () -> Bool) throws -> SaveSync.Summary {
         var summary = SaveSync.Summary()
         guard !isCancelled(), isSafeSegment(game) else { return summary }
@@ -2919,7 +3080,7 @@ enum WebDavSaveSync {
         }
 
         func install(_ data: Data, at target: URL, replacing original: Data? = nil) throws {
-            try installData(data, at: target, replacing: original, isCancelled: isCancelled)
+            try installData(data, at: target, replacing: original, isCancelled: isCancelled, cancelHandle: cancelHandle)
         }
 
         func recordConflict(relPath: String, base: FileRecord?, localHash: String,
@@ -2964,11 +3125,11 @@ enum WebDavSaveSync {
                 let remoteData = try client.download(path, expected: fresh, isCancelled: isCancelled)
                 let remoteHash = sha256Hex(remoteData)
                 if remoteHash == localHash {
-                    records[relPath] = FileRecord(hash: localHash, etag: nil, lastModified: nil, size: Int64(remoteData.count), conflict: nil, localStamp: localStamp)
+                    records[relPath] = FileRecord(hash: localHash, etag: fresh.etag, lastModified: fresh.lastModified, size: Int64(remoteData.count), conflict: nil, localStamp: localStamp)
                     stateDirty = true
                 } else {
                     try recordConflict(relPath: relPath, base: base, localHash: localHash,
-                                       remoteData: remoteData, remoteHash: remoteHash, etag: nil, lastMod: nil)
+                                       remoteData: remoteData, remoteHash: remoteHash, etag: fresh.etag, lastMod: fresh.lastModified)
                 }
             }
         }
@@ -3030,6 +3191,7 @@ enum WebDavSaveSync {
 
                 if remoteChanged {
                     guard mode == .twoWay else { return }
+                    if isCancelled() { throw WebDavError.cancelled }
                     if !backedUp {
                         try backupLocalSaves(game: game, localDir: localDir, documents: documents, support: support)
                         backedUp = true

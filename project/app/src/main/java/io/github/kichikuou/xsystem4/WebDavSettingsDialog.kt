@@ -6,6 +6,8 @@ import android.app.Application
 import android.app.Dialog
 import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -13,6 +15,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 internal object WebDavSettingsDialog {
+    private const val LAUNCH_SYNC_TIMEOUT_MS = 15_000L
 
     fun show(
         activity: Activity,
@@ -60,9 +63,17 @@ internal object WebDavSettingsDialog {
             return
         }
         val cancelHandle = WebDavCancelHandle()
+        val mainHandler = Handler(Looper.getMainLooper())
+        var timeoutRunnable: Runnable? = null
         var launched = false
         var lifecycleCallbacks: Application.ActivityLifecycleCallbacks? = null
         val app = activity.application
+
+        fun cancelTimeout() {
+            val r = timeoutRunnable ?: return
+            timeoutRunnable = null
+            mainHandler.removeCallbacks(r)
+        }
 
         fun unregisterLifecycle() {
             val cb = lifecycleCallbacks ?: return
@@ -76,6 +87,7 @@ internal object WebDavSettingsDialog {
         fun proceed() {
             if (launched) return
             launched = true
+            cancelTimeout()
             unregisterLifecycle()
             if (activity.isFinishing || activity.isDestroyed) return
             onReady()
@@ -105,6 +117,7 @@ internal object WebDavSettingsDialog {
                 override fun onActivityDestroyed(a: Activity) {
                     if (a !== activity) return
                     launched = true
+                    cancelTimeout()
                     cancelHandle.cancel()
                     unregisterLifecycle()
                     try {
@@ -120,6 +133,20 @@ internal object WebDavSettingsDialog {
         dlg.show()
         UiKit.tintAlertDialog(dlg, UiKit.primaryColor(activity))
         CustomPalette.applyToDialog(dlg)
+
+        val timeout = Runnable {
+            if (launched) return@Runnable
+            cancelHandle.cancel()
+            if (!activity.isFinishing && !activity.isDestroyed && dlg.isShowing) {
+                try {
+                    dlg.dismiss()
+                } catch (_: Throwable) {
+                }
+            }
+            proceed()
+        }
+        timeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, LAUNCH_SYNC_TIMEOUT_MS)
 
         val appCtx = activity.applicationContext
         Thread({

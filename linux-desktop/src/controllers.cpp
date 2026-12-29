@@ -1057,15 +1057,30 @@ bool WebDavController::resolveConflict(int engine, const QString &name, const QS
     return true;
 }
 
-void WebDavController::syncGame(int engine, const QString &name, bool uploadOnly, SyncDone done)
+void WebDavController::syncGame(int engine, const QString &name, bool uploadOnly, SyncDone done, int timeoutMs)
 {
     const QVariantMap cfg = m_cfg; const QString pw = password(); const QString key = sshKey(); const QString root = Paths::dataRoot();
     const QString protoLabel = cfg.value("protocol", QStringLiteral("webdav")).toString().toUpper();
     auto stop = std::make_shared<std::atomic_bool>(false);
+    QPointer<QTimer> timeoutTimer;
+    if (timeoutMs > 0) {
+        auto *timer = new QTimer(this);
+        timer->setSingleShot(true);
+        connect(timer, &QTimer::timeout, timer, [stop, timer]() {
+            stop->store(true);
+            timer->deleteLater();
+        });
+        timer->start(timeoutMs);
+        timeoutTimer = timer;
+    }
     struct R { Core::WebDavResult r; bool skipped = true; };
     runAsync(this, [cfg, pw, key, root, engine, name, uploadOnly, stop] {
             R out; out.r = Core::webdavSyncGame(root, cfg, pw, engine, name, uploadOnly, &out.skipped, stop.get(), key); return out; },
-        [this, done, name, protoLabel](const R &o) {
+        [this, done, name, protoLabel, timeoutTimer](const R &o) {
+            if (timeoutTimer) {
+                timeoutTimer->stop();
+                timeoutTimer->deleteLater();
+            }
             QString msg;
             if (!o.skipped) {
                 msg = o.r.ok ? tr("%1: %2 %3 pulled, %4 pushed, %5 conflicts").arg(name, protoLabel).arg(o.r.pulled).arg(o.r.pushed).arg(o.r.conflicts)

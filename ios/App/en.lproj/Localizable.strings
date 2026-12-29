@@ -235,6 +235,7 @@
 "正在下载" = "Downloading";
 "正在加载…" = "Loading…";
 "正在同步…" = "Syncing…";
+"跳过同步" = "Skip Sync";
 "正在启动游戏" = "Starting Game";
 "正在处理，请稍候…" = "Working…";
 "正在导入游戏" = "Importing Game";

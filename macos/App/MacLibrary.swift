@@ -97,13 +97,29 @@ struct MacLaunchPlan {
     private(set) var pendingUploads = 0
     var lastSyncError: String?
     @Published var favorites: Set<String>
+    private static let launchSyncTimeoutSeconds: TimeInterval = 10
+    private static let launchRequestTimeoutSeconds: TimeInterval = 5
+
+    private final class LaunchSync {
+        let item: MacGame
+        let cancelHandle = SaveSyncCancelHandle()
+        var finished = false
+        var deadlineWorkItem: DispatchWorkItem?
+
+        init(item: MacGame) {
+            self.item = item
+        }
+    }
+
     private var subscriptions = Set<AnyCancellable>()
     private var translationServers: [String: MacTranslationServer] = [:]
+    private var activeLaunchSync: LaunchSync?
 
     init() {
         root = MacPaths.root
         favorites = Set(UserDefaults.standard.stringArray(forKey: "mac.favorites") ?? [])
         library = GameLibrary(documents: root, preloadSynchronously: false)
+        library.macSkipLaunchSync = { [weak self] in self?.skipLaunchSync() }
         library.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         library.$games.sink { [weak self] incoming in self?.mergeGames(incoming) }.store(in: &subscriptions)
         library.$error.compactMap { $0 }.sink { [weak self] in self?.error = $0 }.store(in: &subscriptions)
@@ -159,13 +175,39 @@ struct MacLaunchPlan {
         } catch { self.error = error.localizedDescription }
     }
 
+    private func completeLaunchSync(_ launch: LaunchSync, cancel: Bool, syncError: String? = nil) {
+        guard !launch.finished else { return }
+        launch.finished = true
+        launch.deadlineWorkItem?.cancel()
+        launch.deadlineWorkItem = nil
+        if activeLaunchSync === launch {
+            activeLaunchSync = nil
+        }
+        if cancel {
+            launch.cancelHandle.cancel()
+        }
+        library.launchSyncing = false
+        if let syncError {
+            library.launching = false
+            error = syncError
+            return
+        }
+        launchReady(launch.item)
+    }
+
+    func skipLaunchSync() {
+        guard let launch = activeLaunchSync else { return }
+        completeLaunchSync(launch, cancel: true)
+    }
+
     func launch(_ item: MacGame) {
         guard !library.importing && !library.launching && !HubTransferActivity.isActive else { return }
         let localSaves = saves(for: item)
         let savePath = MacPaths.identity(localSaves)
         let name = saveSyncName(for: item)
         let wdPre = WebDavSaveSync.loadConfig()
-        let syncSaveKey: String? = (SaveSyncFolder.isConfigured || (wdPre.isAutoSyncActive && wdPre.shouldSync(game: name))) ? name.lowercased() : nil
+        let needsSync = SaveSyncFolder.isConfigured || (wdPre.isAutoSyncActive && wdPre.shouldSync(game: name))
+        let syncSaveKey: String? = needsSync ? name.lowercased() : nil
         guard !sessions.entries.contains(where: { entry in
             entry.id == item.id ||
             entry.savePath == savePath ||
@@ -173,18 +215,62 @@ struct MacLaunchPlan {
         }) else {
             error = macText("此遊戲或共用同一存檔的遊戲已在執行中。", "This game or another game sharing its saves is already running."); return
         }
+        do {
+            try FileManager.default.createDirectory(at: localSaves, withIntermediateDirectories: true)
+        } catch {
+            self.error = error.localizedDescription
+            return
+        }
         library.launching = true
+        if !needsSync {
+            library.launchSyncing = false
+            launchReady(item)
+            return
+        }
+        let launch = LaunchSync(item: item)
+        activeLaunchSync = launch
+        library.launchSyncing = true
+        let deadline = DispatchWorkItem { [weak self] in
+            self?.completeLaunchSync(launch, cancel: true)
+        }
+        launch.deadlineWorkItem = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.launchSyncTimeoutSeconds, execute: deadline)
+        let cancelHandle = launch.cancelHandle
+        let isCancelled: () -> Bool = { cancelHandle.isCancelled }
         SaveSyncFolder.enqueue { [weak self] in
             do {
-                try FileManager.default.createDirectory(at: localSaves, withIntermediateDirectories: true)
-                _ = try SaveSyncFolder.sync(game: name, localDirectory: localSaves)
+                _ = try SaveSyncFolder.sync(
+                    game: name,
+                    localDirectory: localSaves,
+                    isCancelled: isCancelled,
+                    cancelHandle: cancelHandle
+                )
                 let wdCfg = WebDavSaveSync.loadConfig()
-                if wdCfg.isAutoSyncActive && wdCfg.shouldSync(game: name) {
-                    do { _ = try WebDavSaveSync.sync(game: name, mode: .twoWay, localDirectory: localSaves, configOverride: wdCfg) }
-                    catch { print("WebDAV launch sync failed: \(error.localizedDescription)") }
+                if wdCfg.isAutoSyncActive && wdCfg.shouldSync(game: name) && !isCancelled() {
+                    do {
+                        _ = try WebDavSaveSync.sync(
+                            game: name,
+                            mode: .twoWay,
+                            localDirectory: localSaves,
+                            configOverride: wdCfg,
+                            timeout: MacLibrary.launchRequestTimeoutSeconds,
+                            cancelHandle: cancelHandle,
+                            isCancelled: isCancelled
+                        )
+                    } catch {
+                        print("WebDAV launch sync failed: \(error.localizedDescription)")
+                    }
                 }
-                DispatchQueue.main.async { self?.launchReady(item) }
-            } catch { DispatchQueue.main.async { self?.library.launching = false; self?.error = error.localizedDescription } }
+                DispatchQueue.main.async { self?.completeLaunchSync(launch, cancel: false) }
+            } catch {
+                DispatchQueue.main.async {
+                    if cancelHandle.isCancelled {
+                        self?.completeLaunchSync(launch, cancel: false)
+                    } else {
+                        self?.completeLaunchSync(launch, cancel: false, syncError: error.localizedDescription)
+                    }
+                }
+            }
         }
     }
 
@@ -270,10 +356,12 @@ struct MacLaunchPlan {
                         }
                     }
             }
+            library.launchSyncing = false
             library.launching = false
             lastStatus = macText("遊戲執行中", "Game running")
         } catch {
             translationServers.removeValue(forKey: item.id)?.stop()
+            library.launchSyncing = false
             library.launching = false; self.error = error.localizedDescription
         }
     }

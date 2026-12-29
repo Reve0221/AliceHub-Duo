@@ -277,6 +277,40 @@ public class WebDavSaveSyncTest {
     }
 
     @Test
+    public void http412EqualHashCachesFreshEtagForFastPathSkip() throws Exception {
+        WebDavConfig cfg = testConfig(true);
+        File gameDir = AppStorage.INSTANCE.saveDir(context, "Etag412");
+        File slot = new File(gameDir, "slot.asd");
+        writeBytes(slot, "v1".getBytes(StandardCharsets.UTF_8));
+
+        WebDavSaveSync.Summary s1 = WebDavSaveSync.INSTANCE.syncGame(
+                context, gameDir, WebDavSaveSync.Mode.TWO_WAY, cfg);
+        assertEquals(1, s1.getPushed());
+
+        byte[] sameV2 = "same-v2".getBytes(StandardCharsets.UTF_8);
+        writeBytes(slot, sameV2);
+        server.concurrentPayloadOn412 = sameV2;
+        server.force412OnNextPut.set(true);
+
+        WebDavSaveSync.Summary s2 = WebDavSaveSync.INSTANCE.syncGame(
+                context, gameDir, WebDavSaveSync.Mode.TWO_WAY, cfg);
+        assertEquals(0, s2.getPulled());
+        assertEquals(0, s2.getPushed());
+        assertEquals(0, s2.getConflicts());
+
+        // Subsequent sync must fast-path skip using fresh.etag cached after 412 (0 GETs, 0 PUTs).
+        int getsBefore = server.getCount.get();
+        int putsBefore = server.putCount.get();
+        WebDavSaveSync.Summary s3 = WebDavSaveSync.INSTANCE.syncGame(
+                context, gameDir, WebDavSaveSync.Mode.TWO_WAY, cfg);
+        assertEquals(0, s3.getPulled());
+        assertEquals(0, s3.getPushed());
+        assertEquals(0, s3.getConflicts());
+        assertEquals(getsBefore, server.getCount.get());
+        assertEquals(putsBefore, server.putCount.get());
+    }
+
+    @Test
     public void downloadsDoNotOverwriteSavesWrittenDuringGet() throws Exception {
         WebDavConfig cfg = testConfig(true);
         for (boolean existing : new boolean[]{true, false}) {

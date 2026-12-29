@@ -123,7 +123,32 @@ for name in names:
             .appendingPathComponent("save_sync/\\(id)/\\(key).json")
     }''', label=name)
   s=must_replace(s, '    private static func make(game: String, folder: URL, documents: URL?, support: URL?) -> SaveSync {\n        let root = documents ?? MacPaths.root\n        let manager = SaveManager(game: game, documents: root, support: support) { _, _ in }\n        return SaveSync(game: game, documents: root, folder: folder, state: state(game: game, support: support)) { try manager.backup() }\n    }', '    private static func make(game: String, folder: URL, documents: URL?, support: URL?, localDirectory: URL? = nil) -> SaveSync {\n        let root = documents ?? MacPaths.root\n        let manager = SaveManager(game: game, directoryURL: localDirectory, documents: root, support: support) { _, _ in }\n        return SaveSync(game: game, documents: root, folder: folder, state: state(game: game, support: support, documents: root, localDirectory: localDirectory), localDirectory: localDirectory) { try manager.backup() }\n    }', label=name)
-  s=must_replace(s, '    @discardableResult static func sync(game: String, mode: SaveSync.Mode = .twoWay,\n                                       documents: URL? = nil, support: URL? = nil,\n                                       isCancelled: () -> Bool = { false }) throws -> SaveSync.Summary? {\n        guard !isCancelled() else { return nil }\n        return try withFolder { folder in\n            try make(game: game, folder: folder, documents: documents, support: support).sync(mode: mode, isCancelled: isCancelled)\n        }\n    }', '    @discardableResult static func sync(game: String, mode: SaveSync.Mode = .twoWay,\n                                       documents: URL? = nil, support: URL? = nil,\n                                       localDirectory: URL? = nil,\n                                       isCancelled: () -> Bool = { false }) throws -> SaveSync.Summary? {\n        guard !isCancelled() else { return nil }\n        return try withFolder { folder in\n            try make(game: game, folder: folder, documents: documents, support: support, localDirectory: localDirectory).sync(mode: mode, isCancelled: isCancelled)\n        }\n    }', label=name)
+  s=must_replace(s, '''    @discardableResult static func sync(game: String, mode: SaveSync.Mode = .twoWay,
+                                       documents: URL? = nil, support: URL? = nil,
+                                       isCancelled: () -> Bool = { false },
+                                       cancelHandle: SaveSyncCancelHandle? = nil) throws -> SaveSync.Summary? {
+        guard !isCancelled(), !(cancelHandle?.isCancelled ?? false) else { return nil }
+        return try withFolder { folder in
+            try make(game: game, folder: folder, documents: documents, support: support).sync(
+                mode: mode,
+                isCancelled: isCancelled,
+                cancelHandle: cancelHandle
+            )
+        }
+    }''', '''    @discardableResult static func sync(game: String, mode: SaveSync.Mode = .twoWay,
+                                       documents: URL? = nil, support: URL? = nil,
+                                       localDirectory: URL? = nil,
+                                       isCancelled: () -> Bool = { false },
+                                       cancelHandle: SaveSyncCancelHandle? = nil) throws -> SaveSync.Summary? {
+        guard !isCancelled(), !(cancelHandle?.isCancelled ?? false) else { return nil }
+        return try withFolder { folder in
+            try make(game: game, folder: folder, documents: documents, support: support, localDirectory: localDirectory).sync(
+                mode: mode,
+                isCancelled: isCancelled,
+                cancelHandle: cancelHandle
+            )
+        }
+    }''', label=name)
   s=must_replace(s, 'make(game: manager.game, folder: folder, documents: documents, support: support)', 'make(game: manager.game, folder: folder, documents: documents, support: support, localDirectory: manager.directory)', label=name)
   s=must_replace(s, '''    static func conflictedPaths(game: String, support: URL? = nil) -> [String] {
         guard isConfigured else { return [] }
