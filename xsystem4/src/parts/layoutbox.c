@@ -381,6 +381,16 @@ static void parts_do_layout_impl(struct parts *parts, bool cached)
 	}
 
 	int align = lb->align;
+	if (parts_v2) {
+		// Centering an advancing axis belongs to the whole box (origin_mode).
+		// Start its children at the leading edge, including on the second axis
+		// when wrapping. Keep the center anchor on a stationary cross axis.
+		bool horizontal = lb->layout_type == PARTS_LAYOUT_HORIZONTAL;
+		if ((horizontal || lb->wrap) && (align == 2 || align == 5 || align == 8))
+			align--; // center -> left
+		if ((!horizontal || lb->wrap) && (align == 4 || align == 5 || align == 6))
+			align -= 3; // middle -> top
+	}
 	bool is_left   = (align == 1 || align == 4 || align == 7);
 	bool is_right  = (align == 3 || align == 6 || align == 9);
 	bool is_top    = (align == 1 || align == 2 || align == 3);

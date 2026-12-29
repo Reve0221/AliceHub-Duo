@@ -515,7 +515,6 @@ void parts_panel_free(struct parts *p) { (void)p; }
 void parts_message_window_free(struct parts *p) { (void)p; }
 void parts_clear_motion(struct parts *p) { (void)p; }
 bool parts_flat_is_origin_centered(const struct parts_flat *f) { (void)f; return false; }
-void parts_widget_get_size(struct parts *p, int *w, int *h) { (void)p; *w = 0; *h = 0; }
 static void parts_change_controller(struct parts *p, int idx) { p->controller_no = idx; }
 void mainex_v12_unregister_activity(int id) { (void)id; }
 struct page *array_pushback(struct page *a, union vm_value v, enum ain_data_type t, int st) {
@@ -599,11 +598,83 @@ static struct activity *activities = NULL;
 """
         + parts_extract
         + "\n"
+        + extract_c_function(ROOT / "src/parts/widgets.c", "void parts_widget_get_size(")
+        + "\n"
+        + extract_c_function(ROOT / "src/parts/widgets.c", "struct parts_state *parts_display_state(")
+        + "\n"
         + activity_extract
         + r"""
 
 #include "parts/layoutbox.c"
 #include "parts/scrollbar.c"
+
+static void test_evenicle2_wrapped_menus(void)
+{
+	// The lounge has a top-left box with centered alignment, ten entries per column.
+	struct parts *list = parts_get(400);
+	PE_SetLayoutBoxLayoutType(400, PARTS_LAYOUT_VERTICAL);
+	PE_SetLayoutBoxAlign(400, 5);
+	PE_SetLayoutBoxReturn(400, true, 420);
+	static struct parts_widget buttons[20];
+	for (int i = 0; i < 20; i++) {
+		struct parts *item = parts_get(401 + i);
+		PE_SetParentPartsNumber(item->no, 400);
+		item->component_type = 0;
+		item->widget = &buttons[i];
+		item->widget->enabled = i < 11;
+		parts_set_dims(item, &item->states[0].common, 439, 34);
+		parts_set_dims(item, &item->widget->disabled.common, 439, 34);
+		PE_SetComponentMargin(item->no, 0, 5, 0, 9);
+	}
+	struct parts *badge = parts_get(421);
+	PE_SetParentPartsNumber(421, 412);
+	parts_set_posf(badge, (SDL_FPoint){360, 6});
+	PE_UpdateComponent(16);
+	assert(list->states[0].common.w == 896 && list->states[0].common.h == 390);
+	for (int i = 0; i < 20; i++) {
+		struct parts *item = parts_get(401 + i);
+		struct parts_common *skin = &parts_display_state(item)->common;
+		assert(item->committed_matrix[3][0] + skin->origin_offset.x == i / 10 * 448);
+		assert(item->committed_matrix[3][1] + skin->origin_offset.y == i % 10 * 39);
+		assert(item->local.pos.x + item->states[0].common.hitbox.x == i / 10 * 448);
+		assert(item->local.pos.y + item->states[0].common.hitbox.y == i % 10 * 39);
+	}
+	assert(badge->committed_matrix[3][0] == 448 + 360);
+	assert(badge->committed_matrix[3][1] == 39 + 6);
+
+	// The event selector centers the entire 5 x 2 grid on the box origin.
+	struct parts *grid = parts_get(430);
+	grid->origin_mode = 5;
+	PE_SetLayoutBoxLayoutType(430, PARTS_LAYOUT_HORIZONTAL);
+	PE_SetLayoutBoxAlign(430, 5);
+	PE_SetLayoutBoxReturn(430, true, 800);
+	for (int i = 0; i < 10; i++) {
+		struct parts *card = parts_get(431 + i);
+		PE_SetParentPartsNumber(card->no, 430);
+		parts_set_dims(card, &card->states[0].common, 151, 135);
+		PE_SetComponentMargin(card->no, 31, 31, 4, 4);
+	}
+	PE_UpdateComponent(16);
+	assert(grid->states[0].common.w == 795 && grid->states[0].common.h == 394);
+	for (int i = 0; i < 10; i++) {
+		struct parts *card = parts_get(431 + i);
+		assert(card->local.pos.x + card->states[0].common.hitbox.x == -397 + 4 + i % 5 * 159);
+		assert(card->local.pos.y + card->states[0].common.hitbox.y == -197 + 31 + i / 5 * 197);
+	}
+
+	// Without wrapping, only the flow axis advances. Keep the cross axis centered.
+	PE_SetLayoutBoxReturn(430, false, 0);
+	PE_UpdateComponent(16);
+	assert(PE_GetLayoutBoxAlign(430) == 5);
+	assert(parts_get(431)->origin_mode == 4);
+	assert(parts_get(431)->local.pos.x == -795 + 4 && parts_get(431)->local.pos.y == 0);
+	assert(parts_get(440)->local.pos.x == -795 + 4 + 9 * 159);
+	PE_SetLayoutBoxAlign(430, 3);
+	PE_UpdateComponent(16);
+	assert(parts_get(431)->origin_mode == 3);
+	assert(parts_get(431)->local.pos.x == 795 - 4 && parts_get(440)->local.pos.x == 795 - 4 - 9 * 159);
+	printf("PASS: evenicle2_wrapped_menus\n");
+}
 
 static void test_dirty_subtree_and_layout(void)
 {
@@ -832,6 +903,7 @@ int main(void)
 	test_dirty_subtree_and_layout();
 	test_intrusive_scrollbar_list();
 	test_activity_backpointer_and_reuse();
+	test_evenicle2_wrapped_menus();
 	printf("PARTS_GRAPH_OK\n");
 	return 0;
 }
@@ -1662,6 +1734,7 @@ class Wave4PartsFontRegressionTests(unittest.TestCase):
                 LIB / "src" / "utfsjis.c",
             ],
         )
+        self.assertIn("PASS: evenicle2_wrapped_menus", out)
         self.assertIn("PASS: dirty_subtree_and_layout", out)
         self.assertIn("PASS: intrusive_scrollbar_list", out)
         self.assertIn("PASS: activity_backpointer_and_reuse", out)
