@@ -33,6 +33,7 @@ final class RuntimeGamepad: UIView {
     private var lastBlockedExternalOverlays = false
     private let menuButton = UIButton(type: .system)
     private let menuPanel = UIStackView()
+    private let menuEdgePan = UIScreenEdgePanGestureRecognizer()
     private let virtualToggle = UIButton(type: .system)
     private let physicalToggle = UIButton(type: .system)
     private weak var editor: UIViewController?
@@ -55,7 +56,13 @@ final class RuntimeGamepad: UIView {
         menuButton.layer.cornerRadius = 12
         menuButton.accessibilityLabel = padText("Gamepad")
         menuButton.addAction(UIAction { [weak self] _ in self?.toggleMenu() }, for: .touchUpInside)
+        let drag = UIPanGestureRecognizer(target: self, action: #selector(dragMenuButton(_:)))
+        drag.maximumNumberOfTouches = 1
+        menuButton.addGestureRecognizer(drag)
         addSubview(menuButton)
+
+        menuEdgePan.edges = .right
+        menuEdgePan.addTarget(self, action: #selector(openMenuFromEdge(_:)))
 
         cursorView.isUserInteractionEnabled = false
         cursorView.tintColor = .white
@@ -136,6 +143,30 @@ final class RuntimeGamepad: UIView {
 
     required init?(coder: NSCoder) { nil }
 
+    override func willMove(toWindow newWindow: UIWindow?) {
+        // Unhandled touches pass through this overlay to SDL. Observe the containing
+        // window only while this overlay belongs to it.
+        window?.removeGestureRecognizer(menuEdgePan)
+        super.willMove(toWindow: newWindow)
+        newWindow?.addGestureRecognizer(menuEdgePan)
+    }
+
+    @objc private func openMenuFromEdge(_ pan: UIScreenEdgePanGestureRecognizer) {
+        guard pan.state == .ended, pan.translation(in: self).x < -40, menuPanel.isHidden,
+              window?.rootViewController?.presentedViewController == nil else { return }
+        toggleMenu()
+    }
+
+    @objc private func dragMenuButton(_ pan: UIPanGestureRecognizer) {
+        let safeBounds = bounds.inset(by: safeAreaInsets)
+        profile.virtual.menuButton.move(by: pan.translation(in: self), in: safeBounds)
+        pan.setTranslation(.zero, in: self)
+        menuButton.frame = profile.virtual.menuButton.frame(in: safeBounds)
+        if pan.state == .ended || pan.state == .cancelled {
+            store.save(profile, for: store.saved(game) == nil ? nil : game)
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let safeBounds = bounds.inset(by: safeAreaInsets)
@@ -143,7 +174,7 @@ final class RuntimeGamepad: UIView {
             control.bounds.size = control.spec.size(in: safeBounds, globalScale: profile.virtual.scale)
             control.center = control.spec.center(in: safeBounds)
         }
-        menuButton.frame = CGRect(x: safeBounds.midX - 22, y: safeBounds.minY + 4, width: 44, height: 36)
+        menuButton.frame = profile.virtual.menuButton.frame(in: safeBounds)
         let size = menuPanel.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
         menuPanel.frame = CGRect(x: safeBounds.midX - size.width / 2, y: safeBounds.midY - size.height / 2,
                                  width: size.width, height: size.height)
@@ -233,7 +264,8 @@ final class RuntimeGamepad: UIView {
         let hideControls = !profile.virtual.enabled || inMovie || !menuPanel.isHidden || modalOpen
         if hideControls && controls.contains(where: { !$0.isHidden }) { releaseInputs() }
         controls.forEach { $0.isHidden = hideControls }
-        menuButton.isHidden = inMovie || modalOpen
+        menuButton.isHidden = inMovie || modalOpen || !profile.virtual.menuButton.visible
+        menuEdgePan.isEnabled = !profile.virtual.menuButton.visible && !inMovie && !modalOpen && menuPanel.isHidden
         if !menuPanel.isHidden || modalOpen { cursorView.isHidden = true }
         let blockExternalOverlays = inMovie || !menuPanel.isHidden || modalOpen
         if blockExternalOverlays != lastBlockedExternalOverlays {

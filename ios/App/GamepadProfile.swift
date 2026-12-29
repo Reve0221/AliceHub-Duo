@@ -168,6 +168,33 @@ enum PadPreset: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+struct GamepadMenuButton: Codable, Equatable {
+    var visible = true
+    private var position = CGPoint(x: 0.5, y: 0)
+    private static let size = CGSize(width: 44, height: 36)
+    private static let verticalInset: CGFloat = 4
+
+    // Store fractions of the available travel so rotation and window resizing keep the button reachable.
+    private func travel(in bounds: CGRect) -> CGSize {
+        CGSize(width: max(0, bounds.width - Self.size.width),
+               height: max(0, bounds.height - Self.size.height - 2 * Self.verticalInset))
+    }
+
+    func frame(in bounds: CGRect) -> CGRect {
+        let span = travel(in: bounds)
+        let origin = CGPoint(x: bounds.minX + min(1, max(0, position.x)) * span.width,
+                             y: bounds.minY + Self.verticalInset + min(1, max(0, position.y)) * span.height)
+        return CGRect(origin: origin, size: Self.size)
+    }
+
+    mutating func move(by delta: CGPoint, in bounds: CGRect) {
+        let span = travel(in: bounds)
+        guard span.width > 0, span.height > 0 else { return }
+        position.x = min(1, max(0, position.x + delta.x / span.width))
+        position.y = min(1, max(0, position.y + delta.y / span.height))
+    }
+}
+
 struct VirtualPad: Codable, Equatable {
     static let abxySwapControlID = "btn_abxy_swap"
     private static let abxySwapDefaultSlot: Int32 = 12
@@ -179,6 +206,7 @@ struct VirtualPad: Codable, Equatable {
     }
 
     var enabled = false
+    var menuButton = GamepadMenuButton()
     var preset: PadPreset = .visualNovel
     var scale = 1.0
     var opacity = 0.58
@@ -187,7 +215,7 @@ struct VirtualPad: Codable, Equatable {
     var abxySwapMigrated = true
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, preset, scale, opacity, snap, controls, abxySwapMigrated
+        case enabled, menuButton, preset, scale, opacity, snap, controls, abxySwapMigrated
     }
 
     init(enabled: Bool = false, preset: PadPreset = .visualNovel, scale: Double = 1.0,
@@ -205,6 +233,7 @@ struct VirtualPad: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        menuButton = try c.decodeIfPresent(GamepadMenuButton.self, forKey: .menuButton) ?? GamepadMenuButton()
         preset = try c.decodeIfPresent(PadPreset.self, forKey: .preset) ?? .visualNovel
         scale = try c.decodeIfPresent(Double.self, forKey: .scale) ?? 1.0
         opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 0.58

@@ -2,6 +2,8 @@
 "Gamepad" = "手柄设置";
 "Virtual Gamepad" = "虚拟手柄";
 "Physical Controller" = "实体手柄";
+"Show floating gamepad button" = "显示手柄悬浮按钮";
+"Drag the button in-game to move it. When hidden, swipe in from the right edge to open the menu." = "在游戏中拖动按钮可调整位置。隐藏后，从屏幕右边缘向左滑动即可打开菜单。";
 "Enable Virtual Gamepad" = "启用虚拟手柄";
 "Enable Controller" = "启用实体手柄";
 "Disable Controller" = "禁用实体手柄";

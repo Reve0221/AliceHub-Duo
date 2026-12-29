@@ -42,6 +42,10 @@ struct GamepadEditor: View {
                 }
                 Group {
                     Section(header: Text(padText("Virtual Gamepad"))) {
+                        Toggle(padText("Show floating gamepad button"), isOn: $profile.virtual.menuButton.visible)
+                        Text(padText("Drag the button in-game to move it. When hidden, swipe in from the right edge to open the menu."))
+                            .font(.caption)
+                            .foregroundColor(HubTheme.secondary)
                         Toggle(padText("Enable Virtual Gamepad"), isOn: $profile.virtual.enabled)
                         layoutPreview
                         Picker(padText("Selected control"), selection: $selectedID) {

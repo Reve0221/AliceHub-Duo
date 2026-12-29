@@ -1655,11 +1655,29 @@ struct LibraryChecks {
         var legacyRaw = try! JSONSerialization.jsonObject(with: try! JSONEncoder().encode(legacySource)) as! [String: Any]
         var legacyVirtual = legacyRaw["virtual"] as! [String: Any]
         legacyVirtual.removeValue(forKey: "abxySwapMigrated")
+        legacyVirtual.removeValue(forKey: "menuButton")
         legacyRaw["virtual"] = legacyVirtual
         let legacyKey = "gamepad.game." + Data("legacy-layout".utf8).base64EncodedString()
         defaults.set(try! JSONSerialization.data(withJSONObject: legacyRaw), forKey: legacyKey)
         let migrated = profiles.active("legacy-layout")
         precondition(migrated.virtual.abxySwapMigrated)
+        let safeArea = CGRect(x: 20, y: 10, width: 644, height: 444)
+        var menuProfile = migrated
+        precondition(menuProfile.virtual.menuButton.visible)
+        precondition(menuProfile.virtual.menuButton.frame(in: safeArea) == CGRect(x: 320, y: 14, width: 44, height: 36))
+        menuProfile.virtual.menuButton.move(by: CGPoint(x: -150, y: 200), in: safeArea)
+        precondition(menuProfile.virtual.menuButton.frame(in: safeArea).origin == CGPoint(x: 170, y: 214))
+        menuProfile.virtual.menuButton.move(by: CGPoint(x: 20, y: 30), in: .zero)
+        menuProfile.virtual.menuButton.visible = false
+        profiles.save(menuProfile, for: "moved-menu")
+        var restored = profiles.active("moved-menu").virtual.menuButton
+        precondition(!restored.visible && profiles.active(nil).virtual.menuButton.visible)
+        let resized = CGRect(x: 4, y: 0, width: 444, height: 244)
+        precondition(restored.frame(in: resized).origin == CGPoint(x: 104, y: 104))
+        restored.move(by: CGPoint(x: -1000, y: 1000), in: resized)
+        precondition(restored.frame(in: resized).origin == CGPoint(x: 4, y: 204))
+        restored.move(by: CGPoint(x: 1000, y: -1000), in: resized)
+        precondition(restored.frame(in: resized).origin == CGPoint(x: 404, y: 4))
         precondition(migrated.virtual.controls.contains {
             $0.id == VirtualPad.abxySwapControlID && $0.action == .toggleAbxy && $0.slot == 12
         })
@@ -1821,6 +1839,24 @@ struct LibraryChecks {
         precondition(CustomFontStore.sanitizeFontFileName("../evil/MyFont.TTF") == "MyFont.TTF")
         precondition(CustomFontStore.sanitizeFontFileName(".hidden.ttf") == nil)
         precondition(CustomFontStore.sanitizeFontFileName("readme.txt") == nil)
+        // A provider may advertise a font as generic data. Validate the copied file here.
+        for ext in ["ttf", "OTF", "ttc", "OTC"] {
+            let source = encTemp.appendingPathComponent("字体-2.\(ext)")
+            try! Data([0x00, 0x01]).write(to: source)
+            let item = try! fontStore.importFont(from: source)
+            try! FileManager.default.removeItem(at: source)
+            precondition(fontStore.listFonts().map(\.name) == [source.lastPathComponent])
+            precondition((try? Data(contentsOf: item.url)) == Data([0x00, 0x01]))
+            try! fontStore.deleteFont(named: item.name)
+        }
+        let invalid = encTemp.appendingPathComponent("readme.txt")
+        try! Data([1]).write(to: invalid)
+        do {
+            try fontStore.importFont(from: invalid)
+            preconditionFailure("generic data must still pass the font extension check")
+        } catch {
+            precondition(error as? CustomFontStore.FontError == .unsupportedFormat)
+        }
         let sampleFont = encTemp.appendingPathComponent("TestFont.ttf")
         try! Data([0x00, 0x01, 0x00, 0x00]).write(to: sampleFont)
         let imported = try! fontStore.importFont(from: sampleFont)

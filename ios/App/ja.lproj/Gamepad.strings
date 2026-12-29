@@ -2,6 +2,8 @@
 "Gamepad" = "パッド設定";
 "Virtual Gamepad" = "仮想パッド";
 "Physical Controller" = "物理コントローラー";
+"Show floating gamepad button" = "フローティングパッドボタンを表示";
+"Drag the button in-game to move it. When hidden, swipe in from the right edge to open the menu." = "ゲーム中にドラッグするとボタンを移動できます。非表示のときは画面の右端から左へスワイプするとメニューが開きます。";
 "Enable Virtual Gamepad" = "仮想パッドを有効にする";
 "Enable Controller" = "コントローラーを有効にする";
 "Disable Controller" = "コントローラーを無効にする";

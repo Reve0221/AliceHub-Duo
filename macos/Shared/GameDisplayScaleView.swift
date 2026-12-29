@@ -619,6 +619,9 @@ struct CustomFontSettingsView: View {
     @State private var fonts: [CustomFontItem] = []
     @State private var selectedName: String? = nil
     @State private var importing = false
+#if os(iOS)
+    @State private var pickedFont: URL?
+#endif
     @State private var deletingFont: CustomFontItem? = nil
     @State private var errorMessage: String? = nil
 
@@ -626,6 +629,7 @@ struct CustomFontSettingsView: View {
         CustomFontStore(documents: documents)
     }
 
+#if os(macOS)
     private static var allowedTypes: [UTType] {
         var types: [UTType] = [.font]
         for ext in ["ttf", "otf", "ttc", "otc"] {
@@ -635,6 +639,7 @@ struct CustomFontSettingsView: View {
         }
         return types
     }
+#endif
 
     var body: some View {
         Group {
@@ -749,6 +754,21 @@ struct CustomFontSettingsView: View {
         .navigationTitle(localized(game == nil ? "字体管理" : "字体设置"))
 
         .onAppear(perform: reload)
+#if os(iOS)
+        .sheet(isPresented: $importing, onDismiss: {
+            // Wait for Files to close before displaying any validation error.
+            guard let url = pickedFont else { return }
+            pickedFont = nil
+            importPickedFont(from: url)
+        }) {
+            // Some Files providers expose fonts as generic data. Import a local copy
+            // and let CustomFontStore enforce the supported file extensions.
+            FolderPicker(contentTypes: [.font, .data], asCopy: true) { url in
+                pickedFont = url
+                importing = false
+            }
+        }
+#else
         .fileImporter(isPresented: $importing, allowedContentTypes: Self.allowedTypes, allowsMultipleSelection: false) { result in
             switch result {
             case .success(let urls):
@@ -758,6 +778,7 @@ struct CustomFontSettingsView: View {
                 errorMessage = error.localizedDescription
             }
         }
+#endif
         .alert(
             localized("删除字体？"),
             isPresented: Binding(get: { deletingFont != nil }, set: { if !$0 { deletingFont = nil } }),

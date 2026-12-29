@@ -5,6 +5,15 @@ import unittest
 
 
 class DocumentTypeChecks(unittest.TestCase):
+    def test_font_picker_accepts_provider_data_and_imports_a_copy(self):
+        app = Path(__file__).resolve().parents[1] / "App"
+        view = (app / "GameDisplayScaleView.swift").read_text().split("struct CustomFontSettingsView:", 1)[1]
+        self.assertIn("FolderPicker(contentTypes: [.font, .data], asCopy: true)", view)
+        self.assertIn("try store.importFont(from: url)", view)
+        picker = (app / "LauncherView.swift").read_text().split("struct FolderPicker:", 1)[1]
+        self.assertIn("var asCopy = false", picker)
+        self.assertIn("forOpeningContentTypes: contentTypes, asCopy: asCopy", picker)
+
     def test_rar_is_recognized_as_an_openable_archive(self):
         with (Path(__file__).resolve().parents[1] / "App" / "Info.plist").open("rb") as source:
             plist = plistlib.load(source)

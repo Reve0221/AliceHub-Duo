@@ -570,10 +570,11 @@ private struct LibraryGameDestination: View {
 
 struct FolderPicker: UIViewControllerRepresentable {
     var contentTypes: [UTType] = [.folder]
+    var asCopy = false
     let selected: (URL) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(selected: selected) }
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: false)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: asCopy)
         picker.delegate = context.coordinator
         picker.allowsMultipleSelection = false
         return picker
