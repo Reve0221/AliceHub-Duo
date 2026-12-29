@@ -427,7 +427,56 @@ static bool ex_json_cheat_is(cJSON *act, const char *name)
 #define R06_F_HIT       "\x95\xa8\x97\x9d\x96\xbd\x92\x86\x97\xcd" /* 物理命中力 */
 #define R06_F_EVA       "\x95\xa8\x97\x9d\x89\xf1\x94\xf0\x97\xcd" /* 物理回避力 */
 #define R06_F_ITEM_CNT  "\x8c\xc2\x90\x94" /* 個数 */
+#define R06_F_ITEM_TYPE "\x8e\xed\x97\xde" /* 種類 */
 #define R06_ENEMY_SLOT_BASE 51
+
+static bool ex_r06_is_consumable(struct page *it)
+{
+	int kind = vm_get_field_int(it, R06_F_ITEM_TYPE, NULL, 0);
+	return kind >= 500 && kind < 600;
+}
+
+static bool ex_r06_is_stackable_event_item(int idx)
+{
+	/* Colored door keys (374-376), nude signboards (377), silver needlefish
+	 * (419), and red/black exchange tickets (420-421) can stack above 1. */
+	return (idx >= 374 && idx <= 377) || (idx >= 419 && idx <= 421);
+}
+
+/*
+ * Legacy Rance 06 modifier builds set every owned gi[i].個数 to 99 without
+ * filtering sアイテム.種類. Rance6.ain uses exact equality checks (== 1 on
+ * unique event/key items such as gi[380] Blue Harmonica, gi[379], gi[402],
+ * gi[415], gi[417]; == 3 / != 3 on gi[371..373] Crab/Monkey/Eagle Balls),
+ * softlocking events like Hanny Plains' Rizna hot spring when inflated to 99.
+ * Repair those invariants on save/resume load without altering stackable
+ * keys/tickets/fish, equipment, or consumables.
+ */
+static int ex_r06_heal_corrupted_items(void)
+{
+	struct page *gi = vm_get_global_page("gi", NULL);
+	int in = vm_dd_array_len(gi);
+	int healed = 0;
+	for (int i = 0; i < in; i++) {
+		struct page *it = vm_safe_get_page(vm_dd_array_elem_slot(gi, i));
+		if (!it) continue;
+		int kind = vm_get_field_int(it, R06_F_ITEM_TYPE, NULL, 0);
+		union vm_value *cnt_v = vm_get_struct_member(it, R06_F_ITEM_CNT, NULL);
+		if (!cnt_v) continue;
+		if (kind == 600 && !ex_r06_is_stackable_event_item(i)) {
+			if (cnt_v->i > 1) {
+				cnt_v->i = 1;
+				healed++;
+			}
+		} else if (kind == 700 && i >= 371 && i <= 373) {
+			if (cnt_v->i > 3) {
+				cnt_v->i = 3;
+				healed++;
+			}
+		}
+	}
+	return healed;
+}
 
 static void ex_r06_populate(cJSON *root)
 {
@@ -515,7 +564,7 @@ static void ex_r06_locks(int mask)
 		int in = vm_dd_array_len(gi);
 		for (int i = 0; i < in; i++) {
 			struct page *it = vm_safe_get_page(vm_dd_array_elem_slot(gi, i));
-			if (!it) continue;
+			if (!it || !ex_r06_is_consumable(it)) continue;
 			union vm_value *cnt_v = vm_get_struct_member(it, R06_F_ITEM_CNT, NULL);
 			if (cnt_v && cnt_v->i > 0 && cnt_v->i < 99)
 				cnt_v->i = 99;
@@ -552,7 +601,9 @@ static void ex_r06_action(cJSON *act)
 		struct page *gi = vm_get_global_page("gi", NULL);
 		for (int i = 0; i < vm_dd_array_len(gi); i++) {
 			struct page *it = vm_safe_get_page(vm_dd_array_elem_slot(gi, i));
-			if (it && vm_get_field_int(it, R06_F_ITEM_CNT, NULL, 0) > 0)
+			if (!it || !ex_r06_is_consumable(it)) continue;
+			int cnt = vm_get_field_int(it, R06_F_ITEM_CNT, NULL, 0);
+			if (cnt > 0 && cnt < 99)
 				vm_set_field_int(it, R06_F_ITEM_CNT, NULL, 99);
 		}
 	} else if (ex_json_cheat_is(act, "enemy1Hp")) {

@@ -3928,6 +3928,7 @@ void modifier_on_config_loaded(void)
 }
 
 static void ex_hhr_reset_assists(void);
+static int ex_r06_heal_corrupted_items(void);
 
 static uint32_t mod_entropy_seed(void)
 {
@@ -4003,6 +4004,11 @@ static bool vm_heal_rance10_legacy_fixed_rng(void)
 void modifier_on_globals_loaded(void)
 {
 	ex_hhr_reset_assists();
+	if (game_rance6 && vm_globals_ready()) {
+		int healed = ex_r06_heal_corrupted_items();
+		if (healed > 0)
+			NOTICE("Rance 06: healed %d corrupted key/special item count(s)", healed);
+	}
 	if (!game_rance10 || !vm_globals_ready())
 		return;
 	vm_ensure_card_org_fallback_proc();

@@ -31,7 +31,7 @@ int main(void)
         defines += "\n" + re.search(r"^#define EV_F_LV\s+.*",
                                      (ROOT / "src/modifier.c").read_text(), re.M).group()
         functions = "\n".join(extract_function(source, fn) for fn in (
-            "ex_json_int", "ex_json_cheat_is", "ex_r06_action", "ex_gz_action"
+            "ex_json_int", "ex_json_cheat_is", "ex_r06_is_consumable", "ex_r06_action", "ex_gz_action"
         ))
         compile_and_run(r"""
 #include <assert.h>
@@ -68,7 +68,7 @@ static int ex_get_global_int(const char *name, const char *alternate, int def) {
 static void ex_set_global_int(const char *name, const char *alternate, int val) {}
 static int vm_dd_clamp(int n, int lo, int hi) { return n < lo ? lo : n > hi ? hi : n; }
 static void ex_r06_locks(int mask) {}
-static void ex_gz_locks(int mask) {}
+static void ex_gz_locks(int mask, bool oneshot) { (void)mask; (void)oneshot; }
 """ + functions + r"""
 static void send(void (*fn)(cJSON *), const char *json)
 {
@@ -126,6 +126,7 @@ static int vm_get_field_int(struct page *p, const char *name, const char *alt, i
 { return p->values[field(name)]; }
 static void vm_set_field_int(struct page *p, const char *name, const char *alt, int val)
 { p->values[field(name)] = val; }
+static struct { int dummy; } ex_sticky_locks;
 """ + state + functions + r"""
 int main(void)
 {
@@ -503,6 +504,175 @@ int main(void)
     assert(g_items[0].count == 0);
     assert(g_items[3].count == 0);
     cJSON_Delete(a2);
+    return 0;
+}
+""", [ROOT / "src/cJSON.c"], ["-lm"])
+
+    def test_rance06_consumable_filter_and_corrupted_save_healing(self):
+        source = "src/modifier_extra.inc"
+        defines = "\n".join(re.findall(
+            r"^#define R06_.*", (ROOT / source).read_text(), re.M
+        ))
+        functions = "\n".join(extract_function(source, fn) for fn in (
+            "ex_json_int", "ex_json_cheat_is",
+            "ex_r06_is_consumable", "ex_r06_is_stackable_event_item",
+            "ex_r06_heal_corrupted_items", "ex_r06_locks", "ex_r06_action",
+        ))
+        on_loaded_fn = extract_function("src/modifier.c", "modifier_on_globals_loaded")
+        self.assertIn("game_rance6 && vm_globals_ready()", on_loaded_fn)
+        self.assertIn("ex_r06_heal_corrupted_items()", on_loaded_fn)
+
+        compile_and_run(r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include "cJSON.h"
+""" + defines + r"""
+union vm_value { int32_t i; };
+struct page {
+    int len;
+    int kind;
+    union vm_value cnt;
+};
+
+static struct page g_gc_arr = { .len = 60 };
+static struct page g_gi_arr = { .len = 422 };
+static struct page g_items[422];
+
+static struct page *vm_get_global_page(const char *key, const char *alt)
+{
+    (void)alt;
+    if (!strcmp(key, "gc")) return &g_gc_arr;
+    if (!strcmp(key, "gi")) return &g_gi_arr;
+    return NULL;
+}
+static struct page *vm_get_field_page(struct page *p, const char *key, const char *alt)
+{
+    (void)p; (void)key; (void)alt;
+    return NULL;
+}
+static int vm_dd_array_len(struct page *p) { return p ? p->len : 0; }
+static int vm_dd_array_elem_slot(struct page *p, int i)
+{
+    if (p == &g_gi_arr && i >= 0 && i < 422) return 1000 + i;
+    return -1;
+}
+static struct page *vm_safe_get_page(int slot)
+{
+    if (slot >= 1000 && slot < 1422) return &g_items[slot - 1000];
+    return NULL;
+}
+static union vm_value *vm_get_struct_member(struct page *p, const char *key, const char *alt)
+{
+    (void)alt;
+    if (p && !strcmp(key, R06_F_ITEM_CNT)) return &p->cnt;
+    return NULL;
+}
+static int32_t vm_get_field_int(struct page *p, const char *key, const char *alt, int32_t def)
+{
+    (void)alt;
+    if (!p) return def;
+    if (!strcmp(key, R06_F_ITEM_TYPE)) return p->kind;
+    if (!strcmp(key, R06_F_ITEM_CNT)) return p->cnt.i;
+    return def;
+}
+static void vm_set_field_int(struct page *p, const char *key, const char *alt, int32_t val)
+{
+    (void)alt;
+    if (p && !strcmp(key, R06_F_ITEM_CNT)) p->cnt.i = val;
+}
+static int32_t ex_get_global_int(const char *key, const char *alt, int32_t def) { (void)key; (void)alt; return def; }
+static void ex_set_global_int(const char *key, const char *alt, int32_t val) { (void)key; (void)alt; (void)val; }
+static int32_t ex_arr_int_get(struct page *p, int i, int32_t def) { (void)p; (void)i; return def; }
+static int32_t vm_dd_clamp(int32_t n, int32_t lo, int32_t hi) { return n < lo ? lo : (n > hi ? hi : n); }
+""" + functions + r"""
+static void send(const char *json)
+{
+    cJSON *act = cJSON_Parse(json);
+    assert(act != NULL);
+    ex_r06_action(act);
+    cJSON_Delete(act);
+}
+
+int main(void)
+{
+    /* Representative Rance 06 item table across every sアイテム.種類 bucket. */
+    g_items[1]   = (struct page){ .kind = 500, .cnt = { 2 } };   /* 世色癌 (owned consumable) */
+    g_items[3]   = (struct page){ .kind = 700, .cnt = { 2 } };   /* 礼物 (special) */
+    g_items[16]  = (struct page){ .kind = 500, .cnt = { 0 } };   /* 经验食面包 (unowned consumable) */
+    g_items[31]  = (struct page){ .kind = 511, .cnt = { 1 } };   /* C武器卵(小) (owned upgrade egg) */
+    g_items[54]  = (struct page){ .kind = 544, .cnt = { 120 } }; /* S防具馒(大) (already > 99) */
+    g_items[61]  = (struct page){ .kind = 300, .cnt = { 1 } };   /* Accessory */
+    g_items[101] = (struct page){ .kind = 101, .cnt = { 1 } };   /* Weapon */
+    g_items[251] = (struct page){ .kind = 201, .cnt = { 2 } };   /* Armor */
+    g_items[371] = (struct page){ .kind = 700, .cnt = { 1 } };   /* 蟹玉 */
+    g_items[372] = (struct page){ .kind = 700, .cnt = { 2 } };   /* 猿玉 */
+    g_items[373] = (struct page){ .kind = 700, .cnt = { 3 } };   /* 鹫玉 */
+    g_items[374] = (struct page){ .kind = 600, .cnt = { 10 } };  /* 红之钥匙 (stackable) */
+    g_items[375] = (struct page){ .kind = 600, .cnt = { 12 } };  /* 青之钥匙 (stackable) */
+    g_items[376] = (struct page){ .kind = 600, .cnt = { 15 } };  /* 绿之钥匙 (stackable) */
+    g_items[377] = (struct page){ .kind = 600, .cnt = { 2 } };   /* 裸女看板 (repeatable exchange) */
+    g_items[378] = (struct page){ .kind = 600, .cnt = { 0 } };   /* 返回盆栽 (unowned) */
+    g_items[379] = (struct page){ .kind = 600, .cnt = { 1 } };   /* 悲惨的哈尼 (== 1 check) */
+    g_items[380] = (struct page){ .kind = 600, .cnt = { 1 } };   /* 青色口琴 (== 1 check, Rizna hot spring) */
+    g_items[402] = (struct page){ .kind = 600, .cnt = { 1 } };   /* 帕裴娅钥匙 (== 1 check) */
+    g_items[415] = (struct page){ .kind = 600, .cnt = { 1 } };   /* 古那干的挑战状 (== 1 check) */
+    g_items[417] = (struct page){ .kind = 600, .cnt = { 1 } };   /* 兵法书 (== 1 check) */
+    g_items[419] = (struct page){ .kind = 600, .cnt = { 5 } };   /* 银针鱼 (stackable) */
+    g_items[420] = (struct page){ .kind = 600, .cnt = { 25 } };  /* 红色交换券 (stackable) */
+    g_items[421] = (struct page){ .kind = 600, .cnt = { 3 } };   /* 黑色交换券 (stackable) */
+
+    /* 1. Lock bit 3 ("无限消耗品") boosts ONLY owned 500..599 consumables. */
+    ex_r06_locks(1 << 3);
+    assert(g_items[1].cnt.i == 99);
+    assert(g_items[31].cnt.i == 99);
+    assert(g_items[16].cnt.i == 0);
+    assert(g_items[54].cnt.i == 120);
+    assert(g_items[3].cnt.i == 2);
+    assert(g_items[61].cnt.i == 1 && g_items[101].cnt.i == 1 && g_items[251].cnt.i == 2);
+    assert(g_items[371].cnt.i == 1 && g_items[372].cnt.i == 2 && g_items[373].cnt.i == 3);
+    assert(g_items[374].cnt.i == 10 && g_items[375].cnt.i == 12 && g_items[376].cnt.i == 15);
+    assert(g_items[377].cnt.i == 2 && g_items[378].cnt.i == 0);
+    assert(g_items[379].cnt.i == 1 && g_items[380].cnt.i == 1 && g_items[402].cnt.i == 1);
+    assert(g_items[415].cnt.i == 1 && g_items[417].cnt.i == 1);
+    assert(g_items[419].cnt.i == 5 && g_items[420].cnt.i == 25 && g_items[421].cnt.i == 3);
+
+    /* 2. One-shot cheat "maxItems" ("补满消耗品") follows the exact same consumable filter. */
+    g_items[1].cnt.i = 4;
+    g_items[31].cnt.i = 7;
+    send("{\"cheat\":\"maxItems\"}");
+    assert(g_items[1].cnt.i == 99 && g_items[31].cnt.i == 99);
+    assert(g_items[16].cnt.i == 0 && g_items[54].cnt.i == 120);
+    assert(g_items[101].cnt.i == 1 && g_items[380].cnt.i == 1 && g_items[371].cnt.i == 1);
+    assert(g_items[374].cnt.i == 10 && g_items[420].cnt.i == 25);
+
+    /* 3. Legacy corrupted save auto-healing repairs unique key items (-> 1) and balls (-> 3). */
+    g_items[371].cnt.i = 99;
+    g_items[372].cnt.i = 99;
+    g_items[373].cnt.i = 99;
+    g_items[374].cnt.i = 99; /* stackable colored key: preserve */
+    g_items[379].cnt.i = 99;
+    g_items[380].cnt.i = 99; /* Blue Harmonica corrupted by old modifier */
+    g_items[381] = (struct page){ .kind = 600, .cnt = { 100 } }; /* Hard Poop: 99 + 1 */
+    g_items[402].cnt.i = 99;
+    g_items[415].cnt.i = 99;
+    g_items[417].cnt.i = 99;
+    g_items[419].cnt.i = 12; /* stackable fish: preserve */
+    g_items[420].cnt.i = 99; /* stackable tickets: preserve */
+    g_items[101].cnt.i = 99; /* equipment: preserve (player may hold duplicates) */
+
+    int healed = ex_r06_heal_corrupted_items();
+    assert(healed == 9);
+    assert(g_items[371].cnt.i == 3 && g_items[372].cnt.i == 3 && g_items[373].cnt.i == 3);
+    assert(g_items[379].cnt.i == 1 && g_items[380].cnt.i == 1 && g_items[381].cnt.i == 1);
+    assert(g_items[402].cnt.i == 1 && g_items[415].cnt.i == 1 && g_items[417].cnt.i == 1);
+    assert(g_items[374].cnt.i == 99 && g_items[377].cnt.i == 2 && g_items[378].cnt.i == 0);
+    assert(g_items[419].cnt.i == 12 && g_items[420].cnt.i == 99 && g_items[421].cnt.i == 3);
+    assert(g_items[101].cnt.i == 99 && g_items[1].cnt.i == 99);
+
+    /* 4. Healing is idempotent. */
+    assert(ex_r06_heal_corrupted_items() == 0);
     return 0;
 }
 """, [ROOT / "src/cJSON.c"], ["-lm"])
