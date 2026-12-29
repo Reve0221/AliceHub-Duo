@@ -2006,6 +2006,7 @@ extern struct static_library lib_PCInfo;
 extern struct static_library lib_PixelRestore;
 extern struct static_library lib_PlayDemo;
 extern struct static_library lib_PlayMovie;
+extern struct static_library lib_PlayMovieNew;
 extern struct static_library lib_ReignEngine;
 extern struct static_library lib_ReplaceText;
 extern struct static_library lib_SACT2;
@@ -2143,6 +2144,7 @@ static struct static_library *static_libraries[] = {
 	&lib_PixelRestore,
 	&lib_PlayDemo,
 	&lib_PlayMovie,
+	&lib_PlayMovieNew,
 	&lib_ReignEngine,
 	&lib_ReplaceText,
 	&lib_SACT2,

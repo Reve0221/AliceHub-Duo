@@ -822,13 +822,21 @@ struct movie_context *movie_load(const char *filename)
 	mc->plm = plm_create_with_file(fp, TRUE);
 	if (!mc->plm || !plm_has_headers(mc->plm) ||
 			plm_get_num_video_streams(mc->plm) <= 0) {
-		WARNING("%s: unsupported movie format (not MPEG-1 PS); skipping playback", path);
 		if (mc->plm) {
 			plm_destroy(mc->plm);
 			mc->plm = NULL;
 		} else {
 			fclose(fp);
 		}
+#ifdef HAVE_FFMPEG_ASF
+		mc->ffmpeg = ff_movie_load(path);
+		if (mc->ffmpeg) {
+			free(path);
+			register_movie(mc);
+			return mc;
+		}
+#endif
+		WARNING("%s: unsupported movie format (not MPEG-1 PS); skipping playback", path);
 		free(path);
 		mc->unsupported = true;
 		mc->skipped = true;

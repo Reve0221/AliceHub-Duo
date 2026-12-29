@@ -46,7 +46,16 @@ static int NewFont_SetTextMetrics(struct page **_tm)
 	enum font_weight weight = gfx_int_to_font_weight(tm[4].i);
 	float base_size = (float)tm[3].i;
 	float eff_size = gfx_scale_modifier_font_size(base_size);
-	struct font_size *font_size = gfx_font_get_size(tm[5].i, eff_size);
+	struct font_size *font_size = GFX_HAS_FONT_OPTIONAL_FN(gfx_font_get_proportional_size)
+		? gfx_font_get_proportional_size(tm[5].i, eff_size)
+		: gfx_font_get_size(tm[5].i, eff_size);
+	float scale_x = 1.f;
+	if (font_size && font_size->font && font_size->font->size_char_kerning) {
+		float w_i = font_size->font->size_char_kerning(font_size, 'i', 0);
+		float w_m = font_size->font->size_char_kerning(font_size, 'm', 0);
+		if (w_i > 0.f && w_m > 0.f && fabsf(w_m - w_i) < 0.5f)
+			scale_x = 0.8f;
+	}
 	NewFont_y_pad = gfx_get_fnl_substitute_y_pad(tm[5].i, eff_size);
 	NewFont_base_size = max(1, (int)ceilf(base_size));
 	NewFont_eff_size = max(1, (int)ceilf(eff_size + 2.0f * edge_width));
@@ -59,8 +68,8 @@ static int NewFont_SetTextMetrics(struct page **_tm)
 		},
 		.weight = weight,
 		.edge_width = 0,
-		.scale_x = 1.f,
-		.space_scale_x = 1.f,
+		.scale_x = scale_x,
+		.space_scale_x = scale_x,
 		.font_spacing = 0.f,
 		.edge_spacing = 0.f,
 		.mode = edge_width < 0.1 ? RENDER_COPY : RENDER_BLENDED,
@@ -75,8 +84,8 @@ static int NewFont_SetTextMetrics(struct page **_tm)
 		},
 		.weight = weight,
 		.edge_width = edge_width,
-		.scale_x = 1.f,
-		.space_scale_x = 1.f,
+		.scale_x = scale_x,
+		.space_scale_x = scale_x,
 		.font_spacing = 0.f,
 		.edge_spacing = 0.f,
 		.mode = RENDER_COPY,
@@ -206,7 +215,11 @@ static int NewFont_MeasureChar(int c1, int c2)
 		return 0;
 	uint32_t u1 = size->font->charmap == CHARMAP_UNICODE ? newfont_decode_vm_char(c1) : newfont_encode_sjis_code(c1);
 	uint32_t u2 = size->font->charmap == CHARMAP_UNICODE ? newfont_decode_vm_char(c2) : newfont_encode_sjis_code(c2);
-	return ceilf(size->font->size_char_kerning(size, u1, u2));
+	float adv = size->font->size_char_kerning(size, u1, u2);
+	float scale_x = u1 == ' ' ? NewFont_metrics.space_scale_x : NewFont_metrics.scale_x;
+	if (scale_x > 0.f && scale_x != 1.f)
+		adv *= scale_x;
+	return ceilf(adv);
 }
 
 // XXX: not used

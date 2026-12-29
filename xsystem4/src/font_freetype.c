@@ -32,6 +32,7 @@
 #include "system4/string.h"
 #include "system4/utfsjis.h"
 
+#define GFX_FT_FONT_IMPL
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "xsystem4.h"
@@ -47,9 +48,9 @@
 struct font_ft {
 	struct font super;
 	FT_Face font;
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
 	struct font_ft *fallback;
-#endif
+	bool owns_fallback;
+	bool proportional;
 #ifdef ALICEHUB_OHOS
 	uint8_t *mem_buf;
 #endif
@@ -132,11 +133,11 @@ static float ft_font_get_actual_size(struct font *_, float size)
 #define GLYPH_BORDER_SIZE 4
 
 // Convert a glyph rendered by FreeType to a block-sized texture.
-// Block size is size x 1.5*size (full-width) or size/2 x 1.5*size (half-width)
-static Rectangle init_glyph_texture(Texture *dst, FT_Bitmap *glyph, int bitmap_left, int bitmap_top, int size, bool half_width)
+// Block size is at least min_block_width x 1.5*size (full-width: size, half-width: size/2, proportional: ceil(advance))
+static Rectangle init_glyph_texture(Texture *dst, FT_Bitmap *glyph, int bitmap_left, int bitmap_top, int size, int min_block_width)
 {
 	// calculate block size and offsets
-	int block_width = max(half_width ? size/2 : size, max(0, bitmap_left) + (int)glyph->width);
+	int block_width = max(min_block_width, max(0, bitmap_left) + (int)glyph->width);
 	int block_height = max(1, size + size/2);
 	block_width = max(1, block_width);
 	int width = block_width + GLYPH_BORDER_SIZE*2;
@@ -183,11 +184,13 @@ static void ft_font_set_size(struct font_ft *font, unsigned size)
 
 static struct font_ft *ft_font_for_char(struct font_ft *font, uint32_t code)
 {
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
-	if (font->fallback && !FT_Get_Char_Index(font->font, code)
-			&& FT_Get_Char_Index(font->fallback->font, code))
-		return font->fallback;
-#endif
+	if (!font->fallback || FT_Get_Char_Index(font->font, code))
+		return font;
+	int depth = 0;
+	for (struct font_ft *fb = font->fallback; fb && depth < 8; fb = fb->fallback, depth++) {
+		if (FT_Get_Char_Index(fb->font, code))
+			return fb;
+	}
 	return font;
 }
 
@@ -201,21 +204,25 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 	struct font_ft *font = ft_font_for_char(primary, code);
 	ft_font_set_size(font, size->size);
 	FT_Error err = FT_Load_Char(font->font, code, FT_LOAD_RENDER);
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
-	if (err && primary->fallback && font != primary->fallback
-			&& FT_Get_Char_Index(primary->fallback->font, code)) {
-		font = primary->fallback;
-		ft_font_set_size(font, size->size);
-		err = FT_Load_Char(font->font, code, FT_LOAD_RENDER);
+	if (err) {
+		int depth = 0;
+		for (struct font_ft *fb = primary->fallback; fb && depth < 8; fb = fb->fallback, depth++) {
+			if (fb == font || !FT_Get_Char_Index(fb->font, code))
+				continue;
+			font = fb;
+			ft_font_set_size(font, size->size);
+			err = FT_Load_Char(font->font, code, FT_LOAD_RENDER);
+			if (!err)
+				break;
+		}
 	}
-#endif
 	if (err) {
 		WARNING("Failed to load glyph for codepoint 0x%x", code);
 		return false;
 	}
-	if (half_width && size->size >= 4) {
+	float adv_px = font->font->glyph->advance.x / 64.0f;
+	if (!primary->proportional && half_width && size->size >= 4) {
 		int cell_w = size->size / 2;
-		float adv_px = font->font->glyph->advance.x / 64.0f;
 		if (cell_w > 0 && adv_px > (float)cell_w + 0.5f) {
 			unsigned x_ppem = (unsigned)floorf((float)size->size * (float)cell_w / adv_px);
 			if (x_ppem < 1)
@@ -238,11 +245,15 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 		FT_Bitmap_Embolden(ft_lib, &font->font->glyph->bitmap, bold_weight, 0);
 	}
 
+	int min_block_w = primary->proportional
+		? (int)ceilf(adv_px)
+		: (half_width ? size->size / 2 : size->size);
+
 	// create texture from bitmap
 	FT_Bitmap *bitmap = &font->font->glyph->bitmap;
 	if (bitmap->pixel_mode == FT_PIXEL_MODE_GRAY) {
 		glyph->rect[weight] = init_glyph_texture(t, bitmap, font->font->glyph->bitmap_left,
-				font->font->glyph->bitmap_top, size->size, half_width);
+				font->font->glyph->bitmap_top, size->size, min_block_w);
 	} else if (bitmap->pixel_mode == FT_PIXEL_MODE_MONO) {
 		FT_Bitmap tmp;
 		FT_Bitmap_New(&tmp);
@@ -265,20 +276,15 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 			}
 		}
 		glyph->rect[weight] = init_glyph_texture(t, &tmp, font->font->glyph->bitmap_left,
-				font->font->glyph->bitmap_top, size->size, half_width);
+				font->font->glyph->bitmap_top, size->size, min_block_w);
 		FT_Bitmap_Done(ft_lib, &tmp);
 	} else {
 		WARNING("Font returned glyph with unsupported pixel mode");
 		return false;
 	}
 
-	glyph->advance = half_width ? size->size / 2 : size->size;
+	glyph->advance = primary->proportional ? adv_px : (half_width ? size->size / 2 : size->size);
 	return true;
-}
-
-static float ft_font_size_char(struct font_size *size, uint32_t code)
-{
-	return is_half_width(code) ? size->size / 2 : size->size;
 }
 
 static float ft_font_size_char_kerning(struct font_size *size, uint32_t code,
@@ -292,21 +298,26 @@ static float ft_font_size_char_kerning(struct font_size *size, uint32_t code,
 
 	FT_Fixed advance = 0;
 	FT_Error err = FT_Get_Advance(font->font, index, FT_LOAD_DEFAULT, &advance);
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
-	if (err && primary->fallback && font != primary->fallback) {
-		FT_UInt fb_index = FT_Get_Char_Index(primary->fallback->font, code);
-		if (fb_index) {
-			font = primary->fallback;
+	if (err) {
+		int depth = 0;
+		for (struct font_ft *fb = primary->fallback; fb && depth < 8; fb = fb->fallback, depth++) {
+			if (fb == font)
+				continue;
+			FT_UInt fb_index = FT_Get_Char_Index(fb->font, code);
+			if (!fb_index)
+				continue;
+			font = fb;
 			index = fb_index;
 			ft_font_set_size(font, size->size);
 			err = FT_Get_Advance(font->font, index, FT_LOAD_DEFAULT, &advance);
+			if (!err)
+				break;
 		}
 	}
-#endif
 	if (err)
 		return 0.f;
 
-	if (!FT_HAS_KERNING(font->font) || ft_font_for_char(primary, code_next) != font) {
+	if (!code_next || !FT_HAS_KERNING(font->font) || ft_font_for_char(primary, code_next) != font) {
 		return advance / 65536.f;
 	}
 
@@ -315,6 +326,13 @@ static float ft_font_size_char_kerning(struct font_size *size, uint32_t code,
 	FT_Get_Kerning(font->font, index, next_index, FT_KERNING_DEFAULT, &delta);
 
 	return (advance / 65536.f) + (delta.x / 64.f);
+}
+
+static float ft_font_size_char(struct font_size *size, uint32_t code)
+{
+	if (((struct font_ft*)size->font)->proportional)
+		return ft_font_size_char_kerning(size, code, 0);
+	return is_half_width(code) ? size->size / 2 : size->size;
 }
 
 #if defined(__ANDROID__) || defined(ALICEHUB_OHOS)
@@ -455,9 +473,23 @@ static bool select_named_ttc_face(const char *path, const char *ps_name, FT_Face
 #if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
 void ft_font_set_fallback(struct font *font, struct font *fallback)
 {
-	((struct font_ft*)font)->fallback = (struct font_ft*)fallback;
+	struct font_ft *ft = (struct font_ft*)font;
+	ft->fallback = (struct font_ft*)fallback;
+	ft->owns_fallback = fallback != NULL;
 }
 #endif
+
+void ft_font_set_shared_fallback(struct font *font, struct font *fallback)
+{
+	struct font_ft *ft = (struct font_ft*)font;
+	ft->fallback = (struct font_ft*)fallback;
+	ft->owns_fallback = false;
+}
+
+void ft_font_set_proportional(struct font *font, bool proportional)
+{
+	((struct font_ft*)font)->proportional = proportional;
+}
 
 #ifdef __SWITCH__
 static struct font *load_switch_shared_face(PlSharedFontType type)
@@ -540,7 +572,8 @@ void ft_font_free(struct font *base)
 	if (!base)
 		return;
 	struct font_ft *font = (struct font_ft*)base;
-	ft_font_free(font->fallback ? &font->fallback->super : NULL);
+	if (font->fallback && font->owns_fallback)
+		ft_font_free(&font->fallback->super);
 	for (unsigned i = 0; i < font->nr_sizes; i++)
 		gfx_font_size_fini(&font->sizes[i]);
 	FT_Done_Face(font->font);

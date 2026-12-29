@@ -14,6 +14,7 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include "system4/ain.h"
 #include "system4/string.h"
 
 #include "hll.h"
@@ -27,12 +28,69 @@ static int PlayMovie_Init(void)
 	return 1;
 }
 
+static int PlayMovieNew_Init1(int a0)
+{
+	(void)a0;
+	return 1;
+}
+
+static int PlayMovieNew_Init2(int a0, int a1)
+{
+	(void)a0;
+	(void)a1;
+	return 1;
+}
+
+static int PlayMovieNew_Init3(int a0, int a1, int a2)
+{
+	(void)a0;
+	(void)a1;
+	(void)a2;
+	return 1;
+}
+
+static void *PlayMovieNew_ResolveInit(const struct ain_hll_function *f)
+{
+	switch (f->nr_arguments) {
+	case 0: return PlayMovie_Init;
+	case 1: return PlayMovieNew_Init1;
+	case 2: return PlayMovieNew_Init2;
+	case 3: return PlayMovieNew_Init3;
+	default: return PlayMovie_Init;
+	}
+}
+
 static int PlayMovie_Load(struct string *filename)
 {
+	if (!filename || !filename->text[0])
+		return 0;
 	if (mc)
 		movie_free(mc);
 	mc = movie_load(filename->text);
 	return !!mc;
+}
+
+static int PlayMovieNew_Load2(struct string *filename, int a1)
+{
+	(void)a1;
+	return PlayMovie_Load(filename);
+}
+
+static int PlayMovieNew_LoadIntStr(int a0, struct string *filename)
+{
+	(void)a0;
+	return PlayMovie_Load(filename);
+}
+
+static void *PlayMovieNew_ResolveLoad(const struct ain_hll_function *f)
+{
+	if (f->nr_arguments == 2) {
+		if (f->arguments[0].type.data != AIN_STRING &&
+		    f->arguments[1].type.data == AIN_STRING)
+			return PlayMovieNew_LoadIntStr;
+		return PlayMovieNew_Load2;
+	}
+	return PlayMovie_Load;
 }
 
 static int PlayMovie_Play(void)
@@ -40,6 +98,19 @@ static int PlayMovie_Play(void)
 	if (!mc)
 		return false;
 	return movie_play(mc);
+}
+
+static int PlayMovieNew_Play1(int a0)
+{
+	(void)a0;
+	return PlayMovie_Play();
+}
+
+static void *PlayMovieNew_ResolvePlay(const struct ain_hll_function *f)
+{
+	if (f->nr_arguments == 1)
+		return PlayMovieNew_Play1;
+	return PlayMovie_Play;
 }
 
 static void PlayMovie_Stop(void)
@@ -75,6 +146,22 @@ static bool PlayMovie_SetVolume(int volume)
 	return movie_set_volume(mc, volume);
 }
 
+static bool PlayMovieNew_SetVolumeFloat(float volume)
+{
+	if (volume < 0.0f)
+		volume = 0.0f;
+	if (volume > 1.0f)
+		volume = 1.0f;
+	return movie_set_volume(mc, (int)(volume * 100.0f + 0.5f));
+}
+
+static void *PlayMovieNew_ResolveSetVolume(const struct ain_hll_function *f)
+{
+	if (f->nr_arguments == 1 && f->arguments[0].type.data == AIN_FLOAT)
+		return PlayMovieNew_SetVolumeFloat;
+	return PlayMovie_SetVolume;
+}
+
 static void PlayMovie_Release(void)
 {
 	if (mc)
@@ -90,5 +177,16 @@ HLL_LIBRARY(PlayMovie,
 	    HLL_EXPORT(Stop, PlayMovie_Stop),
 	    HLL_EXPORT(IsPlay, PlayMovie_IsPlay),
 	    HLL_EXPORT(SetVolume, PlayMovie_SetVolume),
+	    HLL_EXPORT(Release, PlayMovie_Release)
+	);
+
+HLL_LIBRARY(PlayMovieNew,
+	    HLL_EXPORT(_ModuleFini, PlayMovie_Release),
+	    HLL_OVERLOAD(Init, PlayMovieNew_ResolveInit),
+	    HLL_OVERLOAD(Load, PlayMovieNew_ResolveLoad),
+	    HLL_OVERLOAD(Play, PlayMovieNew_ResolvePlay),
+	    HLL_EXPORT(Stop, PlayMovie_Stop),
+	    HLL_EXPORT(IsPlay, PlayMovie_IsPlay),
+	    HLL_OVERLOAD(SetVolume, PlayMovieNew_ResolveSetVolume),
 	    HLL_EXPORT(Release, PlayMovie_Release)
 	);

@@ -400,8 +400,9 @@ struct ff_movie *ff_movie_load(const char *path)
 	nr_movies++;
 	const AVInputFormat *asf = av_find_input_format("asf");
 	int ret;
-	if (!asf || avformat_open_input(&mc->format_ctx, path, asf, NULL) < 0) {
-		WARNING("%s: cannot open ASF movie", path);
+	if ((!asf || avformat_open_input(&mc->format_ctx, path, asf, NULL) < 0)
+			&& avformat_open_input(&mc->format_ctx, path, NULL, NULL) < 0) {
+		WARNING("%s: cannot open movie with FFmpeg", path);
 		ff_movie_free(mc);
 		return NULL;
 	}

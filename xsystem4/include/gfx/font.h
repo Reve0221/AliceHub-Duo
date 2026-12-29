@@ -177,12 +177,30 @@ static inline bool text_style_advance_edges(const struct text_style *ts)
 	return gfx_text_advance_edges && !(ts && ts->no_advance_edges);
 }
 
+#if !defined(GFX_FT_FONT_IMPL) && defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+#define GFX_FT_FONT_OPTIONAL_EXTERN __attribute__((weak))
+#define GFX_HAS_FT_FONT_OPTIONAL_FN(fn) ((fn) != NULL)
+#else
+#define GFX_FT_FONT_OPTIONAL_EXTERN
+#define GFX_HAS_FT_FONT_OPTIONAL_FN(fn) (1)
+#endif
+
+#if !defined(GFX_FONT_IMPL) && defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+#define GFX_FONT_OPTIONAL_EXTERN __attribute__((weak))
+#define GFX_HAS_FONT_OPTIONAL_FN(fn) ((fn) != NULL)
+#else
+#define GFX_FONT_OPTIONAL_EXTERN
+#define GFX_HAS_FONT_OPTIONAL_FN(fn) (1)
+#endif
+
 void gfx_font_init(void);
 void ft_font_init(void);
 struct font *ft_font_load(const char *path);
 #if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__ANDROID__) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
 void ft_font_set_fallback(struct font *font, struct font *fallback);
 #endif
+GFX_FT_FONT_OPTIONAL_EXTERN void ft_font_set_shared_fallback(struct font *font, struct font *fallback);
+GFX_FT_FONT_OPTIONAL_EXTERN void ft_font_set_proportional(struct font *font, bool proportional);
 #if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 void ft_font_free(struct font *font);
 void ft_font_fini(void);
@@ -212,6 +230,7 @@ void gfx_set_font_name(const char *name);
 const char *gfx_get_font_name(void);
 
 struct font_size *gfx_font_get_size(unsigned face, float size);
+GFX_FONT_OPTIONAL_EXTERN struct font_size *gfx_font_get_proportional_size(unsigned face, float size);
 int gfx_get_fnl_substitute_y_pad(unsigned face, float size);
 enum font_weight gfx_int_to_font_weight(int weight);
 float _gfx_render_text(Texture *dst, char *msg, struct text_render_metrics *tm);

@@ -29,6 +29,7 @@
 #include "system4/string.h"
 #include "system4/utfsjis.h"
 
+#define GFX_FONT_IMPL
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #ifdef __ANDROID__
@@ -77,6 +78,8 @@
 
 #define MAX_FNL_FONTS 32
 struct font *font_ttf[2] = {0};
+static struct font *font_ttf_prop[2] = {0};
+static bool font_ttf_prop_attempted[2] = { false, false };
 struct font *font_fnl[MAX_FNL_FONTS] = {0};
 
 // Controls whether edge widths are taken into account during text layout.
@@ -643,6 +646,99 @@ static struct font *get_font(unsigned face)
 	return font_ttf[face];
 }
 
+static bool font_has_proportional_latin(struct font *font)
+{
+	if (!font || !font->get_size || !font->size_char_kerning)
+		return false;
+	struct font_size *fs = font->get_size(font, 20.0f);
+	if (!fs)
+		return false;
+	float w_i = font->size_char_kerning(fs, 'i', 0);
+	float w_m = font->size_char_kerning(fs, 'm', 0);
+	return w_i > 0.0f && w_m > w_i + 1.5f;
+}
+
+static struct font *load_proportional_font(enum font_face type)
+{
+	struct font *base = font_ttf[type];
+	if (user_font_loaded[type]) {
+		if (!config.font_paths[type] || !font_has_proportional_latin(base))
+			return NULL;
+		struct font *font = ft_font_load(config.font_paths[type]);
+		if (!font)
+			return NULL;
+		if (GFX_HAS_FT_FONT_OPTIONAL_FN(ft_font_set_proportional))
+			ft_font_set_proportional(font, true);
+		if (base && GFX_HAS_FT_FONT_OPTIONAL_FN(ft_font_set_shared_fallback))
+			ft_font_set_shared_fallback(font, base);
+		return font;
+	}
+
+	static const char *const sans_paths[] = {
+#ifdef __ANDROID__
+		"/system/fonts/Roboto-Regular.ttf",
+		"/system/fonts/NotoSans-Regular.ttf",
+		"/system/fonts/DroidSans.ttf",
+#elif defined(ALICEHUB_OHOS)
+		"/system/fonts/HarmonyOS_Sans.ttf",
+		"/system/fonts/HarmonyOS_Sans_SC.ttf",
+#elif defined(_WIN32)
+		"C:/Windows/Fonts/arial.ttf",
+		"C:/Windows/Fonts/segoeui.ttf",
+#elif defined(__APPLE__)
+		"/System/Library/Fonts/Supplemental/Arial.ttf",
+		"/System/Library/Fonts/Helvetica.ttc",
+		"/System/Library/Fonts/Core/Helvetica.ttc",
+		"/System/Library/Fonts/SFNS.ttf",
+		"/System/Library/Fonts/CoreUI/SFUI.ttf",
+#else
+		"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+		"/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+		"/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+		"/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+		"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+		"/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+#endif
+	};
+	static const char *const serif_paths[] = {
+#ifdef __ANDROID__
+		"/system/fonts/NotoSerif-Regular.ttf",
+		"/system/fonts/DroidSerif-Regular.ttf",
+#elif defined(_WIN32)
+		"C:/Windows/Fonts/times.ttf",
+#elif defined(__APPLE__)
+		"/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+		"/System/Library/Fonts/Times.ttc",
+#else
+		"/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+		"/usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf",
+		"/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
+#endif
+		NULL
+	};
+
+	struct font *font = NULL;
+	if (type == FONT_MINCHO) {
+		for (size_t i = 0; serif_paths[i]; i++) {
+			if ((font = ft_font_load(serif_paths[i])))
+				break;
+		}
+	}
+	if (!font) {
+		for (size_t i = 0; i < sizeof(sans_paths) / sizeof(*sans_paths); i++) {
+			if ((font = ft_font_load(sans_paths[i])))
+				break;
+		}
+	}
+	if (!font)
+		return NULL;
+	if (GFX_HAS_FT_FONT_OPTIONAL_FN(ft_font_set_proportional))
+		ft_font_set_proportional(font, true);
+	if (base && GFX_HAS_FT_FONT_OPTIONAL_FN(ft_font_set_shared_fallback))
+		ft_font_set_shared_fallback(font, base);
+	return font;
+}
+
 struct font_size *gfx_font_get_size(unsigned face, float size)
 {
 	struct font *font = get_font(face);
@@ -650,6 +746,20 @@ struct font_size *gfx_font_get_size(unsigned face, float size)
 	if (scale < 0.999f && size > 0.0f)
 		size = max(1.0f, size * scale);
 	return font->get_size(font, size);
+}
+
+struct font_size *gfx_font_get_proportional_size(unsigned face, float size)
+{
+	if (face > 255)
+		return gfx_font_get_size(face, size);
+	unsigned idx = face > 1 ? FONT_GOTHIC : face;
+	if (!font_ttf_prop_attempted[idx]) {
+		font_ttf_prop_attempted[idx] = true;
+		font_ttf_prop[idx] = load_proportional_font((enum font_face)idx);
+	}
+	if (font_ttf_prop[idx])
+		return font_ttf_prop[idx]->get_size(font_ttf_prop[idx], size);
+	return gfx_font_get_size(face, size);
 }
 
 static struct font_size *text_style_font_size(struct text_style *ts)
@@ -1277,6 +1387,11 @@ void gfx_font_fini(void)
 	if (session_fnl)
 		fnl_free(session_fnl);
 	session_fnl = NULL;
+	for (unsigned i = 0; i < sizeof(font_ttf_prop) / sizeof(*font_ttf_prop); i++) {
+		ft_font_free(font_ttf_prop[i]);
+		font_ttf_prop[i] = NULL;
+		font_ttf_prop_attempted[i] = false;
+	}
 	for (unsigned i = 0; i < sizeof(font_ttf) / sizeof(*font_ttf); i++) {
 		ft_font_free(font_ttf[i]);
 		font_ttf[i] = NULL;
