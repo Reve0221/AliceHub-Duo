@@ -114,12 +114,22 @@ const OVERLAY_TITLE_MARKERS = [
     ],
   },
   { id: 'rance09', engine: 'xsystem4', markers: ['rance9.ain', 'rance09.ain'] },
+  {
+    id: 'daibanchou',
+    engine: 'xsystem4',
+    markers: [
+      '大番長.ain', '大番长.ain', 'daibanchou.ain', 'bigbangage.ain', '戝斣挿.ain',
+      '大番長ga.ald', '大番长ga.ald', '戝斣挿ga.ald', '大番長op.alk', '戝斣挿op.alk',
+    ],
+  },
 ];
 
 const OVERLAY_EXCLUSION_MARKERS = new Set([
   'rance6after.ain', 'rance1.ain', 'evenicle2rance.ain', 'eveniclerance.ain',
   'evenicleapc.ain', 'eveniclegaiden.ain', 'eveniclegaiten.ain',
   'ハルカvs.ain', '疾風!?忍者大作戦.ain',
+  '大番長外伝.ain', '大番长外传.ain', 'daibanchougaiden.ain', '戝斣挿奜揱.ain',
+  '大番長外伝ga.ald', '大番长外传ga.ald', '戝斣挿奜揱ga.ald',
 ]);
 
 const RANCE10_MIRROR_FILES = new Set([

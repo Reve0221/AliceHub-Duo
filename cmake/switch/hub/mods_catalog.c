@@ -39,6 +39,10 @@ static const ModsGame games[] = {
     {"rance08", MODS_UNCENSORED, {"Rance08.ain", "Rance8.ain", "RanceQuest.ain",
                                  "ランス・クエスト.ain", "儔儞僗丒僋僄僗僩.ain"}},
     {"rance09", MODS_UNCENSORED, {"Rance9.ain", "Rance09.ain"}},
+    {"daibanchou", MODS_TRANSLATION, {"大番長.ain", "大番长.ain", "Daibanchou.ain",
+                                      "BigBangAge.ain", "戝斣挿.ain",
+                                      "大番長GA.ald", "大番长GA.ald", "戝斣挿GA.ald",
+                                      "大番長OP.alk", "戝斣挿OP.alk"}},
 };
 
 bool mods_path(char out[HUB_PATH_SIZE], const char *dir, const char *name)
@@ -56,7 +60,14 @@ static bool consider_top_level_name(const char *name, HubEngine engine, const Mo
         !strcasecmp(name, "EvenicleGaiden.ain") ||
         !strcasecmp(name, "EvenicleGaiten.ain") ||
         !strcasecmp(name, "ハルカvs.ain") ||
-        !strcasecmp(name, "疾風!?忍者大作戦.ain")) {
+        !strcasecmp(name, "疾風!?忍者大作戦.ain") ||
+        !strcasecmp(name, "大番長外伝.ain") ||
+        !strcasecmp(name, "大番长外传.ain") ||
+        !strcasecmp(name, "DaibanchouGaiden.ain") ||
+        !strcasecmp(name, "戝斣挿奜揱.ain") ||
+        !strcasecmp(name, "大番長外伝GA.ald") ||
+        !strcasecmp(name, "大番长外传GA.ald") ||
+        !strcasecmp(name, "戝斣挿奜揱GA.ald")) {
         *match = NULL;
         return false;
     }

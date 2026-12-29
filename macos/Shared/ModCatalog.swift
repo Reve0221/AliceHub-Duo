@@ -178,7 +178,7 @@ struct ModGameDescriptor: Equatable, Codable {
     let id: String
     let title: String
     let supportsOnlineMod: Bool
-    var isCnPatch: Bool { supportsOnlineMod && (id == "evenicle" || id == "evenicle2") }
+    var isCnPatch: Bool { supportsOnlineMod && (id == "evenicle" || id == "evenicle2" || id == "daibanchou") }
     var overlayKind: String { isCnPatch ? "cn_patch" : "mod" }
     var overlayURL: String { AliceHubCDN.gameBaseURLString(for: id) }
     var catalogPath: String { isCnPatch ? "files/cn-patch/index.json" : "files/mods/index.json" }
@@ -210,7 +210,8 @@ struct ModGameDescriptor: Equatable, Codable {
         Self(id: "rance10", title: "兰斯10 决战"),
         Self(id: "evenicle", title: "夏娃年代记"),
         Self(id: "evenicle2", title: "夏娃年代记2"),
-        Self(id: "sengokurance", title: "战国兰斯")
+        Self(id: "sengokurance", title: "战国兰斯"),
+        Self(id: "daibanchou", title: "大番长")
     ]
 
     static func classifyGameRootDir(_ directory: URL) -> Self? {
@@ -224,6 +225,16 @@ struct ModGameDescriptor: Equatable, Codable {
             names.contains(where: { $0.hasSuffix("ga.ald") && ($0 == "daisengokuga.ald" || $0.contains("愴崙") || $0.contains("戦国") || $0.contains("战国") || $0.contains("sengoku")) }) {
             return supported.first { $0.id == "sengokurance" }
         }
+        let isDaibanchouGaiden = names.contains("大番長外伝.ain") || names.contains("大番长外传.ain") ||
+            names.contains("daibanchougaiden.ain") || names.contains("戝斣挿奜揱.ain") ||
+            names.contains("大番長外伝ga.ald") || names.contains("大番长外传ga.ald") ||
+            names.contains("戝斣挿奜揱ga.ald")
+        if !isDaibanchouGaiden && (names.contains("大番長.ain") || names.contains("大番长.ain") ||
+            names.contains("daibanchou.ain") || names.contains("bigbangage.ain") || names.contains("戝斣挿.ain") ||
+            names.contains("大番長ga.ald") || names.contains("大番长ga.ald") || names.contains("戝斣挿ga.ald") ||
+            names.contains("大番長op.alk") || names.contains("戝斣挿op.alk")) {
+            return supported.first { $0.id == "daibanchou" }
+        }
         return nil
     }
 
@@ -236,6 +247,10 @@ struct ModGameDescriptor: Equatable, Codable {
         if text.contains("evenicle") || text.contains("夏娃") || text.contains("イブニクル") { return supported[1] }
         if text.contains("rance10") || text.contains("rance 10") || text.contains("兰斯10") || text.contains("兰斯１０") || text.contains("ランス10") || text.contains("ランス１０") { return supported[0] }
         if text.contains("sengoku") || text.contains("daisengoku") || text.contains("大战国") || text.contains("大戦国") || text.contains("战国兰斯") || text.contains("戦国ランス") || text.contains("愴崙儔儞僗") { return supported[3] }
+        if !text.contains("gaiden") && !text.contains("外伝") && !text.contains("外传") && !text.contains("外傳") && !text.contains("奜揱") &&
+            (text.contains("daibanchou") || text.contains("daibancho") || text.contains("big bang age") || text.contains("bigbangage") || text.contains("大番長") || text.contains("大番长") || text.contains("戝斣挿")) {
+            return supported[4]
+        }
         return nil
     }
 }

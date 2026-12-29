@@ -9275,9 +9275,12 @@ object GameCatalog {
                 iconFrameColor = 0xFF22130F.toInt(),
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DAIBANCHOU_CDN_URL,
-                supportsOnlineMod = false,
+                supportsOnlineMod = true,
                 supportsLocalMod = true,
                 isRance10 = false,
+                isCnPatch = true,
+                overlayCdnBaseUrl = OnlineInstaller.DAIBANCHOU_CDN_URL,
+                overlayCatalogRelPath = "files/cn-patch/index.json",
                 hasChinese = true
             )
             ID_DAITEIKOKU -> GameDescriptor(

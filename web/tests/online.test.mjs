@@ -465,11 +465,31 @@ describe('online.js — Opt-in consent, 173-game catalog matching, All-CG saves,
       matchCatalogGameId({ engine: 'xsystem35', title: 'Rance5D' }, ['R5D_SA.ALD'], catalog),
       'rance5d',
     );
-    // Spin-off exclusion must NOT match parent `rance06` or `evenicle`
+    // Spin-off exclusion must NOT match parent `rance06` or `evenicle` or `daibanchou`
     assert.notEqual(
       matchCatalogGameId({ engine: 'xsystem4', title: 'Rance 6 After' }, ['rance6after.ain', 'rance6.ain'], catalog),
       'rance06',
     );
+    assert.equal(
+      matchCatalogGameId({ engine: 'xsystem4', title: 'Daibanchou', codeFile: '大番長.ain' }, ['大番長.ain'], catalog),
+      'daibanchou',
+    );
+    assert.equal(
+      matchCatalogGameId({ engine: 'xsystem4', title: 'Custom' }, ['戝斣挿.ain'], catalog),
+      'daibanchou',
+    );
+    assert.notEqual(
+      matchCatalogGameId({ engine: 'xsystem4', title: 'Daibanchou Gaiden' }, ['大番長外伝.ain', '大番長.ain'], catalog),
+      'daibanchou',
+    );
+
+    const daibanchouEntry = catalog.games.find((g) => g.id === 'daibanchou');
+    assert.equal(daibanchouEntry?.hasMods, true);
+    assert.equal(daibanchouEntry?.isCnPatch, true);
+    assert.equal(Boolean(daibanchouEntry?.hasUncensored), false);
+    const daibanchouGaidenEntry = catalog.games.find((g) => g.id === 'daibanchougaiden');
+    assert.equal(Boolean(daibanchouGaidenEntry?.hasMods), false);
+    assert.equal(Boolean(daibanchouGaidenEntry?.isCnPatch), false);
 
     const r10Stores = getOfficialStoresForGame('rance10', catalog, 'zh');
     assert.ok(r10Stores.length >= 3);
@@ -625,6 +645,27 @@ describe('online.js — Opt-in consent, 173-game catalog matching, All-CG saves,
     assert.equal(mods[0].webSupported, true);
     assert.equal(mods[1].webSupported, false);
     assert.equal(mods[1].unsupportedReason, 'rar');
+
+    const dbPatchUrl = `${DEFAULT_CDN_BASE_URL}/daibanchou/files/cn-patch/index.json`;
+    const { fetchFn: dbFetch } = createRangeMockFetch({
+      [dbPatchUrl]: JSON.stringify({
+        releases: [
+          {
+            fileId: 1,
+            version: 'V1.00',
+            group: '大番长完整汉化版',
+            fileName: '大番长完整汉化补丁_V1.00.zip',
+            key: 'cn-patch/daibanchou-cn-v1.00.zip',
+            size: 285670120,
+            sha256: 'a80e30833c5e1fb7a6052fa525912c0be380e336d986b7917fef7b45aabce096',
+          },
+        ],
+      }),
+    });
+    const dbCnPatches = await fetchModReleases('daibanchou', { isCnPatch: true, cdnBaseUrl: DEFAULT_CDN_BASE_URL, fetchFn: dbFetch });
+    assert.equal(dbCnPatches.length, 1);
+    assert.equal(dbCnPatches[0].webSupported, true);
+    assert.equal(dbCnPatches[0].url, `${DEFAULT_CDN_BASE_URL}/daibanchou/files/cn-patch/daibanchou-cn-v1.00.zip`);
 
     const modDescriptor = await installOnlineZipModOverlay({
       gameRecordId: 'online:rance10',

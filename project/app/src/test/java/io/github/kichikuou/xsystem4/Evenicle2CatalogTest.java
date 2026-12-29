@@ -484,6 +484,28 @@ public class Evenicle2CatalogTest {
         assertTrue(e1.isCnPatch());
         assertEquals(OnlineInstaller.EVENICLE_CDN_URL, e1.getOverlayCdnBaseUrl());
         assertEquals("files/cn-patch/index.json", e1.getOverlayCatalogRelPath());
+
+        GameDescriptor daibanchou = GameCatalog.INSTANCE.descriptorForWithResolver(
+                GameCatalog.ID_DAIBANCHOU,
+                null,
+                resId -> "res:" + resId
+        );
+        assertTrue(daibanchou.getSupportsOnlineMod());
+        assertTrue(daibanchou.isCnPatch());
+        assertFalse(daibanchou.getSupportsUncensoredPatch());
+        assertEquals(OnlineInstaller.DAIBANCHOU_CDN_URL, daibanchou.getOverlayCdnBaseUrl());
+        assertEquals(OnlineInstaller.DAIBANCHOU_CDN_URL, daibanchou.getEffectiveOverlayCdnUrl());
+        assertEquals("files/cn-patch/index.json", daibanchou.getOverlayCatalogRelPath());
+        assertEquals(InstalledModInfo.KIND_CN_PATCH, daibanchou.getOverlayKind());
+
+        GameDescriptor daibanchouGaiden = GameCatalog.INSTANCE.descriptorForWithResolver(
+                GameCatalog.ID_DAIBANCHOUGAIDEN,
+                null,
+                resId -> "res:" + resId
+        );
+        assertFalse(daibanchouGaiden.getSupportsOnlineMod());
+        assertFalse(daibanchouGaiden.isCnPatch());
+        assertFalse(daibanchouGaiden.getSupportsUncensoredPatch());
     }
 
     @Test
