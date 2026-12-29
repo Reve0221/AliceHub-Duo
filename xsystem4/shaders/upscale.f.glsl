@@ -366,7 +366,11 @@ void main()
     vec2 texel = tex_coord * vec2(size);
     vec2 pixel_center = floor(texel) + 0.5;
     vec2 frac = fract(texel) - 0.5;
+#ifdef ALICEHUB_VITA
+    vec2 fw = vec2(1.0);
+#else
     vec2 fw = max(fwidth(texel), vec2(0.0001));
+#endif
     float width_scale = mix(0.65, 2.55, clamp(u_softness, 0.0, 1.0));
     vec2 sharp_frac = clamp(frac / (fw * width_scale), -0.5, 0.5);
     vec2 uv = (pixel_center + sharp_frac) / vec2(size);

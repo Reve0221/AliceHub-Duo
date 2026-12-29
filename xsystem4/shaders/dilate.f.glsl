@@ -32,6 +32,23 @@ void main() {
 
 	float a_out = 0.0;
 
+#ifdef ALICEHUB_VITA
+	for (int x = -4; x <= 4; x++) {
+		if (x < -cutoff || x > cutoff)
+			continue;
+		for (int y = -4; y <= 4; y++) {
+			if (y < -cutoff || y > cutoff)
+				continue;
+			float d = distance(vec2(x, y), vec2(0.0, 0.0));
+			if (d > max_dist)
+				continue;
+			float a = texture(tex, tex_coord + vec2(x, y) / tex_size).r;
+			if (d > float(size))
+				a *= edge_weight;
+			a_out += a;
+		}
+	}
+#else
 	for (int x = -cutoff; x <= cutoff; x++) {
 		for (int y = -cutoff; y <= cutoff; y++) {
 			float d = distance(vec2(x, y), vec2(0, 0));
@@ -43,6 +60,7 @@ void main() {
 			a_out += a;
 		}
 	}
+#endif
 
 	if (a_out < color.a)
 		discard;

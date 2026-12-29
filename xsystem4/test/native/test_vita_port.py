@@ -2644,6 +2644,98 @@ int main(int argc, char **argv)
             res = subprocess.run([str(exe), str(work)], capture_output=True, text=True, check=True)
             self.assertIn("VITA_MODS_CATALOG_64BIT_STAT_OK", res.stdout)
 
+    def test_vita_xsystem4_freeze_and_vitagl_hardening_contracts(self) -> None:
+        """Verify all PS Vita xsystem4 freeze/hang root-cause fixes across vitaGL and engine."""
+        build_vitagl = (VITA_DIR / "build-vitagl.sh").read_text(encoding="utf-8")
+        build_vpk = (VITA_DIR / "build-vpk.sh").read_text(encoding="utf-8")
+        vita_cmake = (VITA_DIR / "CMakeLists.txt").read_text(encoding="utf-8")
+        build_yml = BUILD_YML.read_text(encoding="utf-8")
+        vita_glsl = VITA_GLSL_C.read_text(encoding="utf-8")
+        platform_vita = PLATFORM_VITA_C.read_text(encoding="utf-8")
+        video_c = (REPO_ROOT / "xsystem4/src/video.c").read_text(encoding="utf-8")
+        draw_c = DRAW_C.read_text(encoding="utf-8")
+        mixer_h = (REPO_ROOT / "xsystem4/include/mixer.h").read_text(encoding="utf-8")
+        audio_mixer_c = (REPO_ROOT / "xsystem4/src/audio_mixer.c").read_text(encoding="utf-8")
+        parts_c = (REPO_ROOT / "xsystem4/src/parts/parts.c").read_text(encoding="utf-8")
+        renderer_c = (REPO_ROOT / "xsystem4/src/3d/renderer.c").read_text(encoding="utf-8")
+        vm_c = (REPO_ROOT / "xsystem4/src/vm.c").read_text(encoding="utf-8")
+        vmdialog_c = (REPO_ROOT / "xsystem4/src/hll/vmDialog.c").read_text(encoding="utf-8")
+        dilate_fs = (SHADERS_DIR / "dilate.f.glsl").read_text(encoding="utf-8")
+        upscale_fs = (SHADERS_DIR / "upscale.f.glsl").read_text(encoding="utf-8")
+        blur_cf = (SHADERS_DIR / "effects/blur_crossfade.f.glsl").read_text(encoding="utf-8")
+        blur_fo = (SHADERS_DIR / "effects/blur_fadeout.f.glsl").read_text(encoding="utf-8")
+
+        # 1. Hardened vitaGL build script, flags, and safety patches
+        self.assertTrue(os.access(VITA_DIR / "build-vitagl.sh", os.X_OK), "build-vitagl.sh must be executable")
+        vitagl_make_block = build_vitagl.split('make -C "${WORK_DIR}"', 1)[1].split("cp -f", 1)[0]
+        for flag in (
+            "HAVE_GC_ON_FINISH=1",
+            "SINGLE_THREADED_GC=1",
+            "DEPTH_STENCIL_HACK=1",
+            "HAVE_SHADER_CACHE=1",
+            "NO_SPLASHSCREEN=1",
+        ):
+            self.assertIn(flag, vitagl_make_block)
+        self.assertNotIn("NO_DEBUG=1", vitagl_make_block)
+        self.assertNotIn("SHARED_RENDERTARGETS=2", vitagl_make_block)
+        self.assertIn("vgl_mark_rt_as_dirty_safe", build_vitagl)
+        self.assertIn("vgl_mark_as_dirty_safe", build_vitagl)
+        self.assertIn("drain_garbage_collector", build_vitagl)
+        self.assertIn("GL_LUMINANCE", build_vitagl)
+        self.assertIn("build-vitagl.sh", build_vpk)
+        self.assertIn("VITA_VITAGL_PREFIX", build_vpk)
+        self.assertIn("vgl_mark_as_dirty_safe", build_vpk)
+        self.assertIn("vglSetShaderCachePath", build_vpk)
+        self.assertIn("-Wl,--wrap=vglInitExtended", vita_cmake)
+        self.assertIn("VITA_VITAGL_PREFIX", vita_cmake)
+        self.assertIn("pkgcfg_lib_SDL_vitaGL", vita_cmake)
+        self.assertIn("psvita-vitagl-", build_yml)
+
+        # 2. 48 MiB GPU ram_threshold wrap + accurate ur0 libshacccg.suprx detection + shader cache toggle
+        self.assertIn("__wrap_vglInitExtended", vita_glsl)
+        self.assertIn("48 * 1024 * 1024", vita_glsl)
+        self.assertIn("ur0:/data/external/libshacccg.suprx", vita_glsl)
+        self.assertIn('vglSetShaderCachePath(shader_cache_disabled ? "-" : cache_dir)', vita_glsl)
+        self.assertIn("ur0:/data/external/libshacccg.suprx", platform_vita)
+        self.assertNotIn("ux0:data/libshacccg.suprx", platform_vita)
+
+        # 3. Video: 16-slot FBO pool, 16-slot quad VBO ring, glFinish readbacks, upscaler disable, MSAA=0, clean teardown
+        self.assertIn("VITA_OFFSCREEN_FBO_POOL_SIZE 16", video_c)
+        self.assertIn("vita_acquire_offscreen_draw_fbo", video_c)
+        self.assertIn("vita_detach_fbo_pool_tex", video_c)
+        self.assertIn("VITA_QUAD_VBO_RING_SIZE 16", video_c)
+        self.assertIn("SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);", video_c)
+        self.assertIn("defined(ALICEHUB_OHOS) || defined(__vita__)", video_c)
+        self.assertIn("defined(__SWITCH__) || defined(__vita__)", mixer_h)
+        self.assertIn("defined(__SWITCH__) || defined(__vita__)", audio_mixer_c)
+
+        # 4. Synchronous parts CG decode on Vita
+        self.assertIn("#if defined(__EMSCRIPTEN__) || defined(__vita__)", parts_c)
+
+        # 5. 3D Reign shadow-map depth texture skipped while height detector fbo/program preserved
+        shadow_init = renderer_c.split("static void init_shadow_renderer(", 1)[1].split("static void destroy_shadow_renderer(", 1)[0]
+        self.assertIn("glGenFramebuffers(1, &sr->fbo);", shadow_init)
+        self.assertIn("#ifdef __vita__", shadow_init)
+        self.assertIn("sr->texture = 0;", shadow_init)
+        shadow_render = renderer_c.split("static bool render_shadow_map(", 1)[1].split("glBindFramebuffer(", 1)[0]
+        self.assertIn("#ifdef __vita__", shadow_render)
+        self.assertIn("return false;", shadow_render)
+
+        # 6. Non-blocking dialogs on Vita (no SDL_ShowMessageBox / SDL_ShowSimpleMessageBox hangs)
+        for block_marker in ("case SYS_MSGBOX:", "case SYS_MSGBOX_OK_CANCEL:", "case SYS_ERROR:"):
+            snippet = vm_c.split(block_marker, 1)[1][:600]
+            self.assertIn("#if defined(__SWITCH__) || defined(__vita__)", snippet, block_marker)
+        self.assertIn("#if defined(__SWITCH__) || defined(__vita__)", vmdialog_c)
+        self.assertIn("switch_menu4_info_dialog", vmdialog_c)
+
+        # 7. Fixed compile-time loop bounds & fwidth guard in shaders for sceShaccCg
+        self.assertIn("for (int x = -4; x <= 4; x++)", dilate_fs)
+        self.assertIn("for (int x = -4; x <= 4; x++)", draw_c)
+        self.assertIn("for (int i = -32; i <= 32; i++)", draw_c)
+        self.assertIn("for (int step = 0; step < 25; step++)", blur_cf)
+        self.assertIn("for (int step = 0; step < 50; step++)", blur_fo)
+        self.assertIn("vec2 fw = vec2(1.0);", upscale_fs)
+
 
 if __name__ == "__main__":
     unittest.main()

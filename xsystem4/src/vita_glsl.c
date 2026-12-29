@@ -621,11 +621,29 @@ void vita_glDeleteTextures(GLsizei n, const GLuint *textures)
 	glDeleteTextures(n, textures);
 }
 
+/* Keep >= 48 MiB of kernel user RAM outside vitaGL's VGL_MEM_RAM pool so
+ * sceGxmCreateRenderTarget(driverMemBlock=-1), libshacccg.suprx, thread stacks,
+ * audio ports, and system dialogs never exhaust kernel memory (SDL2's default
+ * ram_threshold is only 12 MiB). */
+#define VITA_VGL_MIN_RAM_THRESHOLD (48 * 1024 * 1024)
+
+GLboolean __real_vglInitExtended(int legacy_pool_size, int width, int height,
+		int ram_threshold, SceGxmMultisampleMode msaa);
+
+GLboolean __wrap_vglInitExtended(int legacy_pool_size, int width, int height,
+		int ram_threshold, SceGxmMultisampleMode msaa)
+{
+	if (ram_threshold < VITA_VGL_MIN_RAM_THRESHOLD)
+		ram_threshold = VITA_VGL_MIN_RAM_THRESHOLD;
+	return __real_vglInitExtended(legacy_pool_size, width, height, ram_threshold, msaa);
+}
+
 bool vita_has_runtime_shader_compiler(void)
 {
 	SceIoStat st;
+	/* Match vitaGL's start_shader_compiler() search paths exactly. */
 	return sceIoGetstat("ur0:/data/libshacccg.suprx", &st) >= 0 ||
-	       sceIoGetstat("ux0:/data/libshacccg.suprx", &st) >= 0;
+	       sceIoGetstat("ur0:/data/external/libshacccg.suprx", &st) >= 0;
 }
 
 static bool vita_shader_cache_disabled_by_env(void)
@@ -646,14 +664,16 @@ static bool vita_shader_cache_disabled_by_env(void)
 void vita_configure_vgl_before_context(void)
 {
 	bool shader_cache_disabled = vita_shader_cache_disabled_by_env();
+	const char *cache_dir = getenv("ALICEHUB_SHADER_CACHE_DIR");
+	if (!cache_dir || !*cache_dir)
+		cache_dir = "ux0:data/shader_cache";
 	sceIoMkdir("ux0:data", 0777);
 	sceIoMkdir("ux0:data/AliceHub", 0777);
 	if (!shader_cache_disabled)
-		sceIoMkdir("ux0:data/shader_cache", 0777);
+		sceIoMkdir(cache_dir, 0777);
 	vglUseCachedMem(GL_TRUE);
 	vglSetSemanticBindingMode(VGL_MODE_POSTPONED);
-	if (!shader_cache_disabled)
-		vglSetShaderCachePath("ux0:data/shader_cache");
+	vglSetShaderCachePath(shader_cache_disabled ? "-" : cache_dir);
 }
 
 #endif /* __vita__ */

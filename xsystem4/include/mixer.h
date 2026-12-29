@@ -58,7 +58,7 @@ bool mixer_yield_on_audio_poll(void);
 #endif
 #if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 bool mixer_fini(void);
-#elif defined(__SWITCH__)
+#elif defined(__SWITCH__) || defined(__vita__)
 void mixer_switch_fini(void);
 #endif
 int mixer_get_numof(void);

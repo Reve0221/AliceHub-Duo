@@ -345,6 +345,27 @@ static GLuint offscreen_read_fbo;
 static GLuint job_rect_vao;
 static GLuint job_line_vao;
 static GLuint job_quad_vao;
+#ifdef __vita__
+#define VITA_QUAD_VBO_RING_SIZE 16
+static GLuint vita_quad_vbos[VITA_QUAD_VBO_RING_SIZE];
+static GLuint vita_quad_vaos[VITA_QUAD_VBO_RING_SIZE];
+static unsigned vita_quad_ring_idx = 0;
+
+#define VITA_OFFSCREEN_FBO_POOL_SIZE 16
+#define VITA_RT_PURGE_FINISH_THRESHOLD 12
+struct vita_offscreen_fbo_slot {
+	GLuint fbo;
+	GLuint tex;
+	int w;
+	int h;
+	uint64_t last_use;
+};
+static struct vita_offscreen_fbo_slot vita_fbo_pool[VITA_OFFSCREEN_FBO_POOL_SIZE];
+static uint64_t vita_fbo_pool_clock = 0;
+static unsigned vita_rt_purge_count = 0;
+static GLuint active_offscreen_draw_fbo = 0;
+static GLuint pinned_draw_fbo = 0;
+#endif
 #ifdef __SWITCH__
 #define SWITCH_FRAME_FENCE_SLOTS 2
 static GLsync switch_frame_fences[SWITCH_FRAME_FENCE_SLOTS];
@@ -374,6 +395,9 @@ static GLuint pinned_draw_tex;
 static bool pinned_draw_bound;
 #define PINNED_DRAW_STACK_MAX 8
 static GLuint pinned_draw_stack[PINNED_DRAW_STACK_MAX];
+#ifdef __vita__
+static GLuint pinned_draw_fbo_stack[PINNED_DRAW_STACK_MAX];
+#endif
 static int pinned_draw_depth;
 static struct texture main_surface;
 static struct texture *view = &main_surface;
@@ -545,6 +569,186 @@ static struct tracked_tex_entry *find_live_texture(GLuint handle)
 	}
 	return NULL;
 }
+
+#ifdef __vita__
+static void vita_note_rt_purge(void)
+{
+	vita_rt_purge_count++;
+	if (vita_rt_purge_count >= VITA_RT_PURGE_FINISH_THRESHOLD) {
+		glFinish();
+		vita_rt_purge_count = 0;
+	}
+}
+
+static void vita_reset_fbo_pool(bool delete_gl)
+{
+	for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+		if (delete_gl && vita_fbo_pool[i].fbo)
+			glDeleteFramebuffers(1, &vita_fbo_pool[i].fbo);
+		vita_fbo_pool[i] = (struct vita_offscreen_fbo_slot){0};
+	}
+	vita_fbo_pool_clock = 0;
+	vita_rt_purge_count = 0;
+	active_offscreen_draw_fbo = 0;
+	pinned_draw_fbo = 0;
+	memset(pinned_draw_fbo_stack, 0, sizeof(pinned_draw_fbo_stack));
+}
+
+static void vita_detach_fbo_pool_tex(GLuint tex_handle, bool has_ctx)
+{
+	if (!tex_handle)
+		return;
+	GLint prev_fb = 0;
+	bool saved_fb = false;
+	for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+		if (vita_fbo_pool[i].fbo && vita_fbo_pool[i].tex == tex_handle) {
+			if (has_ctx) {
+				if (!saved_fb) {
+					glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_fb);
+					saved_fb = true;
+				}
+				glBindFramebuffer(GL_DRAW_FRAMEBUFFER, vita_fbo_pool[i].fbo);
+				glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+				vita_note_rt_purge();
+			}
+			vita_fbo_pool[i].tex = 0;
+			vita_fbo_pool[i].w = 0;
+			vita_fbo_pool[i].h = 0;
+			if (active_offscreen_draw_fbo == vita_fbo_pool[i].fbo && offscreen_draw_tex == tex_handle) {
+				active_offscreen_draw_fbo = 0;
+				offscreen_draw_tex = 0;
+			}
+		}
+	}
+	if (saved_fb)
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_fb);
+}
+
+static bool vita_fbo_is_pinned_on_stack(GLuint fbo)
+{
+	if (!fbo)
+		return false;
+	if (pinned_draw_fbo == fbo)
+		return true;
+	for (int i = 0; i < pinned_draw_depth; i++) {
+		if (pinned_draw_fbo_stack[i] == fbo)
+			return true;
+	}
+	return false;
+}
+
+static GLuint vita_acquire_offscreen_draw_fbo(GLenum bind_target, GLuint tex_handle, int w, int h)
+{
+	if (w <= 0 || h <= 0) {
+		struct tracked_tex_entry *e = find_live_texture(tex_handle);
+		if (e && e->w > 0 && e->h > 0) {
+			w = e->w;
+			h = e->h;
+		}
+	}
+	if (w <= 0 || h <= 0) {
+		glBindFramebuffer(bind_target, offscreen_draw_fbo);
+		if (active_offscreen_draw_fbo != offscreen_draw_fbo || offscreen_draw_tex != tex_handle) {
+			glFramebufferTexture2D(bind_target, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_handle, 0);
+			vita_note_rt_purge();
+		}
+		active_offscreen_draw_fbo = offscreen_draw_fbo;
+		offscreen_draw_tex = tex_handle;
+		return offscreen_draw_fbo;
+	}
+
+	for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+		struct vita_offscreen_fbo_slot *s = &vita_fbo_pool[i];
+		if (s->fbo && s->tex == tex_handle) {
+			if (s->w == w && s->h == h) {
+				s->last_use = ++vita_fbo_pool_clock;
+				glBindFramebuffer(bind_target, s->fbo);
+				active_offscreen_draw_fbo = s->fbo;
+				offscreen_draw_tex = tex_handle;
+				return s->fbo;
+			}
+			glBindFramebuffer(bind_target, s->fbo);
+			glFramebufferTexture2D(bind_target, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+			vita_note_rt_purge();
+			s->tex = 0;
+			s->w = 0;
+			s->h = 0;
+		}
+	}
+
+	int same_idx = -1;
+	uint64_t same_lru = UINT64_MAX;
+	for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+		struct vita_offscreen_fbo_slot *s = &vita_fbo_pool[i];
+		if (s->fbo && s->w == w && s->h == h && !vita_fbo_is_pinned_on_stack(s->fbo)) {
+			if (s->tex == 0) {
+				same_idx = i;
+				break;
+			}
+			if (s->last_use < same_lru) {
+				same_lru = s->last_use;
+				same_idx = i;
+			}
+		}
+	}
+	if (same_idx >= 0) {
+		struct vita_offscreen_fbo_slot *s = &vita_fbo_pool[same_idx];
+		s->tex = tex_handle;
+		s->last_use = ++vita_fbo_pool_clock;
+		glBindFramebuffer(bind_target, s->fbo);
+		glFramebufferTexture2D(bind_target, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_handle, 0);
+		active_offscreen_draw_fbo = s->fbo;
+		offscreen_draw_tex = tex_handle;
+		return s->fbo;
+	}
+
+	int pick = -1;
+	for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+		if (!vita_fbo_pool[i].fbo ||
+		    (vita_fbo_pool[i].tex == 0 && !vita_fbo_is_pinned_on_stack(vita_fbo_pool[i].fbo))) {
+			pick = i;
+			break;
+		}
+	}
+	if (pick < 0) {
+		uint64_t lru = UINT64_MAX;
+		for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+			if (!vita_fbo_is_pinned_on_stack(vita_fbo_pool[i].fbo) && vita_fbo_pool[i].last_use < lru) {
+				lru = vita_fbo_pool[i].last_use;
+				pick = i;
+			}
+		}
+		if (pick < 0) {
+			lru = UINT64_MAX;
+			for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+				if (vita_fbo_pool[i].last_use < lru) {
+					lru = vita_fbo_pool[i].last_use;
+					pick = i;
+				}
+			}
+		}
+	}
+
+	struct vita_offscreen_fbo_slot *s = &vita_fbo_pool[pick];
+	bool evicted_different_size = false;
+	if (!s->fbo) {
+		glGenFramebuffers(1, &s->fbo);
+	} else if (s->w != 0 && s->h != 0 && (s->w != w || s->h != h)) {
+		evicted_different_size = true;
+	}
+	s->tex = tex_handle;
+	s->w = w;
+	s->h = h;
+	s->last_use = ++vita_fbo_pool_clock;
+	glBindFramebuffer(bind_target, s->fbo);
+	glFramebufferTexture2D(bind_target, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_handle, 0);
+	if (evicted_different_size)
+		vita_note_rt_purge();
+	active_offscreen_draw_fbo = s->fbo;
+	offscreen_draw_tex = tex_handle;
+	return s->fbo;
+}
+#endif
 
 static void demote_reloadable_texture_on_write(GLuint handle)
 {
@@ -890,6 +1094,9 @@ static bool snapshot_texture_pixels(GLuint handle, int w, int h, GLenum internal
 	if (!rgba)
 		return false;
 	while (glGetError() != GL_NO_ERROR) {}
+#ifdef __vita__
+	glFinish();
+#endif
 	glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 	if (glGetError() != GL_NO_ERROR) {
 		while (glGetError() != GL_NO_ERROR) {}
@@ -1710,6 +1917,12 @@ static void bind_upscaler_uniforms(void)
 static enum upscaler_mode resolve_upscaler_target_mode(
 		const struct upscaler_override_cfg *ov, bool *implicit_default_out)
 {
+#ifdef __vita__
+	(void)ov;
+	if (implicit_default_out)
+		*implicit_default_out = false;
+	return UPSCALER_NONE;
+#endif
 	const char *mode = (ov && ov->active) ? ov->mode : SDL_getenv("ALICEHUB_UPSCALER");
 	bool implicit_default = false;
 	if (!mode || !*mode || !strcmp(mode, "default")) {
@@ -2121,6 +2334,9 @@ static bool probe_rgb_fbo_support(void)
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	glClearColor(64.f / 255.f, 128.f / 255.f, 192.f / 255.f, 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT);
+#ifdef __vita__
+	glFinish();
+#endif
 	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
@@ -2130,6 +2346,9 @@ static bool probe_rgb_fbo_support(void)
 		goto done;
 
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);
+#ifdef __vita__
+	glFinish();
+#endif
 	glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
 	err = glGetError();
 	if (err != GL_NO_ERROR)
@@ -2143,6 +2362,9 @@ static bool probe_rgb_fbo_support(void)
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+#ifdef __vita__
+	glFinish();
+#endif
 	glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, 4, 4, 0);
 	err = glGetError();
 	if (err != GL_NO_ERROR)
@@ -2153,6 +2375,9 @@ static bool probe_rgb_fbo_support(void)
 	if (copy_read_status != GL_FRAMEBUFFER_COMPLETE)
 		goto done;
 
+#ifdef __vita__
+	glFinish();
+#endif
 	glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, copy_px);
 	err = glGetError();
 	if (err != GL_NO_ERROR)
@@ -2252,9 +2477,19 @@ static int gl_initialize(void)
 	glGenBuffers(1, &sdl.gl.vbo);
 	glBindBuffer(GL_ARRAY_BUFFER, sdl.gl.vbo);
 	glBufferData(GL_ARRAY_BUFFER, sizeof(vertex_data), vertex_data, GL_STATIC_DRAW);
+#ifdef __vita__
+	glGenBuffers(VITA_QUAD_VBO_RING_SIZE, vita_quad_vbos);
+	for (unsigned i = 0; i < VITA_QUAD_VBO_RING_SIZE; i++) {
+		glBindBuffer(GL_ARRAY_BUFFER, vita_quad_vbos[i]);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(struct gfx_vertex) * 4, NULL, GL_DYNAMIC_DRAW);
+	}
+	vita_quad_ring_idx = 0;
+	sdl.gl.quad_vbo = vita_quad_vbos[0];
+#else
 	glGenBuffers(1, &sdl.gl.quad_vbo);
 	glBindBuffer(GL_ARRAY_BUFFER, sdl.gl.quad_vbo);
 	glBufferData(GL_ARRAY_BUFFER, sizeof(struct gfx_vertex) * 4, NULL, GL_DYNAMIC_DRAW);
+#endif
 
 	glGenBuffers(1, &sdl.gl.rect_ibo);
 	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sdl.gl.rect_ibo);
@@ -2273,7 +2508,13 @@ static int gl_initialize(void)
 
 	job_rect_vao = create_job_vao(sdl.gl.vbo, sdl.gl.rect_ibo);
 	job_line_vao = create_job_vao(sdl.gl.vbo, sdl.gl.line_ibo);
+#ifdef __vita__
+	for (unsigned i = 0; i < VITA_QUAD_VBO_RING_SIZE; i++)
+		vita_quad_vaos[i] = create_job_vao(vita_quad_vbos[i], sdl.gl.rect_ibo);
+	job_quad_vao = vita_quad_vaos[0];
+#else
 	job_quad_vao = create_job_vao(sdl.gl.quad_vbo, sdl.gl.rect_ibo);
+#endif
 
 	glGenFramebuffers(1, &offscreen_draw_fbo);
 	glGenFramebuffers(1, &offscreen_read_fbo);
@@ -2569,6 +2810,8 @@ int gfx_init(void)
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
+	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
 #elif defined(USE_GLES)
 #ifdef __EMSCRIPTEN__
 	SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
@@ -2919,7 +3162,7 @@ void gfx_fini(void)
 	android_perf_pacing_fini();
 #endif
 	bool has_ctx = (sdl.gl.context != NULL && SDL_GL_GetCurrentContext() == sdl.gl.context);
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 	mixer_switch_fini();
 #endif
 #if defined(__SWITCH__) || defined(__vita__)
@@ -2927,6 +3170,22 @@ void gfx_fini(void)
 #endif
 #ifdef __SWITCH__
 	switch_release_frame_fences(has_ctx);
+#endif
+#ifdef __vita__
+	if (has_ctx) {
+		for (unsigned i = 0; i < VITA_QUAD_VBO_RING_SIZE; i++) {
+			if (vita_quad_vaos[i])
+				glDeleteVertexArrays(1, &vita_quad_vaos[i]);
+			if (vita_quad_vbos[i])
+				glDeleteBuffers(1, &vita_quad_vbos[i]);
+		}
+	}
+	memset(vita_quad_vaos, 0, sizeof(vita_quad_vaos));
+	memset(vita_quad_vbos, 0, sizeof(vita_quad_vbos));
+	vita_quad_ring_idx = 0;
+	sdl.gl.quad_vbo = 0;
+	job_quad_vao = 0;
+	vita_reset_fbo_pool(has_ctx);
 #endif
 	if (has_ctx) {
 		if (job_rect_vao)
@@ -2996,7 +3255,7 @@ void gfx_fini(void)
 	reset_callbacks = NULL;
 	nr_reset_callbacks = 0;
 	post_reset_redraw_cb = NULL;
-#if defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS)
+#if defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS) || defined(__vita__)
 	if (sdl.gl.context) {
 		SDL_GL_DeleteContext(sdl.gl.context);
 		sdl.gl.context = NULL;
@@ -3946,6 +4205,9 @@ void gfx_swap(void)
 	pinned_draw_tex = 0;
 	pinned_draw_bound = false;
 	pinned_draw_depth = 0;
+#ifdef __vita__
+	pinned_draw_fbo = 0;
+#endif
 #ifdef ALICEHUB_IOS
 	alicehub_ios_bind_drawable(sdl.window, &sdl.viewport);
 #else
@@ -4159,6 +4421,9 @@ void gfx_swap(void)
 	switch_frame_fences[fslot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 	switch_frame_fence_slot = (fslot + 1u) % SWITCH_FRAME_FENCE_SLOTS;
 #endif
+#ifdef __vita__
+	vita_rt_purge_count = 0;
+#endif
 #ifdef __ANDROID__
 	if (trace_swap)
 		trace_resume_gl_state("swap.end");
@@ -4369,6 +4634,12 @@ bool gfx_recover_gl_if_needed(void)
 	job_rect_vao = 0;
 	job_line_vao = 0;
 	job_quad_vao = 0;
+#ifdef __vita__
+	memset(vita_quad_vaos, 0, sizeof(vita_quad_vaos));
+	memset(vita_quad_vbos, 0, sizeof(vita_quad_vbos));
+	vita_quad_ring_idx = 0;
+	vita_reset_fbo_pool(false);
+#endif
 #ifdef __SWITCH__
 	switch_release_frame_fences(false);
 #endif
@@ -4626,6 +4897,13 @@ void _gfx_render_quadrilateral(struct shader *s, struct texture *t, struct gfx_v
 		buf[i].v /= t->h;
 	}
 
+#ifdef __vita__
+	if (vita_quad_vbos[0]) {
+		vita_quad_ring_idx = (vita_quad_ring_idx + 1u) % VITA_QUAD_VBO_RING_SIZE;
+		sdl.gl.quad_vbo = vita_quad_vbos[vita_quad_ring_idx];
+		job_quad_vao = vita_quad_vaos[vita_quad_ring_idx];
+	}
+#endif
 	glBindBuffer(GL_ARRAY_BUFFER, sdl.gl.quad_vbo);
 	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(buf), buf);
 
@@ -4870,6 +5148,9 @@ void gfx_copy_main_surface(struct texture *dst)
 	GLenum fmt = gfx_rgb_texture_format();
 	init_texture(dst, main_surface.w, main_surface.h);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, main_surface_fb);
+#ifdef __vita__
+	glFinish();
+#endif
 	glCopyTexImage2D(GL_TEXTURE_2D, 0, fmt, 0, 0, main_surface.w, main_surface.h, 0);
 #if defined(USE_GLES) && !defined(__EMSCRIPTEN__) && !defined(__vita__)
 	if (!rgb_fbo_supported)
@@ -4892,8 +5173,12 @@ void gfx_delete_texture(struct texture *t)
 		bool has_ctx = true;
 #endif
 		for (int i = 0; i < pinned_draw_depth; i++) {
-			if (pinned_draw_stack[i] == t->handle)
+			if (pinned_draw_stack[i] == t->handle) {
 				pinned_draw_stack[i] = 0;
+#ifdef __vita__
+				pinned_draw_fbo_stack[i] = 0;
+#endif
+			}
 		}
 		if (pinned_draw_tex == t->handle) {
 			pinned_draw_depth = 0;
@@ -4901,9 +5186,15 @@ void gfx_delete_texture(struct texture *t)
 				gfx_end_draw_target();
 			} else {
 				pinned_draw_tex = 0;
+#ifdef __vita__
+				pinned_draw_fbo = 0;
+#endif
 				pinned_draw_bound = false;
 			}
 		}
+#ifdef __vita__
+		vita_detach_fbo_pool_tex(t->handle, has_ctx);
+#endif
 		if (offscreen_draw_tex == t->handle) {
 			if (has_ctx && offscreen_draw_fbo) {
 				GLint prev_fb = 0;
@@ -4946,13 +5237,27 @@ void gfx_delete_texture(struct texture *t)
 void gfx_begin_draw_target(Texture *t)
 {
 	gfx_remap_texture(t);
-	if (pinned_draw_depth < PINNED_DRAW_STACK_MAX)
+	if (pinned_draw_depth < PINNED_DRAW_STACK_MAX) {
+#ifdef __vita__
+		pinned_draw_fbo_stack[pinned_draw_depth] = pinned_draw_fbo;
+#endif
 		pinned_draw_stack[pinned_draw_depth++] = pinned_draw_tex;
+	}
 	if (!t || !t->handle)
 		return;
 	t->opaque = false;
 	invalidate_live_texture_alpha(t->handle);
 	demote_reloadable_texture_on_write(t->handle);
+#ifdef __vita__
+	if (pinned_draw_tex == t->handle && pinned_draw_bound &&
+	    pinned_draw_fbo && active_offscreen_draw_fbo == pinned_draw_fbo &&
+	    offscreen_draw_tex == t->handle)
+		return;
+	pinned_draw_tex = t->handle;
+	pinned_draw_fbo = vita_acquire_offscreen_draw_fbo(GL_DRAW_FRAMEBUFFER, t->handle, t->w, t->h);
+	pinned_draw_bound = true;
+	apply_draw_target_color_mask(t->handle);
+#else
 	if (pinned_draw_tex == t->handle && pinned_draw_bound && offscreen_draw_tex == t->handle)
 		return;
 	pinned_draw_tex = t->handle;
@@ -4963,12 +5268,27 @@ void gfx_begin_draw_target(Texture *t)
 	}
 	pinned_draw_bound = true;
 	apply_draw_target_color_mask(t->handle);
+#endif
 }
 
 void gfx_end_draw_target(void)
 {
 	if (pinned_draw_depth > 0) {
 		GLuint prev = pinned_draw_stack[--pinned_draw_depth];
+#ifdef __vita__
+		GLuint prev_fbo = pinned_draw_fbo_stack[pinned_draw_depth];
+		if (prev) {
+			if (pinned_draw_tex != prev || !pinned_draw_bound ||
+			    !prev_fbo || active_offscreen_draw_fbo != prev_fbo ||
+			    offscreen_draw_tex != prev) {
+				pinned_draw_tex = prev;
+				pinned_draw_fbo = vita_acquire_offscreen_draw_fbo(GL_DRAW_FRAMEBUFFER, prev, 0, 0);
+				pinned_draw_bound = true;
+				apply_draw_target_color_mask(prev);
+			}
+			return;
+		}
+#else
 		if (prev) {
 			if (pinned_draw_tex != prev || !pinned_draw_bound || offscreen_draw_tex != prev) {
 				pinned_draw_tex = prev;
@@ -4982,10 +5302,14 @@ void gfx_end_draw_target(void)
 			}
 			return;
 		}
+#endif
 	}
 	if (!pinned_draw_tex && !pinned_draw_bound)
 		return;
 	pinned_draw_tex = 0;
+#ifdef __vita__
+	pinned_draw_fbo = 0;
+#endif
 	pinned_draw_bound = false;
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, main_surface_fb);
 	glViewport(0, 0, sdl.w, sdl.h);
@@ -5019,6 +5343,25 @@ GLuint gfx_set_framebuffer(GLenum target, Texture *t, int x, int y, int w, int h
 	t->opaque = false;
 	invalidate_live_texture_alpha(t->handle);
 	demote_reloadable_texture_on_write(t->handle);
+#ifdef __vita__
+	if (target == GL_DRAW_FRAMEBUFFER && pinned_draw_bound &&
+	    pinned_draw_tex == t->handle && pinned_draw_fbo &&
+	    active_offscreen_draw_fbo == pinned_draw_fbo && offscreen_draw_tex == t->handle) {
+		glViewport(x, y, w, h);
+		apply_draw_target_color_mask(t->handle);
+		return pinned_draw_fbo;
+	}
+
+	GLuint draw_fbo = vita_acquire_offscreen_draw_fbo(target, t->handle, t->w, t->h);
+	if (target == GL_FRAMEBUFFER)
+		offscreen_read_tex = 0;
+	pinned_draw_bound = (target == GL_DRAW_FRAMEBUFFER && pinned_draw_tex != 0 && pinned_draw_tex == t->handle);
+	if (pinned_draw_bound)
+		pinned_draw_fbo = draw_fbo;
+	glViewport(x, y, w, h);
+	apply_draw_target_color_mask(t->handle);
+	return draw_fbo;
+#else
 	if (target == GL_DRAW_FRAMEBUFFER && pinned_draw_bound && pinned_draw_tex == t->handle) {
 		glViewport(x, y, w, h);
 		apply_draw_target_color_mask(t->handle);
@@ -5036,6 +5379,7 @@ GLuint gfx_set_framebuffer(GLenum target, Texture *t, int x, int y, int w, int h
 	glViewport(x, y, w, h);
 	apply_draw_target_color_mask(t->handle);
 	return offscreen_draw_fbo;
+#endif
 }
 
 void gfx_reset_framebuffer(GLenum target, GLuint fbo)
@@ -5045,6 +5389,15 @@ void gfx_reset_framebuffer(GLenum target, GLuint fbo)
 		return;
 	}
 	if (target == GL_DRAW_FRAMEBUFFER && pinned_draw_tex) {
+#ifdef __vita__
+		if (!pinned_draw_fbo || fbo != pinned_draw_fbo || !pinned_draw_bound ||
+		    active_offscreen_draw_fbo != pinned_draw_fbo || offscreen_draw_tex != pinned_draw_tex) {
+			pinned_draw_fbo = vita_acquire_offscreen_draw_fbo(GL_DRAW_FRAMEBUFFER, pinned_draw_tex, 0, 0);
+			pinned_draw_bound = true;
+		}
+		apply_draw_target_color_mask(pinned_draw_tex);
+		return;
+#else
 		if (fbo != offscreen_draw_fbo || !pinned_draw_bound || offscreen_draw_tex != pinned_draw_tex) {
 			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, offscreen_draw_fbo);
 			if (offscreen_draw_tex != pinned_draw_tex) {
@@ -5055,6 +5408,7 @@ void gfx_reset_framebuffer(GLenum target, GLuint fbo)
 		}
 		apply_draw_target_color_mask(pinned_draw_tex);
 		return;
+#endif
 	}
 	pinned_draw_bound = false;
 	glBindFramebuffer(target, main_surface_fb);
@@ -5107,6 +5461,9 @@ SDL_Color gfx_get_pixel(Texture *t, int x, int y)
 	GLuint fbo = gfx_set_framebuffer(GL_READ_FRAMEBUFFER, t, 0, 0, t->w, t->h);
 
 	uint8_t pixel[4];
+#ifdef __vita__
+	glFinish();
+#endif
 	glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
 
 	gfx_reset_framebuffer(GL_READ_FRAMEBUFFER, fbo);
@@ -5126,6 +5483,9 @@ void *gfx_get_pixels(Texture *t)
 	gfx_flush_draw_target(t);
 	GLuint fbo = gfx_set_framebuffer(GL_READ_FRAMEBUFFER, t, 0, 0, t->w, t->h);
 	void *pixels = xmalloc((size_t)t->w * t->h * 4);
+#ifdef __vita__
+	glFinish();
+#endif
 	glReadPixels(0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 	gfx_reset_framebuffer(GL_READ_FRAMEBUFFER, fbo);
 	return pixels;

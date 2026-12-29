@@ -1167,11 +1167,13 @@ void parts_cg_async_shutdown(void);
 
 static bool parts_cg_async_ensure_started(void)
 {
-#ifdef __EMSCRIPTEN__
-	// WebAssembly build runs single-threaded; decode CG synchronously.
+#if defined(__EMSCRIPTEN__) || defined(__vita__)
+	// WebAssembly runs single-threaded; on PS Vita's 3-core ARM Cortex-A9
+	// with tight RAM, decode CG synchronously to avoid worker-thread RAM
+	// spikes and scene-change polling starvation.
 	return false;
 #endif
-#if defined(__SWITCH__) || defined(__vita__)
+#ifdef __SWITCH__
 	// Dohna Dohna polls for completion during scene changes. Keep both
 	// SetPartsCGThread and loop-frame prefetch on the synchronous path
 	// so the polling VM cannot starve the single handheld decoder (#291).

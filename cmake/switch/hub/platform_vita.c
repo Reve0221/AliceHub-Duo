@@ -1533,7 +1533,7 @@ bool hub_launch_game(HubApp *app, const HubGame *game, char error[160])
     }
     if (game->engine == HUB_XSYSTEM4 &&
         sceIoGetstat("ur0:/data/libshacccg.suprx", &st) < 0 &&
-        sceIoGetstat("ux0:/data/libshacccg.suprx", &st) < 0) {
+        sceIoGetstat("ur0:/data/external/libshacccg.suprx", &st) < 0) {
         snprintf(error, 160, "%s",
                  hub_tr("缺少 ur0:data/libshacccg.suprx，请用 ShaRKBR33D 安装后再运行",
                         "ur0:data/libshacccg.suprx がありません（ShaRKBR33D で導入）",

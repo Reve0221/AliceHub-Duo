@@ -1749,7 +1749,7 @@ static void open_default_audio_device(void)
 #else
 	SDL_PauseAudioDevice(audio_device, (app_backgrounded || (!global_focus && !window_focused)) ? 1 : 0);
 #endif
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 	static bool mixer_atexit_registered = false;
 	if (!mixer_atexit_registered) {
 		atexit(mixer_switch_fini);
@@ -1882,7 +1882,7 @@ void mixer_retry_audio_device(void)
 		open_default_audio_device();
 }
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 void mixer_switch_fini(void)
 {
 	mixer_flush_state(true);

@@ -63,6 +63,21 @@ set(CGLM_SHARED OFF CACHE BOOL "" FORCE)
 set(CGLM_STATIC ON CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
+# Prefer our hardened libvitaGL.a (built with HAVE_GC_ON_FINISH, SINGLE_THREADED_GC,
+# DEPTH_STENCIL_HACK, HAVE_SHADER_CACHE, NO_SPLASHSCREEN, and error handling intact).
+# Pre-seeding pkgcfg_lib_*_vitaGL BEFORE subprojects run pkg_check_modules() ensures
+# PkgConfig::SDL / SDLMIXER / VITA_SDL2 resolve directly to our hardened archive
+# instead of VitaSDK's prebuilt /usr/local/vitasdk/arm-vita-eabi/lib/libvitaGL.a.
+set(VITA_VITAGL_PREFIX "" CACHE PATH "Prefix containing hardened lib/libvitaGL.a and include/vitaGL.h")
+set(_vita_hardened_vitagl "")
+if(VITA_VITAGL_PREFIX AND EXISTS "${VITA_VITAGL_PREFIX}/lib/libvitaGL.a")
+  set(_vita_hardened_vitagl "${VITA_VITAGL_PREFIX}/lib/libvitaGL.a")
+  message(STATUS "Using hardened PS Vita vitaGL: ${_vita_hardened_vitagl}")
+  foreach(_vgl_var IN ITEMS pkgcfg_lib_SDL_vitaGL pkgcfg_lib_SDLMIXER_vitaGL pkgcfg_lib_VITA_SDL2_vitaGL)
+    set(${_vgl_var} "${_vita_hardened_vitagl}" CACHE FILEPATH "Hardened libvitaGL.a" FORCE)
+  endforeach()
+endif()
+
 set(VITA_APP_NAME "AliceHub")
 set(VITA_TITLEID "ALHB00001")
 set(VITA_VERSION "01.00")
@@ -161,6 +176,32 @@ endforeach()
 foreach(_vita_eng xsystem4 xsystem35 system3)
   target_link_options(${_vita_eng} PRIVATE -Wl,--wrap=exit -Wl,--wrap=_exit)
 endforeach()
+
+# Wrap vglInitExtended in xsystem4 so SDL2 leaves >= 48 MiB of kernel user RAM free for
+# SceGxmRenderTarget allocations, libshacccg.suprx, threads, audio ports, and dialogs.
+target_link_options(xsystem4 PRIVATE -Wl,--wrap=vglInitExtended)
+
+if(_vita_hardened_vitagl)
+  message(STATUS "Linking xsystem4 against hardened vitaGL: ${_vita_hardened_vitagl}")
+  target_include_directories(xsystem4 BEFORE PRIVATE "${VITA_VITAGL_PREFIX}/include")
+  target_link_directories(xsystem4 BEFORE PRIVATE "${VITA_VITAGL_PREFIX}/lib")
+  foreach(_vgl_target IN ITEMS PkgConfig::SDL PkgConfig::SDLMIXER PkgConfig::VITA_SDL2)
+    if(TARGET "${_vgl_target}")
+      get_target_property(_vgl_libs "${_vgl_target}" INTERFACE_LINK_LIBRARIES)
+      if(_vgl_libs)
+        set(_vgl_patched "")
+        foreach(_item IN LISTS _vgl_libs)
+          if(_item MATCHES "(^|/)libvitaGL\\.a$" OR _item STREQUAL "vitaGL" OR _item STREQUAL "-lvitaGL")
+            list(APPEND _vgl_patched "${_vita_hardened_vitagl}")
+          else()
+            list(APPEND _vgl_patched "${_item}")
+          endif()
+        endforeach()
+        set_target_properties("${_vgl_target}" PROPERTIES INTERFACE_LINK_LIBRARIES "${_vgl_patched}")
+      endif()
+    endif()
+  endforeach()
+endif()
 
 # Convert all 4 ARM ELF executables into compressed UNSAFE Sony SELF binaries
 # (UNSAFE grants ux0: full filesystem access and sceAppMgrLoadExec for multi-SELF launches).

@@ -48,7 +48,7 @@
 #include "vm/page.h"
 #include "vm/v12.h"
 #include "xsystem4.h"
-#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__) || defined(__vita__)
 #include "hub/runtime_menu.h"
 #include "hub/runtime_menu_engines.h"
 #endif
@@ -1490,6 +1490,7 @@ static void function_return(void)
 	call_stack_ptr--;
 }
 
+#if !defined(__SWITCH__) && !defined(__vita__)
 static const SDL_MessageBoxButtonData ok_cancel_buttons[] = {
 	{ SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "OK" },
 	{ SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Cancel" },
@@ -1499,6 +1500,7 @@ static const SDL_MessageBoxButtonData stop_continue_buttons[] = {
 	{ SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Stop" },
 	{ 0, 0, "Continue" },
 };
+#endif
 
 static struct string *get_func_stack_name(int index)
 {
@@ -1552,7 +1554,7 @@ void vm_system_call(int code)
 	case SYS_MSGBOX: {
 		struct string *str = stack_peek_string(0);
 		char *utf = cjk_dialog_text_to_utf8(str->text, str->size);
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 		if (switch_menu4_info_dialog("xsystem4", utf, "OK")) {
 			input_reset_after_runtime_menu();
 			if (!switch_menu_lifecycle_pending())
@@ -1582,7 +1584,7 @@ void vm_system_call(int code)
 		int result = 0;
 		struct string *str = stack_peek_string(0);
 		char *utf = cjk_dialog_text_to_utf8(str->text, str->size);
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 		bool confirmed = false;
 		if (switch_menu4_confirm_dialog("xsystem4", utf, "OK", "Cancel", &confirmed)) {
 			result = confirmed ? 1 : 0;
@@ -1697,6 +1699,18 @@ void vm_system_call(int code)
 		struct string *str = stack_peek_string(0);
 		char *utf = cjk_dialog_text_to_utf8(str->text, str->size);
 		sys_warning("*GAME ERROR*: %s\n", utf);
+#if defined(__SWITCH__) || defined(__vita__)
+		bool stop = false;
+		if (switch_menu4_confirm_dialog("Game Error - xsystem4", utf, "Stop", "Continue", &stop)) {
+			result = stop ? 1 : 0;
+			input_reset_after_runtime_menu();
+			if (!switch_menu_lifecycle_pending())
+				gfx_swap();
+		} else {
+			WARNING("Error displaying game error overlay: %s", utf);
+			result = 0;
+		}
+#else
 		const SDL_MessageBoxData mbox = {
 			SDL_MESSAGEBOX_ERROR,
 			NULL,
@@ -1709,6 +1723,7 @@ void vm_system_call(int code)
 		if (SDL_ShowMessageBox(&mbox, &result)) {
 			WARNING("Error displaying message box");
 		}
+#endif
 		free(utf);
 		if (result == 1) {
 			// stop execution

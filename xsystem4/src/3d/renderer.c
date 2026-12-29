@@ -202,16 +202,23 @@ static void bind_bone_texture(GLuint texture)
 
 static void init_shadow_renderer(struct shadow_renderer *sr, enum RE_plugin_version version)
 {
-	GLint orig_draw_fbo = 0, orig_read_fbo = 0;
-	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &orig_draw_fbo);
-	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &orig_read_fbo);
-
 	sr->program = load_shader("shaders/reign_shadow.v.glsl", "shaders/reign_shadow.f.glsl", version);
 	sr->local_transform = glGetUniformLocation(sr->program, "local_transform");
 	sr->view_transform = glGetUniformLocation(sr->program, "view_transform");
 	sr->has_bones = glGetUniformLocation(sr->program, "has_bones");
 
 	glGenFramebuffers(1, &sr->fbo);
+#ifdef __vita__
+	// vitaGL does not support GL_DEPTH_COMPONENT16 textures or GL_DEPTH_ATTACHMENT
+	// FBOs; skip shadow-map texture creation while keeping sr->fbo and sr->program
+	// intact for RE_renderer_create_height_detector() (RGBA8 16-bit depth packing).
+	sr->texture = 0;
+	return;
+#else
+	GLint orig_draw_fbo = 0, orig_read_fbo = 0;
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &orig_draw_fbo);
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &orig_read_fbo);
+
 	glGenTextures(1, &sr->texture);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, sr->texture);
@@ -232,13 +239,20 @@ static void init_shadow_renderer(struct shadow_renderer *sr, enum RE_plugin_vers
 
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)orig_draw_fbo);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)orig_read_fbo);
+#endif
 }
 
 static void destroy_shadow_renderer(struct shadow_renderer *sr)
 {
-	glDeleteTextures(1, &sr->texture);
-	glDeleteFramebuffers(1, &sr->fbo);
-	glDeleteProgram(sr->program);
+	if (sr->texture)
+		glDeleteTextures(1, &sr->texture);
+	if (sr->fbo)
+		glDeleteFramebuffers(1, &sr->fbo);
+	if (sr->program)
+		glDeleteProgram(sr->program);
+	sr->texture = 0;
+	sr->fbo = 0;
+	sr->program = 0;
 }
 
 static void init_outline_renderer(struct outline_renderer *or, enum RE_plugin_version version)
@@ -2193,6 +2207,11 @@ static int build_shadow_cam_planes(const float cam_frustum[6][4], vec3 light_dir
 
 static bool render_shadow_map(struct RE_plugin *plugin, mat4 light_space_transform)
 {
+#ifdef __vita__
+	(void)plugin;
+	glm_mat4_identity(light_space_transform);
+	return false;
+#endif
 	bool has_shadow_frustum = calc_shadow_light_transform(plugin, light_space_transform);
 	if (!has_shadow_frustum) {
 		glm_mat4_identity(light_space_transform);

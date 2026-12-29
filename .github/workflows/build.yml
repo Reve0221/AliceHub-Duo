@@ -322,6 +322,12 @@ jobs:
         # (--ask=4) so xsystem4 can create an OpenGL context as well as link.
         run: vdpm pacman -- -S --needed --noconfirm --ask=4 --noscriptlet sdl2_vitagl
 
+      - name: Cache hardened PS Vita vitaGL
+        uses: actions/cache@v5
+        with:
+          path: build-vita/vitagl-prefix
+          key: psvita-vitagl-v1-${{ hashFiles('cmake/vita/build-vitagl.sh') }}
+
       - name: Cache PS Vita FetchContent downloads
         uses: actions/cache@v5
         with:
