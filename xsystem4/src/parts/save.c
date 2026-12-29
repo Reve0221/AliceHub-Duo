@@ -31,7 +31,7 @@
 #include "sprite.h"
 #include "../hll/iarray.h"
 
-#define CURRENT_SAVE_VERSION 41
+#define CURRENT_SAVE_VERSION 42
 #define MIN_SINGLE_PART_SAVE_VERSION 32
 
 static struct parts_context *back_scene;
@@ -1391,6 +1391,7 @@ static void save_message_window(struct iarray_writer *w, struct parts *parts, st
 	iarray_write(w, m->label.text.ruby_char_space);
 	iarray_write(w, m->ruby_line_space);
 	iarray_write(w, m->enable_word_wrap ? 1 : 0);
+	iarray_write(w, m->wrap_explicitly_set ? 1 : 0);
 	save_parts_state(w, parts, &m->key_wait);
 }
 
@@ -1437,6 +1438,7 @@ static void load_message_window(struct iarray_reader *r, struct parts *parts, in
 		m->ruby_line_space = iarray_read(r);
 	}
 	m->enable_word_wrap = version >= 41 ? !!iarray_read(r) : true;
+	m->wrap_explicitly_set = version >= 42 ? !!iarray_read(r) : !m->enable_word_wrap;
 	parts_message_window_rebuild_text(parts);
 	load_parts_state(r, parts, &m->key_wait, version, fonts);
 	// Sys43 resumes a loaded message fully visible, without its wait marker.

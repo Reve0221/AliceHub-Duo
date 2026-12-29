@@ -111,9 +111,41 @@ struct message_font_frame {
 	int line_space;
 };
 
+#if defined(__GNUC__) && defined(__ELF__)
+extern bool text_inject_is_enabled(void) __attribute__((weak));
+#endif
+
+static bool message_window_no_area_wrap(const struct parts_message_window *w)
+{
+	// Windows System 4.3 CGUIMessageWindowView (used by Evenicle 2 Rance JP/CN/fan-ENG)
+	// uses text_area only for origin alignment, never for automatic wrapping or horizontal
+	// clipping. All dialogue lines carry explicit '\n' breaks, and fan-ENG lines up to ~706px
+	// exceed text_area.w (660) while still fitting inside the ADV box. Preserve automatic
+	// wrapping when explicitly toggled, during AI translation injection, or when overflow-guarded
+	// font/letter-spacing enlargement is active.
+	if (!w || !game_evenicle2_rance || w->wrap_explicitly_set)
+		return false;
+#if ALICEHUB_HAS_TEXT_TRANSLATE
+#if defined(__GNUC__) && defined(__ELF__)
+	bool (*volatile inject_fn)(void) = text_inject_is_enabled;
+	if (inject_fn && inject_fn())
+		return false;
+#else
+	if (text_inject_is_enabled())
+		return false;
+#endif
+#endif
+	if (gfx_overflow_guard_enabled() &&
+			(parts_get_modifier_font_scale() > 100 || gfx_get_letter_spacing_pct() > 100))
+		return false;
+	return true;
+}
+
 void parts_message_window_rebuild_text(struct parts *parts)
 {
 	struct parts_message_window *w = parts->message_box;
+	bool no_area_wrap = message_window_no_area_wrap(w);
+	w->no_area_clip = no_area_wrap;
 	struct text_style base = w->label.text.ts;
 	struct text_style ruby_base = w->label.text.ruby_ts;
 	int ruby_char_space = w->label.text.ruby_char_space;
@@ -252,6 +284,7 @@ void parts_message_window_rebuild_text(struct parts *parts)
 		cursor += time;
 		// A zero area dimension means unbounded, as in the game's PACTs.
 		just_wrapped = (w->text_area.w > 0)
+			&& !no_area_wrap
 			&& parts_text_wrap_last_char(t, w->text_area.w, w->enable_word_wrap, cur_pos);
 	}
 	free(display_text);
@@ -581,9 +614,10 @@ int PE_GetMessageWindowRubyLineSpace(int no) { return window(no)->ruby_line_spac
 void PE_SetEnableMessageWindowTextWrapping(int no, bool enable)
 {
 	struct parts_message_window *w = window(no);
-	if (w->enable_word_wrap == enable)
-		return;
+	bool changed = (!w->wrap_explicitly_set) || (w->enable_word_wrap != enable);
+	w->wrap_explicitly_set = true;
 	w->enable_word_wrap = enable;
-	parts_message_window_rebuild_text(parts_get(no));
+	if (changed)
+		parts_message_window_rebuild_text(parts_get(no));
 }
 bool PE_IsEnableMessageWindowTextWrapping(int no) { return window(no)->enable_word_wrap; }

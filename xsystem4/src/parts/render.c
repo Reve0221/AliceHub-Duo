@@ -2179,7 +2179,7 @@ static void parts_render_text(struct parts *parts, struct parts_text *t,
 					}
 					a.x += parts->states[0].common.origin_offset.x;
 					a.y += parts->states[0].common.origin_offset.y;
-					if (a.w > 0) {
+					if (a.w > 0 && !message->no_area_clip) {
 						int ax0 = a.x - ch->pad.x;
 						int ax1 = a.x + a.w + ch->pad.x;
 						r.x = max(0, ax0 - draw_x);

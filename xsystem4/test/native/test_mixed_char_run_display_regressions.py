@@ -294,6 +294,7 @@ struct config config = {
 struct ain *ain = NULL;
 struct sdl_private sdl = {0};
 bool game_evenicle_rance_cn = false;
+bool game_evenicle2_rance = false;
 bool game_rance03_mg = false;
 bool game_okusama = false;
 bool parts_v2 = false;

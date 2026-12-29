@@ -17,6 +17,8 @@
 #ifndef SYSTEM4_PARTS_INTERNAL_H
 #define SYSTEM4_PARTS_INTERNAL_H
 
+#include <limits.h>
+#include <math.h>
 #include <cglm/types.h>
 #include "system4/flat.h"
 #include "gfx/gfx.h"
@@ -646,6 +648,8 @@ struct parts_scrollbar {
 struct parts_message_window {
 	bool active, fixed, key_show;
 	bool enable_word_wrap;
+	bool wrap_explicitly_set;
+	bool no_area_clip;
 	bool use_read_color;
 	SDL_Color read_color;
 	int inactive_color[3], text_origin, text_speed, flat_wait_frame;
@@ -882,12 +886,42 @@ static inline void parts_mark_transform_dirty(struct parts *parts)
 	parts_mark_subtree_dirty(parts);
 }
 
+static inline int parts_round_sort_coord(float v)
+{
+	if (!isfinite(v))
+		return 0;
+	if (v > (float)(INT_MAX / 2))
+		return INT_MAX / 2;
+	if (v < (float)(INT_MIN / 2))
+		return INT_MIN / 2;
+	return (int)lroundf(v);
+}
+
+static inline void parts_get_sort_pos(const struct parts *parts, int *out_y, int *out_x)
+{
+	if (!parts_v2) {
+		*out_y = 0;
+		*out_x = 0;
+		return;
+	}
+	*out_y = parts_round_sort_coord(parts->global.pos.y);
+	*out_x = parts_round_sort_coord(parts->global.pos.x);
+}
+
 static inline bool parts_list_le(const struct parts *a, const struct parts *b)
 {
 	if (a->sp.z != b->sp.z)
 		return a->sp.z < b->sp.z;
 	if (a->sp.z2 != b->sp.z2)
 		return a->sp.z2 < b->sp.z2;
+	if (a->sp.use_pos_z_tiebreak != b->sp.use_pos_z_tiebreak)
+		return !a->sp.use_pos_z_tiebreak;
+	if (a->sp.use_pos_z_tiebreak) {
+		if (a->sp.z_sort_y != b->sp.z_sort_y)
+			return a->sp.z_sort_y < b->sp.z_sort_y;
+		if (a->sp.z_sort_x != b->sp.z_sort_x)
+			return a->sp.z_sort_x < b->sp.z_sort_x;
+	}
 	return a->z_seq <= b->z_seq;
 }
 

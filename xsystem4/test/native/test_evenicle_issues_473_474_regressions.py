@@ -438,6 +438,7 @@ int main(void) {{
 
 struct config config = {0};
 bool game_evenicle_rance_cn = false;
+bool game_evenicle2_rance = false;
 bool game_rance03_mg = false;
 bool gfx_text_advance_edges = false;
 
@@ -645,6 +646,7 @@ int main(void) {
 
 struct config config = {0};
 bool game_evenicle_rance_cn = false;
+bool game_evenicle2_rance = false;
 bool game_rance03_mg = false;
 bool gfx_text_advance_edges = false;
 
@@ -873,6 +875,48 @@ int main(void) {
 
     parts_text_free(&pt);
     parts_message_window_free(&g_part);
+
+    // 10. Issue #474-C (Evenicle 2 Rance ENG): Windows System 4.3 CGUIMessageWindowView
+    //     does NOT auto-wrap or horizontally clip at text_area.w (660px) unless explicitly
+    //     enabled or overflow-guarded font enlargement is active.
+    game_evenicle2_rance = true;
+    g_part.states[0].common.w = 800;
+    g_part.states[0].common.h = 170;
+    parts_message_window_create(&g_part);
+    PE_SetMessageWindowTextArea(1, 91, 20, 660, 130);
+    // 3 explicit lines; line 0 is 70 chars (700px > 660px text_area.w) at 10px/char.
+    const char *ev2r_msg =
+        "Defying common manners, Rance was resting with extra margin in the box\n"
+        "his legs on top of the nearby table while\n"
+        "reading a porn mag.";
+    struct string *s_ev2r = make_string(ev2r_msg, strlen(ev2r_msg));
+    set_string(&g_part.message_box->text, s_ev2r);
+    parts_message_window_rebuild_text(&g_part);
+    mt = &g_part.message_box->label.text;
+    assert(mt->nr_lines == 3);
+    assert(g_part.message_box->no_area_clip == true);
+    assert_line(mt, 0, "Defying common manners, Rance was resting with extra margin in the box");
+    assert_line(mt, 1, "his legs on top of the nearby table while");
+    assert_line(mt, 2, "reading a porn mag.");
+
+    // Enlarged modifier font scale (>100% with overflow guard) re-enables wrapping.
+    parts_set_modifier_font_scale(120);
+    parts_message_window_rebuild_text(&g_part);
+    assert(mt->nr_lines > 3);
+    assert(g_part.message_box->no_area_clip == false);
+    parts_set_modifier_font_scale(100);
+    parts_message_window_rebuild_text(&g_part);
+    assert(mt->nr_lines == 3);
+    assert(g_part.message_box->no_area_clip == true);
+
+    // Explicit PE_SetEnableMessageWindowTextWrapping(1, true) re-enables wrapping & clipping.
+    PE_SetEnableMessageWindowTextWrapping(1, true);
+    assert(mt->nr_lines > 3);
+    assert(g_part.message_box->no_area_clip == false);
+    free_string(s_ev2r);
+    parts_message_window_free(&g_part);
+    game_evenicle2_rance = false;
+
     puts("PASS_WORD_WRAP");
     return 0;
 }
@@ -1627,6 +1671,346 @@ int main(int argc, char **argv) {
                 [tmpdir],
             )
             self.assertEqual(out.strip(), "PASS_S3DE_BATTLE_AND_CAMPFIRE_FX")
+
+    def test_7_parts_v2_equal_z_yx_draw_order_skill_description(self):
+        """Issue #474-B: PartsEngine v2 sorts equal-Z parts by (GlobalZ, round(y), round(x))
+        matching Windows CGUIController so Evenicle 2 skill descriptions (y=612) draw
+        in front of the semi-opaque frame panel (y=148) created later at the same Z."""
+        harness = r"""
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "system4.h"
+#include "xsystem4.h"
+#include "scene.h"
+#include "parts/parts_internal.h"
+
+struct config config = { .view_width = 1280, .view_height = 720 };
+
+void gfx_clear(void) {}
+void gfx_render_texture(Texture *t, Rectangle *r) { (void)t; (void)r; }
+bool gfx_remap_texture(Texture *t) { (void)t; return false; }
+void gfx_delete_texture(Texture *t) { memset(t, 0, sizeof(*t)); }
+void gfx_init_texture_with_cg(Texture *t, struct cg *cg) { (void)t; (void)cg; }
+void gfx_init_texture_rgb(Texture *t, int w, int h, SDL_Color c) { (void)t;(void)w;(void)h;(void)c; }
+void gfx_copy(Texture *d, int dx, int dy, Texture *s, int sx, int sy, int w, int h) { (void)d;(void)dx;(void)dy;(void)s;(void)sx;(void)sy;(void)w;(void)h; }
+void gfx_set_clear_color(int r, int g, int b, int a) { (void)r;(void)g;(void)b;(void)a; }
+void gfx_register_reset_callback(gfx_reset_callback cb, void *user) { (void)cb; (void)user; }
+void gfx_register_post_reset_redraw(gfx_post_reset_redraw_fn fn) { (void)fn; }
+void gfx_texture_set_backup_priority(struct texture *t, enum gfx_texture_backup_priority p) { (void)t; (void)p; }
+const struct cg *sprite_cg_cache_load_by_id(int id, bool *owned) { (void)id; if (owned) *owned = false; return NULL; }
+void cg_free(struct cg *cg) { (void)cg; }
+void sprite_call_plugins(void) {}
+void parts_sprite_render(struct sprite *sp) { (void)sp; }
+void parts_background_render(struct sprite *sp) { (void)sp; }
+bool parts_sprite_is_fullscreen_opaque(struct sprite *sp) { (void)sp; return false; }
+void parts_render_pass_begin(void) {}
+void parts_render_pass_end(void) {}
+cJSON *cJSON_CreateArray(void) { return NULL; }
+cJSON *cJSON_CreateObject(void) { return NULL; }
+cJSON *cJSON_AddNumberToObject(cJSON *o, const char *n, double v) { (void)o;(void)n;(void)v; return NULL; }
+cJSON *cJSON_AddBoolToObject(cJSON *o, const char *n, int v) { (void)o;(void)n;(void)v; return NULL; }
+void cJSON_AddItemToArray(cJSON *a, cJSON *i) { (void)a;(void)i; }
+char *cJSON_Print(const cJSON *i) { (void)i; return strdup("[]"); }
+void cJSON_Delete(cJSON *i) { (void)i; }
+
+#include "scene.c"
+
+static int g_order[16];
+static int g_order_n = 0;
+
+static void record_render(struct sprite *sp) {
+    g_order[g_order_n++] = sp->id;
+}
+
+static void assert_render_order(const int *expected, int n) {
+    g_order_n = 0;
+    scene_render();
+    assert(g_order_n == n);
+    for (int i = 0; i < n; i++)
+        assert(g_order[i] == expected[i]);
+}
+
+int main(void) {
+    // 1. Reproduce Evenicle 2 T_SkillSetting@Create:
+    //    m_ptSetumei (id=1) created FIRST at (103, 612, z=11),
+    //    m_ptFrame   (id=2) created SECOND at (27, 148, z=11).
+    struct parts p_desc = {0}, p_frame = {0}, p_right = {0};
+    p_desc.no = 1;
+    p_desc.sp.id = 1;
+    p_desc.sp.z = 0;
+    p_desc.sp.z2 = 11;
+    p_desc.sp.use_pos_z_tiebreak = true;
+    p_desc.sp.z_sort_y = 612;
+    p_desc.sp.z_sort_x = 103;
+    p_desc.sp.render = record_render;
+    p_desc.z_seq = 1;
+    p_desc.sp.z_seq = 1;
+
+    p_frame.no = 2;
+    p_frame.sp.id = 2;
+    p_frame.sp.z = 0;
+    p_frame.sp.z2 = 11;
+    p_frame.sp.use_pos_z_tiebreak = true;
+    p_frame.sp.z_sort_y = 148;
+    p_frame.sp.z_sort_x = 27;
+    p_frame.sp.render = record_render;
+    p_frame.z_seq = 2;
+    p_frame.sp.z_seq = 2;
+
+    // Equal Y tiebreak sorts by ascending X (x=27 < x=300).
+    p_right.no = 3;
+    p_right.sp.id = 3;
+    p_right.sp.z = 0;
+    p_right.sp.z2 = 11;
+    p_right.sp.use_pos_z_tiebreak = true;
+    p_right.sp.z_sort_y = 148;
+    p_right.sp.z_sort_x = 300;
+    p_right.sp.render = record_render;
+    p_right.z_seq = 3;
+    p_right.sp.z_seq = 3;
+
+    scene_register_sprite(&p_desc.sp);
+    scene_register_sprite(&p_right.sp);
+    scene_register_sprite(&p_frame.sp);
+
+    // Must draw p_frame (y=148,x=27), then p_right (y=148,x=300), then p_desc (y=612,x=103)!
+    int exp1[3] = { 2, 3, 1 };
+    assert_render_order(exp1, 3);
+
+    // Verify parts_list_ensure_sorted matches scene_render order identically!
+    struct parts_context ctx = {
+        .list = TAILQ_HEAD_INITIALIZER(ctx.list),
+        .z_dirty = true,
+    };
+    TAILQ_INSERT_TAIL(&ctx.list, &p_desc, parts_list_entry);
+    TAILQ_INSERT_TAIL(&ctx.list, &p_right, parts_list_entry);
+    TAILQ_INSERT_TAIL(&ctx.list, &p_frame, parts_list_entry);
+    parts_list_ensure_sorted(&ctx);
+    struct parts *cur = TAILQ_FIRST(&ctx.list);
+    assert(cur == &p_frame);
+    cur = TAILQ_NEXT(cur, parts_list_entry);
+    assert(cur == &p_right);
+    cur = TAILQ_NEXT(cur, parts_list_entry);
+    assert(cur == &p_desc);
+
+    // 2. Moving p_desc above p_frame (y=50) resorts dynamically via scene_set_sprite_z2!
+    p_desc.sp.z_sort_y = 50;
+    scene_set_sprite_z2(&p_desc.sp, 0, 11);
+    int exp2[3] = { 1, 2, 3 };
+    assert_render_order(exp2, 3);
+
+    // 3. Moving p_frame to exact same (y=50, x=103) preserves z_seq order (1 before 2).
+    p_frame.sp.z_sort_y = 50;
+    p_frame.sp.z_sort_x = 103;
+    scene_set_sprite_z2(&p_frame.sp, 0, 11);
+    int exp3[3] = { 1, 2, 3 };
+    assert_render_order(exp3, 3);
+
+    // 3b. Even after moving p_desc past p_frame (y=300) and then back onto p_frame's exact
+    //     coordinates (y=50, x=103), scene_render MUST still tie-break by z_seq (1 before 2)
+    //     so scene draw order never diverges from parts_list_ensure_sorted()!
+    p_desc.sp.z_sort_y = 300;
+    scene_set_sprite_z2(&p_desc.sp, 0, 11);
+    int exp3b[3] = { 2, 3, 1 };
+    assert_render_order(exp3b, 3);
+    p_desc.sp.z_sort_y = 50;
+    scene_set_sprite_z2(&p_desc.sp, 0, 11);
+    assert_render_order(exp3, 3);
+    ctx.z_dirty = true;
+    parts_list_ensure_sorted(&ctx);
+    assert(TAILQ_FIRST(&ctx.list) == &p_desc);
+    assert(TAILQ_NEXT(TAILQ_FIRST(&ctx.list), parts_list_entry) == &p_frame);
+
+    scene_unregister_sprite(&p_desc.sp);
+    scene_unregister_sprite(&p_frame.sp);
+    scene_unregister_sprite(&p_right.sp);
+
+    // 4. Legacy SACT2 / PartsEngine v1 sprites (use_pos_z_tiebreak == false) keep creation/SetZ order.
+    struct sprite s1 = { .id = 10, .z = 5, .z2 = 0, .use_pos_z_tiebreak = false, .z_sort_y = 600, .render = record_render };
+    struct sprite s2 = { .id = 20, .z = 5, .z2 = 0, .use_pos_z_tiebreak = false, .z_sort_y = 100, .render = record_render };
+    scene_register_sprite(&s1);
+    scene_register_sprite(&s2);
+    int exp4[2] = { 10, 20 };
+    assert_render_order(exp4, 2);
+    scene_set_sprite_z(&s1, 5);
+    int exp5[2] = { 20, 10 };
+    assert_render_order(exp5, 2);
+    scene_unregister_sprite(&s1);
+    scene_unregister_sprite(&s2);
+
+    puts("PASS_PARTS_V2_EQUAL_Z_YX");
+    return 0;
+}
+"""
+        out = compile_and_run(
+            harness,
+            LIBSYS4_CORE,
+            ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-lm"],
+        )
+        self.assertEqual(out.strip(), "PASS_PARTS_V2_EQUAL_Z_YX")
+
+    def test_8_s3de_polygon_emitter_ignores_emitter_blend_type(self):
+        """Issue #474-A: SealEngine 2 polygon emitters (kind=1) must ignore emitter
+        blend_type (default 1 = additive, used only for billboards) and use each
+        mesh's own material/MESH_BLEND_ADDITIVE flag so Event (!) and Chest markers
+        render opaque solid bodies with additive glow overlays."""
+        src = (ROOT / "src/3d/renderer.c").read_text(encoding="utf-8")
+        # render_s3de_polygon_particles must not OR obj->blend_type into mesh is_additive.
+        fn_poly = _extract_fn_by_sig(
+            "src/3d/renderer.c",
+            "static void render_s3de_polygon_particles(",
+        )
+        self.assertNotIn("obj->blend_type", fn_poly)
+        self.assertIn("bool is_additive = (mesh->flags & MESH_BLEND_ADDITIVE) != 0;", fn_poly)
+        self.assertIn("can_mesh_use_no_discard(", fn_poly)
+        self.assertIn("is_nolighting(inst->plugin, mesh)", fn_poly)
+        self.assertIn("material->alpha_map", fn_poly)
+
+        # Skip the forward declaration of render_s3de_object_at to inspect its body.
+        def_sig = "static void render_s3de_object_at("
+        def_pos = src.index(def_sig, src.index("static void render_s3de_folder_children("))
+        brace = src.index("{", def_pos)
+        depth = 0
+        fn_obj = ""
+        for idx in range(brace, len(src)):
+            if src[idx] == "{":
+                depth += 1
+            elif src[idx] == "}":
+                depth -= 1
+                if depth == 0:
+                    fn_obj = src[def_pos:idx + 1]
+                    break
+        poly_case = fn_obj[fn_obj.index("case S3DE_OBJ_POLYGON:"):fn_obj.index("case S3DE_OBJ_SUB_EMITTER:")]
+        self.assertNotIn("blend_type", poly_case)
+
+    def test_9_message_window_wrap_explicitly_set_xpe_v42(self):
+        """XPE v42 persists wrap_explicitly_set independently of enable_word_wrap so an explicit
+        SetEnableMessageWindowTextWrapping(true) survives save/load and v41 saves stay compatible."""
+        save_fn = _extract_fn_by_sig("src/parts/save.c", "static void save_message_window(")
+        load_fn = _extract_fn_by_sig("src/parts/save.c", "static void load_message_window(")
+        save_src = (ROOT / "src/parts/save.c").read_text(encoding="utf-8")
+        self.assertIn("#define CURRENT_SAVE_VERSION 42", save_src)
+
+        harness = (
+            r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "system4.h"
+#include "system4/string.h"
+#include "parts/parts_internal.h"
+#include "vm/page.h"
+#include "iarray.h"
+
+struct numeral_font_map { int source; int target; };
+static int g_rebuild_calls = 0;
+static bool g_rebuild_seen_wrap = false;
+static bool g_rebuild_seen_explicit = false;
+
+void parts_state_reset(struct parts_state *s, enum parts_type type) { memset(s, 0, sizeof(*s)); s->type = type; }
+void parts_message_window_rebuild_text(struct parts *parts) {
+    g_rebuild_calls++;
+    g_rebuild_seen_wrap = parts->message_box->enable_word_wrap;
+    g_rebuild_seen_explicit = parts->message_box->wrap_explicitly_set;
+}
+static void save_parts_state(struct iarray_writer *w, struct parts *p, struct parts_state *s) { (void)p;(void)s; iarray_write(w, 0); }
+static void load_parts_state(struct iarray_reader *r, struct parts *p, struct parts_state *s, int v, const struct numeral_font_map *f) { (void)p;(void)s;(void)v;(void)f; (void)iarray_read(r); }
+struct page *alloc_array(int rank, union vm_value *dims, enum ain_data_type dt, int st, bool init) {
+    (void)rank; (void)dt; (void)st; (void)init;
+    struct page *p = calloc(1, sizeof(*p) + (size_t)dims[0].i * sizeof(union vm_value));
+    p->type = ARRAY_PAGE;
+    p->nr_vars = dims[0].i;
+    return p;
+}
+"""
+            + save_fn
+            + "\n"
+            + load_fn
+            + r"""
+static struct parts_message_window make_mw(bool wrap, bool explicit_flag) {
+    struct parts_message_window mw = {0};
+    mw.cg_name = make_string("", 0);
+    mw.flat_name = make_string("", 0);
+    mw.text = make_string("Hello world", 11);
+    mw.function = make_string("", 0);
+    mw.key_cg_name = make_string("", 0);
+    mw.key_flat_name = make_string("", 0);
+    mw.enable_word_wrap = wrap;
+    mw.wrap_explicitly_set = explicit_flag;
+    return mw;
+}
+
+int main(void) {
+    // 1. v42 preserves (enable_word_wrap=true, wrap_explicitly_set=true)
+    struct parts p_src = {0}, p_dst = {0};
+    struct parts_message_window mw1 = make_mw(true, true);
+    struct iarray_writer w1;
+    iarray_init_writer(&w1, "XPE");
+    save_message_window(&w1, &p_src, &mw1);
+    struct page *pg1 = iarray_to_page(&w1);
+    iarray_free_writer(&w1);
+
+    struct iarray_reader r1;
+    assert(iarray_init_reader(&r1, pg1, "XPE"));
+    g_rebuild_calls = 0;
+    load_message_window(&r1, &p_dst, 42, NULL);
+    assert(!r1.error && iarray_end(&r1));
+    assert(p_dst.message_box->enable_word_wrap == true);
+    assert(p_dst.message_box->wrap_explicitly_set == true);
+    assert(g_rebuild_calls == 1 && g_rebuild_seen_wrap && g_rebuild_seen_explicit);
+
+    // 2. v42 preserves (enable_word_wrap=true, wrap_explicitly_set=false)
+    struct parts p_dst2 = {0};
+    struct parts_message_window mw2 = make_mw(true, false);
+    struct iarray_writer w2;
+    iarray_init_writer(&w2, "XPE");
+    save_message_window(&w2, &p_src, &mw2);
+    struct page *pg2 = iarray_to_page(&w2);
+    iarray_free_writer(&w2);
+
+    struct iarray_reader r2;
+    assert(iarray_init_reader(&r2, pg2, "XPE"));
+    load_message_window(&r2, &p_dst2, 42, NULL);
+    assert(!r2.error && iarray_end(&r2));
+    assert(p_dst2.message_box->enable_word_wrap == true);
+    assert(p_dst2.message_box->wrap_explicitly_set == false);
+
+    // 3. v41 save stream (without wrap_explicitly_set slot) still loads cleanly
+    struct parts p_dst3 = {0};
+    struct page *pg_v41 = calloc(1, sizeof(*pg_v41) + (size_t)(pg1->nr_vars - 1) * sizeof(union vm_value));
+    pg_v41->type = ARRAY_PAGE;
+    pg_v41->nr_vars = pg1->nr_vars - 1;
+    // Drop the second-to-last slot (wrap_explicitly_set, immediately before key_wait=0).
+    for (int i = 0; i < pg1->nr_vars - 2; i++) pg_v41->values[i] = pg1->values[i];
+    pg_v41->values[pg1->nr_vars - 2] = pg1->values[pg1->nr_vars - 1];
+    struct iarray_reader r3;
+    assert(iarray_init_reader(&r3, pg_v41, "XPE"));
+    load_message_window(&r3, &p_dst3, 41, NULL);
+    assert(!r3.error && iarray_end(&r3));
+    assert(p_dst3.message_box->enable_word_wrap == true);
+    assert(p_dst3.message_box->wrap_explicitly_set == false);
+
+    puts("PASS_MW_WRAP_EXPLICIT_V42");
+    return 0;
+}
+"""
+        )
+        out = compile_and_run(
+            harness,
+            [ROOT / "src/hll/iarray.c", *LIBSYS4_CORE],
+            [f"-I{ROOT / 'src/hll'}", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-lm"],
+        )
+        self.assertEqual(out.strip(), "PASS_MW_WRAP_EXPLICIT_V42")
 
 
 if __name__ == "__main__":

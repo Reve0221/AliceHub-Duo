@@ -31,6 +31,12 @@ struct sprite {
 	int z;
 	// The secondary Z-layer (for GoatGUIEngine)
 	int z2;
+	// Optional PartsEngine v2 equal-Z tie-break coordinates: (round(world_y), round(world_x))
+	// matching Windows CGUIController render ordering.
+	int z_sort_y;
+	int z_sort_x;
+	uint64_t z_seq;
+	bool use_pos_z_tiebreak;
 	// If a sprite does not have pixel data, it will not be added to the scene.
 	bool has_pixel;
 	bool has_alpha;

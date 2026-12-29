@@ -1728,17 +1728,13 @@ static void render_s3de_polygon_particles(struct RE_renderer *r, struct RE_insta
 	if (!model || !st->particles || obj->particle_count <= 0)
 		return;
 
-	bool obj_additive = obj->blend_type == S3DE_BLEND_ADDITIVE;
-	if (phase == DRAW_OPAQUE && (st->emitter_alpha < 1.0f || obj_additive))
+	// SealEngine 2 only applies emitter blend_type to billboard emitters;
+	// polygon emitters use each mesh's own material/blend flags (e.g. solid
+	// body meshes + separate MESH_BLEND_ADDITIVE glow overlays).
+	if (phase == DRAW_OPAQUE && st->emitter_alpha < 1.0f)
 		return;
 
-	struct reign_program *p = re_active_prog(r);
-	struct re_program_uniform_cache *uc = re_active_ucache(r);
-
-	re_set_u1i(r, p->diffuse_type, RE_U_DIFFUSE_TYPE, &uc->diffuse_type,
-		lighting_disabled(inst->plugin) ? DIFFUSE_EMISSIVE : DIFFUSE_NORMAL);
-	re_set_blend(r, true);
-	re_set_depth_func(r, GL_LESS);
+	bool prog_reset[NR_REIGN_PROGRAMS] = { false, false };
 
 	bool can_cull = !obj->motion.mot && r->cam_frustum_valid && aabb_is_valid_finite(model->aabb);
 
@@ -1764,50 +1760,89 @@ static void render_s3de_polygon_particles(struct RE_renderer *r, struct RE_insta
 
 		vec3 mul_color, add_color;
 		s3de_particle_colors(obj, st, p_part, frame, mul_color, add_color);
-		re_set_u3f(r, p->instance_ambient, RE_U_INSTANCE_AMBIENT, uc->instance_ambient,
-			inst->ambient[0] + add_color[0], inst->ambient[1] + add_color[1], inst->ambient[2] + add_color[2]);
-		re_set_u3f(r, p->diffuse_mod, RE_U_DIFFUSE_MOD, uc->diffuse_mod,
-			mul_color[0], mul_color[1], mul_color[2]);
-
 		mat3 normal_transform;
 		glm_mat4_pick3(world, normal_transform);
-		re_set_u1f(r, p->alpha_mod, RE_U_ALPHA_MOD, &uc->alpha_mod, alpha);
-		if (GFX_UNIFORM_VALID(p->local_transform))
-			glUniformMatrix4fv(p->local_transform, 1, GL_FALSE, world[0]);
-		if (GFX_UNIFORM_VALID(p->normal_transform))
-			glUniformMatrix3fv(p->normal_transform, 1, GL_FALSE, normal_transform[0]);
 
 		bool bones_bound = false;
+		bool xform_uploaded[NR_REIGN_PROGRAMS] = { false, false };
 		float age = frame - p_part->begin_frame;
 		float seconds = age / (inst->fps > 0 ? inst->fps : 30.0f);
 		for (int j = 0; j < model->nr_meshes; j++) {
 			struct mesh *mesh = &model->meshes[j];
 			if (mesh->hidden || mesh->material < 0 || mesh->material >= model->nr_materials)
 				continue;
-			bool is_additive = obj_additive || (mesh->flags & MESH_BLEND_ADDITIVE) != 0;
+			bool is_additive = (mesh->flags & MESH_BLEND_ADDITIVE) != 0;
 			bool is_transparent = mesh->is_transparent || alpha < 1.0f || is_additive;
 			if (phase != (is_transparent ? DRAW_TRANSPARENT : DRAW_OPAQUE))
 				continue;
+
+			struct material *material = &model->materials[mesh->material];
+			GLuint color_tex = (material->color_maps && material->nr_color_maps > 0) ? material->color_maps[0] : 0;
+			bool can_skip_discard = can_mesh_use_no_discard(
+				mesh, material, color_tex, is_transparent, false, alpha);
+			enum reign_program_variant variant = can_skip_discard ? REIGN_PROG_NO_DISCARD : REIGN_PROG_DISCARD;
+			struct reign_program *p = re_use_program(r, variant);
+			struct re_program_uniform_cache *uc = re_active_ucache(r);
+			if (!prog_reset[variant]) {
+				reset_draw_uniforms(r, inst->plugin);
+				re_set_u1f(r, p->grayscale_rate, RE_U_GRAYSCALE_RATE, &uc->grayscale_rate, inst->grayscale_rate);
+				prog_reset[variant] = true;
+			}
+			if (!xform_uploaded[variant]) {
+				re_set_u3f(r, p->instance_ambient, RE_U_INSTANCE_AMBIENT, uc->instance_ambient,
+					inst->ambient[0] + add_color[0], inst->ambient[1] + add_color[1], inst->ambient[2] + add_color[2]);
+				re_set_u3f(r, p->diffuse_mod, RE_U_DIFFUSE_MOD, uc->diffuse_mod,
+					mul_color[0], mul_color[1], mul_color[2]);
+				re_set_u1f(r, p->alpha_mod, RE_U_ALPHA_MOD, &uc->alpha_mod, alpha);
+				if (GFX_UNIFORM_VALID(p->local_transform))
+					glUniformMatrix4fv(p->local_transform, 1, GL_FALSE, world[0]);
+				if (GFX_UNIFORM_VALID(p->normal_transform))
+					glUniformMatrix3fv(p->normal_transform, 1, GL_FALSE, normal_transform[0]);
+				xform_uploaded[variant] = true;
+			}
+
 			bool use_bones = obj->motion.mot && mesh->has_bones;
 			if (use_bones && !bones_bound) {
 				bind_particle_bones(r, obj, age);
 				bones_bound = true;
 			}
-			re_set_u1i(r, p->has_bones, RE_U_HAS_BONES, &uc->has_bones, use_bones);
+			re_set_u1i(r, p->has_bones, RE_U_HAS_BONES, &uc->has_bones, use_bones ? GL_TRUE : GL_FALSE);
 			re_set_u2f(r, p->uv_scroll, RE_U_UV_SCROLL, uc->uv_scroll,
 				mesh->uv_scroll[0] * seconds, mesh->uv_scroll[1] * seconds);
-			re_set_blend_additive(r, is_additive);
+
+			bool need_blend = is_transparent || is_additive || !can_skip_discard;
+			re_set_blend(r, need_blend);
+			if (need_blend)
+				re_set_blend_additive(r, is_additive);
+
+			bool nolighting = is_nolighting(inst->plugin, mesh);
+			re_set_u1i(r, p->nolighting, RE_U_NOLIGHTING, &uc->nolighting, nolighting ? GL_TRUE : GL_FALSE);
+			re_set_u1i(r, p->diffuse_type, RE_U_DIFFUSE_TYPE, &uc->diffuse_type,
+				nolighting ? DIFFUSE_EMISSIVE : DIFFUSE_NORMAL);
+
 			re_set_depth_mask(r, phase != DRAW_TRANSPARENT && !(mesh->flags & MESH_NO_ZWRITE));
-			struct material *material = &model->materials[mesh->material];
+			re_set_depth_func(r, GL_LESS);
 			re_set_u1i(r, p->use_vertex_color, RE_U_USE_VERTEX_COLOR, &uc->use_vertex_color, mesh->has_vertex_colors ? GL_TRUE : GL_FALSE);
 			re_set_u4f(r, p->uv_tiling, RE_U_UV_TILING, uc->uv_tiling,
 				material->uv_tiling[0], material->uv_tiling[1],
 				material->blend_uv_tiling[0], material->blend_uv_tiling[1]);
 
-			re_bind_texture(r, COLOR_TEXTURE_UNIT, (material->color_maps && material->nr_color_maps > 0) ? material->color_maps[0] : 0);
+			re_bind_texture(r, COLOR_TEXTURE_UNIT, color_tex);
+			if (material->alpha_map) {
+				re_set_u1i(r, p->alpha_mode, RE_U_ALPHA_MODE, &uc->alpha_mode,
+					is_transparent ? ALPHA_MAP_BLEND : ALPHA_MAP_TEST);
+				re_bind_texture(r, ALPHA_TEXTURE_UNIT, material->alpha_map);
+			} else {
+				re_set_u1i(r, p->alpha_mode, RE_U_ALPHA_MODE, &uc->alpha_mode,
+					is_transparent ? ALPHA_BLEND : ALPHA_TEST);
+			}
+
 			re_bind_vao(r, mesh->vao);
 			re_set_cull_face(r, !(mesh->flags & MESH_BOTH));
-			glDrawArrays(GL_TRIANGLES, 0, mesh->nr_vertices);
+			if (mesh->nr_indices)
+				glDrawElements(GL_TRIANGLES, mesh->nr_indices, GL_UNSIGNED_SHORT, NULL);
+			else
+				glDrawArrays(GL_TRIANGLES, 0, mesh->nr_vertices);
 		}
 	}
 }
@@ -1862,15 +1897,10 @@ static void render_s3de_object_at(struct RE_renderer *r, struct RE_instance *ins
 	case S3DE_OBJ_POLYGON: {
 		if (!obj->model || !st->particles || obj->particle_count <= 0)
 			break;
-		if (phase == DRAW_OPAQUE && (st->emitter_alpha < 1.0f || obj->blend_type == S3DE_BLEND_ADDITIVE))
+		if (phase == DRAW_OPAQUE && st->emitter_alpha < 1.0f)
 			break;
 		if (phase == DRAW_TRANSPARENT)
 			particle_batch_flush(r, inst->plugin);
-		struct reign_program *p = re_use_program(r, REIGN_PROG_NO_DISCARD);
-		struct re_program_uniform_cache *uc = re_active_ucache(r);
-		reset_draw_uniforms(r, inst->plugin);
-		re_set_u1f(r, p->grayscale_rate, RE_U_GRAYSCALE_RATE, &uc->grayscale_rate, inst->grayscale_rate);
-		re_set_depth_mask(r, phase != DRAW_TRANSPARENT);
 		render_s3de_polygon_particles(r, inst, obj, st, camera_rot, camera_pos, frame, phase);
 		break;
 	}

@@ -491,7 +491,12 @@ void particle_object_calc_local_transform(struct RE_instance *i, struct particle
     (void)i; (void)p; (void)pi; (void)f; glm_mat4_identity(d);
 }
 float pae_object_calc_alpha(struct pae_object *po, struct particle_instance *pi, float frame) { (void)po; (void)pi; (void)frame; return 1.0f; }
-bool s3de_particle_alpha(struct s3de_object_state *s, struct s3de_particle *p, float f, float *o) { (void)s; (void)p; (void)f; *o = 1.0f; return false; }
+static bool g_s3de_stub_active = false;
+bool s3de_particle_alpha(struct s3de_object_state *s, struct s3de_particle *p, float f, float *o) {
+    (void)p; (void)f;
+    *o = s ? s->emitter_alpha : 1.0f;
+    return g_s3de_stub_active;
+}
 void s3de_particle_colors(const struct s3de_object *obj, const struct s3de_object_state *s, const struct s3de_particle *p, float f, vec3 m, vec3 a) {
     (void)obj; (void)p; (void)f; glm_vec3_copy((float *)s->multiply_color, m); glm_vec3_copy((float *)s->additive_color, a);
 }
@@ -500,7 +505,9 @@ bool s3de_billboard_world_transform(struct RE_instance *i, struct s3de_object *o
     (void)i; (void)o; (void)s; (void)p; (void)f; (void)r; glm_mat4_identity(out); return false;
 }
 bool s3de_mesh_world_transform(struct RE_instance *i, struct s3de_object *o, struct s3de_object_state *s, struct s3de_particle *p, float f, mat3 r, vec3 c, mat4 out) {
-    (void)i; (void)o; (void)s; (void)p; (void)f; (void)r; (void)c; glm_mat4_identity(out); return false;
+    (void)o; (void)s; (void)p; (void)f; (void)r; (void)c;
+    if (i) glm_mat4_copy(i->local_transform, out); else glm_mat4_identity(out);
+    return g_s3de_stub_active;
 }
 void gfx_copy_stretch_blend_amap_alpha(struct texture *dst, int dx, int dy, int dw, int dh, struct texture *src, int sx, int sy, int sw, int sh, int a) {
     (void)dst; (void)dx; (void)dy; (void)dw; (void)dh; (void)src; (void)sx; (void)sy; (void)sw; (void)sh; (void)a;
@@ -1361,6 +1368,127 @@ static void check_gl_state_cache_dedup_bone_invalidation_and_reset(void) {
     puts("PASS_GL_STATE_CACHE_AND_RESET");
 }
 
+static void check_s3de_polygon_emitter_blend_and_opacity(void) {
+    // Issue #474-A: SealEngine 2 polygon emitters (kind=1, e.g. Evenicle 2 Event ! and
+    // Chest markers) default to emitter blend_type=S3DE_BLEND_ADDITIVE (used only for
+    // billboards), while polygon meshes use their own material/MESH_BLEND_ADDITIVE flag.
+    struct RE_plugin plugin;
+    struct sact_sprite sp;
+    init_plugin_and_sprite(&plugin, &sp, RE_SEAL_PLUGIN, 64, 64);
+
+    GLuint tex_bg = make_solid_tex(0, 0, 180, 255);
+    GLuint tex_solid = make_solid_tex(200, 40, 20, 255);
+    GLuint tex_cutout = make_solid_tex(200, 200, 0, 255);
+    GLuint tex_glow = make_solid_tex(0, 100, 0, 255);
+    struct material mat_bg = {
+        .nr_color_maps = 1, .color_maps = &tex_bg, .color_maps_opaque = true,
+        .uv_tiling = { 1, 1 }, .blend_uv_tiling = { 1, 1 },
+    };
+    struct material mats[3] = {
+        { .nr_color_maps = 1, .color_maps = &tex_solid, .color_maps_opaque = true,
+          .uv_tiling = { 1, 1 }, .blend_uv_tiling = { 1, 1 } },
+        { .nr_color_maps = 1, .color_maps = &tex_cutout, .color_maps_opaque = false, // DISCARD variant
+          .uv_tiling = { 1, 1 }, .blend_uv_tiling = { 1, 1 } },
+        { .nr_color_maps = 1, .color_maps = &tex_glow, .color_maps_opaque = true,
+          .uv_tiling = { 1, 1 }, .blend_uv_tiling = { 1, 1 } },
+    };
+
+    struct mesh bg_mesh;
+    make_xy_quad(&bg_mesh, -8, 8, -8, 8, -2.0f, MESH_NOLIGHTING, false, false, 1.0f, false);
+    struct model bg_mod = {
+        .nr_meshes = 1, .meshes = &bg_mesh, .nr_materials = 1, .materials = &mat_bg,
+        .aabb = { { -8, -8, -2.1f }, { 8, 8, -1.9f } },
+    };
+
+    // Polygon model with 4 meshes:
+    //  0: solid opaque red left strip (NO_DISCARD, no MESH_BLEND_ADDITIVE)
+    //  1: cutout yellow middle-top strip (DISCARD, forces variant switch)
+    //  2: solid opaque red middle-bottom strip (switches BACK to NO_DISCARD — tests mul_color retention!)
+    //  3: additive green glow right strip (MESH_BLEND_ADDITIVE)
+    struct mesh poly_meshes[4];
+    make_xy_quad(&poly_meshes[0], -5.0f, -1.5f, -5.0f, 5.0f, 0.0f, MESH_NOLIGHTING, false, false, 1.0f, false);
+    poly_meshes[0].material = 0;
+    make_xy_quad(&poly_meshes[1], -1.5f, 1.5f, 0.2f, 5.0f, 0.0f, MESH_NOLIGHTING, false, false, 1.0f, false);
+    poly_meshes[1].material = 1;
+    make_xy_quad(&poly_meshes[2], -1.5f, 1.5f, -5.0f, -0.2f, 0.0f, MESH_NOLIGHTING, false, false, 1.0f, false);
+    poly_meshes[2].material = 0;
+    make_xy_quad(&poly_meshes[3], 1.5f, 5.0f, -5.0f, 5.0f, 0.0f, MESH_NOLIGHTING | MESH_BLEND_ADDITIVE, true, false, 1.0f, false);
+    poly_meshes[3].material = 2;
+
+    struct model poly_mod = {
+        .nr_meshes = 4, .meshes = poly_meshes, .nr_materials = 3, .materials = mats,
+        .aabb = { { -5, -5, -0.1f }, { 5, 5, 0.1f } },
+    };
+
+    struct s3de_particle part = { .begin_frame = 0.0f, .end_frame = 100.0f };
+    struct s3de_object obj = {
+        .type = S3DE_OBJ_POLYGON,
+        .blend_type = S3DE_BLEND_ADDITIVE, // MUST be ignored for polygon emitters!
+        .particle_count = 1,
+        .model = &poly_mod,
+        .parent_folder_uid = -1,
+    };
+    struct s3de s = { .objects = &obj, .nr_objects = 1 };
+    struct s3de_object_state st = {
+        .emitter_alpha = 1.0f,
+        .multiply_color = { 0.5f, 1.0f, 1.0f }, // halves red: 200*0.5 = 100!
+        .additive_color = { 0.0f, 0.0f, 0.0f },
+        .particles = &part,
+    };
+    struct s3de_effect eff = { .s3de = &s, .objects = &st, .wav_channel = -1 };
+    struct motion mot = { .current_frame = 5.0f };
+
+    struct RE_instance i_bg, i_fx;
+    init_inst(&i_bg, &plugin, RE_ITYPE_STATIC); i_bg.model = &bg_mod;
+    init_inst(&i_fx, &plugin, RE_ITYPE_PARTICLE_EFFECT);
+    i_fx.s3de_effect = &eff;
+    i_fx.motion = &mot;
+    struct RE_instance *list[2] = { &i_bg, &i_fx };
+    plugin.instances = list;
+    plugin.nr_instances = 2;
+
+    g_s3de_stub_active = true;
+    reset_counters();
+    RE_render(&sp);
+    g_s3de_stub_active = false;
+    assert_post_render_gl_state();
+
+    uint8_t *px = gfx_get_pixels(&sp.texture);
+    // Left strip (x=14, y=32): solid body with mul_color.r=0.5 -> (100, 40, 20), ZERO blue (180) bleed-through!
+    uint8_t *lp = px + (32 * 64 + 14) * 4;
+    assert(abs((int)lp[0] - 100) <= 2 && abs((int)lp[1] - 40) <= 2 && abs((int)lp[2] - 20) <= 2);
+    // Middle-top strip (x=32, y=14): DISCARD yellow (200,200,0) with mul_color.r=0.5 -> (100, 200, 0)
+    uint8_t *mt = px + (14 * 64 + 32) * 4;
+    assert(abs((int)mt[0] - 100) <= 2 && abs((int)mt[1] - 200) <= 2 && mt[2] <= 2);
+    // Middle-bottom strip (x=32, y=50): switched back from DISCARD -> NO_DISCARD, must STILL have mul_color.r=0.5!
+    uint8_t *mb = px + (50 * 64 + 32) * 4;
+    assert(abs((int)mb[0] - 100) <= 2 && abs((int)mb[1] - 40) <= 2 && abs((int)mb[2] - 20) <= 2);
+    // Right strip (x=50, y=32): MESH_BLEND_ADDITIVE green (0,100,0) over blue (0,0,180) -> (0, 100, 180)!
+    uint8_t *rp = px + (32 * 64 + 50) * 4;
+    assert(rp[0] <= 2 && abs((int)rp[1] - 100) <= 2 && abs((int)rp[2] - 180) <= 2);
+    free(px);
+
+    // DRAW_OPAQUE runs front-to-back: 0=poly[0] (NO_DISCARD, blend OFF), 1=poly[1] (DISCARD, blend ON),
+    // 2=poly[2] (NO_DISCARD, blend OFF), 3=bg (NO_DISCARD, blend OFF);
+    // DRAW_TRANSPARENT: 4=poly[3] (MESH_BLEND_ADDITIVE, blend ON).
+    assert(g_draw_count == 5);
+    assert(g_draw_blends[0] == GL_FALSE);
+    assert(g_draw_blends[1] == GL_TRUE);
+    assert(g_draw_blends[2] == GL_FALSE);
+    assert(g_draw_blends[3] == GL_FALSE);
+    assert(g_draw_blends[4] == GL_TRUE);
+
+    for (int i = 0; i < 4; i++) free_mesh_gl(&poly_meshes[i]);
+    free_mesh_gl(&bg_mesh);
+    glDeleteTextures(1, &tex_bg);
+    glDeleteTextures(1, &tex_solid);
+    glDeleteTextures(1, &tex_cutout);
+    glDeleteTextures(1, &tex_glow);
+    gfx_delete_texture(&sp.texture);
+    RE_renderer_free(plugin.renderer);
+    puts("PASS_S3DE_POLYGON_EMITTER_BLEND_AND_OPACITY");
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     setenv("ALICEHUB_SHADER_CACHE", "1", 1);
@@ -1371,6 +1499,7 @@ int main(int argc, char **argv) {
     check_shadow_bounds_early_out();
     check_tonemap_inv_white_and_dirty_upload();
     check_gl_state_cache_dedup_bone_invalidation_and_reset();
+    check_s3de_polygon_emitter_blend_and_opacity();
     puts("PASS_ALL_WAVE4B_GLES3");
     return 0;
 }
@@ -1415,6 +1544,7 @@ int main(int argc, char **argv) {
                 "PASS_SHADOW_BOUNDS_EARLY_OUT",
                 "PASS_TONEMAP_INV_WHITE",
                 "PASS_GL_STATE_CACHE_AND_RESET",
+                "PASS_S3DE_POLYGON_EMITTER_BLEND_AND_OPACITY",
                 "PASS_ALL_WAVE4B_GLES3",
             ):
                 self.assertIn(marker, r_res.stdout)

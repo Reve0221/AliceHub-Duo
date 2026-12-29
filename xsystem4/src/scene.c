@@ -42,7 +42,20 @@ static bool sprite_list_dirty = false;
 
 static inline bool sprite_z_le(const struct sprite *a, const struct sprite *b)
 {
-	return a->z < b->z || (a->z == b->z && a->z2 <= b->z2);
+	if (a->z != b->z)
+		return a->z < b->z;
+	if (a->z2 != b->z2)
+		return a->z2 < b->z2;
+	if (a->use_pos_z_tiebreak != b->use_pos_z_tiebreak)
+		return !a->use_pos_z_tiebreak;
+	if (a->use_pos_z_tiebreak) {
+		if (a->z_sort_y != b->z_sort_y)
+			return a->z_sort_y < b->z_sort_y;
+		if (a->z_sort_x != b->z_sort_x)
+			return a->z_sort_x < b->z_sort_x;
+		return a->z_seq <= b->z_seq;
+	}
+	return true;
 }
 
 static void scene_ensure_sorted(void)
@@ -334,14 +347,22 @@ void scene_set_sprite_z2(struct sprite *sp, int z, int z2)
 {
 	if (!sp)
 		return;
+	bool keep_order_on_equal_z = sp->use_pos_z_tiebreak && (sp->z == z && sp->z2 == z2);
 	sp->z = z;
 	sp->z2 = z2;
 	if (sp->in_scene) {
-		TAILQ_REMOVE(&sprite_list, sp, entry);
-		struct sprite *tail = TAILQ_LAST(&sprite_list, listhead);
-		TAILQ_INSERT_TAIL(&sprite_list, sp, entry);
-		if (tail && !sprite_list_dirty && !sprite_z_le(tail, sp))
-			sprite_list_dirty = true;
+		if (!keep_order_on_equal_z) {
+			TAILQ_REMOVE(&sprite_list, sp, entry);
+			struct sprite *tail = TAILQ_LAST(&sprite_list, listhead);
+			TAILQ_INSERT_TAIL(&sprite_list, sp, entry);
+			if (tail && !sprite_list_dirty && !sprite_z_le(tail, sp))
+				sprite_list_dirty = true;
+		} else if (!sprite_list_dirty) {
+			struct sprite *prev = TAILQ_PREV(sp, listhead, entry);
+			struct sprite *next = TAILQ_NEXT(sp, entry);
+			if ((prev && !sprite_z_le(prev, sp)) || (next && !sprite_z_le(sp, next)))
+				sprite_list_dirty = true;
+		}
 		scene_dirty();
 	}
 }
@@ -350,11 +371,14 @@ bool scene_sprite_check_z_order(struct sprite *sp, int z, int z2)
 {
 	if (!sp || !sp->in_scene || sprite_list_dirty)
 		return false;
+	struct sprite probe = *sp;
+	probe.z = z;
+	probe.z2 = z2;
 	struct sprite *prev = TAILQ_PREV(sp, listhead, entry);
 	struct sprite *next = TAILQ_NEXT(sp, entry);
-	if (prev && !(prev->z < z || (prev->z == z && prev->z2 <= z2)))
+	if (prev && !sprite_z_le(prev, &probe))
 		return false;
-	if (next && !(z < next->z || (z == next->z && z2 <= next->z2)))
+	if (next && !sprite_z_le(&probe, next))
 		return false;
 	return true;
 }
