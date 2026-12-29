@@ -1915,14 +1915,19 @@ static void parts_apply_local_matrix(struct parts *parts, mat4 out)
 	float tx = 0.0f, ty = 0.0f;
 	if (parts->parent && parts->parent->component_type == 15) {
 		Point off = parts->parent->states[0].common.origin_offset;
+		float tx_off = (float)off.x;
+		float ty_off = (float)off.y;
 		struct parts *first = TAILQ_FIRST(&parts->parent->children);
 		if (first) {
 			// The user component inherits its size from its first child; if that child
-			// already carries its own origin_offset (e.g. Rance 10 SituationGauge with
-			// origin_mode=5 inside Gauge_0..7 with origin_mode=5), subtract its origin
-			// alignment (excluding surface_area crop compensation) on aligned axes so
-			// the shift is not applied twice while leaving origin_mode=1 containers
-			// (e.g. NumberJp2) free to preserve child alignment.
+			// protrudes into negative activity coordinates via its own origin_offset
+			// (e.g. Rance 10 SituationGauge with origin_mode=5 at pos=(0,0) inside
+			// Gauge_0..7 with origin_mode=5), cancel only the negative protrusion
+			// (child_off + first_pos < 0, excluding surface_area crop compensation) on
+			// aligned axes so the shift is not applied twice. When first is already
+			// placed at first_pos >= -child_off (e.g. origin_mode=8 at (640,720) filling
+			// [0..1280, 0..720] in a PACT activity), its top-left is at >= (0,0) and
+			// parent's origin_offset must remain intact.
 			struct parts_state *fst = first->states[0].type == PARTS_LAYOUT_BOX
 				? &first->states[0] : parts_display_state(first);
 			Point child_off = fst->common.origin_offset;
@@ -1930,13 +1935,20 @@ static void parts_apply_local_matrix(struct parts *parts, mat4 out)
 				child_off.x += fst->common.surface_area.x;
 				child_off.y += fst->common.surface_area.y;
 			}
-			if (off.x != 0)
-				off.x -= child_off.x;
-			if (off.y != 0)
-				off.y -= child_off.y;
+			SDL_FPoint first_pos = parts_local_position(first);
+			if (off.x != 0 && child_off.x < 0) {
+				float adj_x = (float)child_off.x + first_pos.x;
+				if (adj_x < 0.0f)
+					tx_off -= fmaxf(adj_x, (float)child_off.x);
+			}
+			if (off.y != 0 && child_off.y < 0) {
+				float adj_y = (float)child_off.y + first_pos.y;
+				if (adj_y < 0.0f)
+					ty_off -= fmaxf(adj_y, (float)child_off.y);
+			}
 		}
-		tx += off.x;
-		ty += off.y;
+		tx += tx_off;
+		ty += ty_off;
 	} else if (parts->parent && parts->parent->states[0].type == PARTS_LAYOUT_BOX &&
 			parts->parent->states[0].layout_box.layout_type == PARTS_LAYOUT_FREE) {
 		Point off = parts->parent->states[0].common.origin_offset;
@@ -2088,9 +2100,28 @@ void parts_set_posf(struct parts *parts, SDL_FPoint pos)
 	parts->local.pos.x = pos.x;
 	parts->local.pos.y = pos.y;
 	parts_mark_transform_dirty(parts);
+	bool dirty_parent = false;
+	if (parts->parent && parts->parent->component_type == 15 &&
+			TAILQ_FIRST(&parts->parent->children) == parts) {
+		Point poff = parts->parent->states[0].common.origin_offset;
+		if (poff.x != 0 || poff.y != 0) {
+			struct parts_state *fst = parts->states[0].type == PARTS_LAYOUT_BOX
+				? &parts->states[0] : parts_display_state(parts);
+			Point child_off = fst->common.origin_offset;
+			if (fst->common.surface_area.w || fst->common.surface_area.h) {
+				child_off.x += fst->common.surface_area.x;
+				child_off.y += fst->common.surface_area.y;
+			}
+			if ((poff.x != 0 && child_off.x < 0) || (poff.y != 0 && child_off.y < 0)) {
+				parts_mark_transform_dirty(parts->parent);
+				dirty_parent = true;
+			}
+		}
+	}
 	parts_recalculate_hitbox(parts);
 	parts_dirty(parts);
-	parts_update_global_pos(parts, parts->parent ? parts->parent->global.pos
+	struct parts *update_root = dirty_parent ? parts->parent : parts;
+	parts_update_global_pos(update_root, update_root->parent ? update_root->parent->global.pos
 			: (SDL_FPoint){root_pos.x, root_pos.y});
 }
 

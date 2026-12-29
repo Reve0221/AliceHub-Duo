@@ -220,6 +220,14 @@ void parts_message_window_rebuild_text(struct parts *parts)
 		}
 		if (*src == '\r') { src++; continue; }
 		if (*src == '\n') {
+			if (just_wrapped && t->nr_lines && t->lines[t->nr_lines - 1].nr_chars == 0) {
+				// Absorb explicit newline immediately after a trailing-space auto-wrap
+				// so pre-wrapped lines ending in " \n" do not produce phantom blank lines.
+				src++;
+				t->lines[t->nr_lines - 1].align = cur_pos;
+				just_wrapped = false;
+				continue;
+			}
 			src = parts_text_append_char(t, src);
 			if (t->nr_lines)
 				t->lines[t->nr_lines - 1].align = cur_pos;

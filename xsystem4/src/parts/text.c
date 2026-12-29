@@ -1401,6 +1401,15 @@ static void parts_text_append_bytes(struct parts_text *t, const char *original, 
 			continue;
 		}
 		if (*msgp == '\n') {
+			if (just_wrapped && t->nr_lines > 0 && t->lines[t->nr_lines - 1].nr_chars == 0) {
+				// Absorb explicit newline immediately after a trailing-space auto-wrap
+				// so pre-wrapped lines ending in " \n" do not produce phantom blank lines.
+				msgp++;
+				t->lines[t->nr_lines - 1].align = cur_pos;
+				t->lines[t->nr_lines - 1].raw_offset = base_offset + (size_t)(msgp - original);
+				just_wrapped = false;
+				continue;
+			}
 			bool had_lines = t->nr_lines > 0;
 			msgp = parts_text_append_char(t, msgp);
 			if (!had_lines && t->nr_lines > 0)
@@ -1677,7 +1686,10 @@ static void parts_text_append_fragment(struct parts *parts, struct parts_text *t
 	if (t->en_wrap_width > 0) {
 		if (!text || !text->size)
 			return;
-		if (!parts_uses_mixed_display_text()) {
+		if (!parts_uses_mixed_display_text() &&
+				!(t->nr_lines > 0 && t->lines[t->nr_lines - 1].nr_chars == 0 &&
+				(text->text[0] == '\n' || text->text[0] == '\r' ||
+				 text->text[0] == ' ' || text->text[0] == '\t'))) {
 			parts_text_append(parts, t, text);
 			return;
 		}
