@@ -854,10 +854,16 @@ void RE_instance_update_local_transform(struct RE_instance *inst)
     inst->local_transform_needs_update = false;
 }
 
+static struct mot marker_mot = { .nr_frames = 124, .nr_bones = 1 };
+
 void RE_instance_sync_bones(struct RE_instance *inst)
 {
     if (!inst || inst->type != RE_ITYPE_SKINNED || !inst->motion || !inst->bones_dirty)
         return;
+    if (inst->motion->mot == &marker_mot) {
+        test_init_identity_bones(inst->bone_transforms, 1);
+        inst->bone_transforms[0][0][3] = inst->motion->current_frame - 2.0f;
+    }
     inst->bones_dirty = false;
     inst->bone_texture_dirty = true;
 }
@@ -1530,6 +1536,30 @@ void test_3d_frustum_culling_gles3(void)
     assert(r3d_bone_upload_calls == 0);
     assert(r3d_draw_arrays_calls == 1);
     glDeleteTextures(1, &skin_inst.bone_transforms_texture);
+
+    // A polygon particle uses the clip relative to birth, wrapping at the clip end.
+    struct s3de_particle marker = { .begin_frame = 5, .end_frame = 150,
+        .fade_in_frames = 1, .start_size_scale = 1 };
+    struct s3de_object obj = { .type = S3DE_OBJ_POLYGON, .model = &skin_model, .particle_count = 1,
+        .motion = { .mot = &marker_mot, .frame_begin = 2, .frame_end = 122 } };
+    struct s3de data = { .objects = &obj, .nr_objects = 1 };
+    struct s3de_object_state st = { .particles = &marker, .emitter_alpha = 1, .multiply_color = {1, 1, 1} };
+    struct s3de_effect fx = { .s3de = &data, .objects = &st };
+    struct RE_instance icon;
+    init_test_instance(&icon, &plugin, RE_ITYPE_PARTICLE_EFFECT);
+    struct motion timeline = {0};
+    icon.motion = &timeline;
+    icon.s3de_effect = &fx;
+    one_ptr[0] = &icon;
+    const float frames[] = { 5, 15, 125 };
+    for (int i = 0; i < 3; i++) {
+        timeline.current_frame = frames[i];
+        r3d_reset_counters();
+        RE_render(&sp);
+        assert(r3d_bone_upload_calls == 1);
+        read_sprite_rgba(&sp, px64);
+        assert((px64[(32 * 64 + 32) * 4 + 1] > 128) == (i != 1));
+    }
     free_quad_mesh(&skin_mesh);
 
     // ---- 5. Shadow-map culling: above-camera caster survives, below-camera caster culled ----

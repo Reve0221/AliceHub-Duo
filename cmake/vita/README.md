@@ -26,11 +26,15 @@ Native PlayStation Vita port of **AliceHub** (`ALHB00001`), bundling the full ha
 
 ## Building from Source
 
-Using the official `vitasdk/vitasdk` Docker image:
+The default VitaSDK `sdl2` package only supports GXM. Use `sdl2_vitagl` for the full VPK. It retains GXM for the Hub and older engines and adds the OpenGL context support required by xsystem4.
+
+To build in the official `vitasdk/vitasdk` Docker image, replace SDL2 inside the disposable container.
 
 ```bash
 docker run --rm -v "$PWD:/src" -w /src vitasdk/vitasdk bash -c \
-  'apt-get update && apt-get install -y --no-install-recommends python3-pil flex bison && bash cmake/vita/build-vpk.sh'
+  'apt-get update && apt-get install -y --no-install-recommends python3-pil flex bison &&
+   vdpm pacman -- -S --needed --noconfirm --ask=4 --noscriptlet sdl2_vitagl &&
+   bash cmake/vita/build-vpk.sh'
 ```
 
 Output: `AliceHub-<short-sha>-psvita.vpk`.

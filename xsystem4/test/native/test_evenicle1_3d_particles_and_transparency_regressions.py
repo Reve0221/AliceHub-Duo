@@ -141,6 +141,7 @@ void cg_free(struct cg *c) { (void)c; }
 struct ex *ex_read(const uint8_t *d, size_t s) { (void)d; (void)s; return NULL; }
 void ex_free(struct ex *e) { (void)e; }
 struct ex_value *ex_list_get(struct ex_list *l, size_t i) { (void)l; (void)i; return NULL; }
+struct ex_tree *ex_tree_get_child(struct ex_tree *t, const char *n) { return NULL; }
 GLuint RE_load_aar_texture(struct archive *a, const char *d, const char *n, const char **e, int ne, bool *ha) {
     (void)a;(void)d;(void)n;(void)e;(void)ne;(void)ha; return 0;
 }
@@ -159,6 +160,7 @@ _Noreturn void _vm_error(const char *fmt, ...) { (void)fmt; abort(); }
 char *gamedir_path(const char *p) { return xstrdup(p); }
 struct cJSON *RE_to_json(struct sact_sprite *sp, bool verbose) { (void)sp; (void)verbose; return NULL; }
 
+struct mot *model_get_motion(struct model *m, struct archive *a, enum RE_plugin_version v, const char *n) { return NULL; }
 struct model *model_load(struct archive *a, const char *p, enum RE_plugin_version v) { (void)a;(void)p;(void)v; return NULL; }
 void model_reset_gl(struct model *m, struct archive *a, enum RE_plugin_version v) { (void)m;(void)a;(void)v; }
 void model_free(struct model *m) { (void)m; }

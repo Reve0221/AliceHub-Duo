@@ -527,7 +527,7 @@ struct function_call call_stack[4096];
 int32_t call_stack_ptr = 0;
 size_t instr_ptr = 0;
 bool dg_callbegin_pending = false;
-bool game_evenicle_rance_cn = false;
+bool game_evenicle_rance_cn = false, game_evenicle2 = false;
 bool scene_is_dirty = false;
 
 static bool stub_movie_playing = false;

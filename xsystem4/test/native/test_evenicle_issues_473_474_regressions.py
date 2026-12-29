@@ -1320,12 +1320,43 @@ int main(void) {
             _ex_leaf(_sjis("参照エミッタ"), 3, _ex_pstr(_sjis("HiddenFolder"))),
         ])
 
+        # Rance's speed lines have a box-shaped emitter and randomized lifetimes.
+        em_lines = _ex_tree(_sjis("9"), [
+            _ex_leaf(_sjis("エミッタ名"), 3, _ex_pstr(_sjis("Lines"))),
+            _ex_leaf(_sjis("種類"), 1, struct.pack("<i", 0)),
+            _ex_leaf(_sjis("個数"), 1, struct.pack("<i", 96)),
+            _ex_leaf(_sjis("生成位置タイプ"), 1, struct.pack("<i", 3)),
+            _ex_leaf(_sjis("生成範囲"), 5, _ex_float_list([3.0, 5.0, 6.0])),
+            _ex_leaf(_sjis("乱数の種"), 1, struct.pack("<i", 574509585)),
+            _ex_leaf(_sjis("寿命"), 5, _ex_range2(12.0, 8.0)),
+            _ex_leaf(_sjis("位置リスト"), 4, _ex_vec3_table([
+                (0, 1, -9.52, 2.04, 0.0),
+                (99, 1, -9.52, 2.04, 0.0),
+            ])),
+        ])
+
+        em_marker = _ex_tree(_sjis("10"), [
+            _ex_leaf(_sjis("種類"), 1, struct.pack("<i", 1)),
+            _ex_leaf(_sjis("ポリゴン"), 3, _ex_pstr(_sjis("Marker"))),
+            _ex_leaf(_sjis("モーション"), 3, _ex_pstr(_sjis("待機"))),
+            _ex_leaf(_sjis("個数"), 1, struct.pack("<i", 1)),
+            _ex_leaf(_sjis("寿命"), 5, _ex_range2(12.0, 0.0)),
+        ])
+        marker_ex = build_extf([
+            _ex_block(_sjis("モーション"), 6, _ex_tree(_sjis("モーション"), [
+                _ex_tree(_sjis("待機"), [
+                    _ex_leaf(_sjis("モーション名"), 3, _ex_pstr(_sjis("Marker_idle"))),
+                    _ex_leaf(_sjis("フレーム"), 5, _ex_float_list([2, 122])),
+                ]),
+            ])),
+        ])
+
         fx_ex = build_extf([
             _ex_block(_sjis("ループ開始フレーム"), 1, struct.pack("<i", 0)),
             _ex_block(_sjis("ループ終了フレーム"), 1, struct.pack("<i", 60)),
             _ex_block(_sjis("エミッタリスト"), 6, _ex_tree(_sjis("エミッタリスト"), [
                 em_goal, em_slash, em_folder, em_child, em_sub,
-                em_hidden_child, em_hidden_tmpl, em_sub_hidden, em_sub_folder,
+                em_hidden_child, em_hidden_tmpl, em_sub_hidden, em_sub_folder, em_lines, em_marker,
             ])),
         ])
 
@@ -1358,7 +1389,20 @@ int wav_unprepare(int id) { (void)id; return 0; }
 int wav_seek(int id, int pos) { (void)id; (void)pos; return 0; }
 void model_free(struct model *m) { (void)m; }
 void model_reset_gl(struct model *m, struct archive *a, enum RE_plugin_version v) { (void)m;(void)a;(void)v; }
-struct model *model_load(struct archive *a, const char *p, enum RE_plugin_version v) { (void)a;(void)p;(void)v; return NULL; }
+static struct model marker = { .path = "Marker", .nr_bones = 1 };
+static struct mot idle = { .nr_frames = 124 };
+static int motion_loads;
+struct model *model_load(struct archive *a, const char *p, enum RE_plugin_version v) {
+    return strstr(p, "Marker") ? &marker : NULL;
+}
+struct archive_data *RE_archive_find_txtex(struct archive *a, const char *path) {
+    return RE_get_aar_entry(a, "", path, ".txtex.ex");
+}
+struct mot *model_get_motion(struct model *m, struct archive *a, enum RE_plugin_version v, const char *name) {
+    assert(m == &marker && v == RE_SEAL_PLUGIN && !strcmp(name, "Marker_idle"));
+    motion_loads++;
+    return &idle;
+}
 void RE_instance_update_local_transform(struct RE_instance *inst) {
     glm_translate_make(inst->local_transform, inst->pos);
     glm_scale(inst->local_transform, inst->scale);
@@ -1410,7 +1454,10 @@ int main(int argc, char **argv) {
     g_dir = argv[1];
 
     struct s3de *s = s3de_load(&dummy_archive, "ParticleEffect\\fx_test");
-    assert(s && s->nr_objects == 9);
+    assert(s && s->nr_objects == 11);
+    assert(motion_loads == 1);
+    assert(s->objects[10].motion.mot == &idle);
+    assert(s->objects[10].motion.frame_begin == 2 && s->objects[10].motion.frame_end == 122);
 
     // 1. Verify parsed properties & link resolution.
     struct s3de_object *goal = &s->objects[0];
@@ -1459,6 +1506,32 @@ int main(int argc, char **argv) {
     assert(eff != NULL);
     inst.s3de_effect = eff;
     s3de_effect_update(&inst);
+
+    struct motion range = { .instance = &inst };
+    s3de_calc_frame_range(s, &range);
+    assert(feq(range.frame_end, 115.0f));
+    struct s3de_object_state *lines = &eff->objects[9];
+    assert(s->objects[9].random_seed == 574509585);
+    struct s3de_effect *replay = s3de_effect_create(s, &dummy_archive);
+    assert(glm_vec3_eqv(lines->particles[0].spawn_offset, replay->objects[9].particles[0].spawn_offset));
+    s3de_effect_free(replay);
+    const vec3 half_size = {1.5f, 2.5f, 3.0f};
+    for (int axis = 0; axis < 3; axis++) {
+        float lo = 0, hi = 0;
+        for (int i = 0; i < 96; i++) {
+            float x = lines->particles[i].spawn_offset[axis];
+            assert(fabsf(x) <= half_size[axis]);
+            lo = fminf(lo, x);
+            hi = fmaxf(hi, x);
+        }
+        assert(lo < -0.8f * half_size[axis] && hi > 0.8f * half_size[axis]);
+    }
+    // NOLOOP stops at frame_end. No streak may survive on that frame.
+    for (int i = 0; i < 96; i++) {
+        float opacity;
+        assert(!s3de_particle_alpha(lines, &lines->particles[i], range.frame_end, &opacity));
+    }
+    assert(feq(range.loop_frame_end, 60.0f));
 
     struct s3de_object_state *st = &eff->objects[1];
     struct s3de_particle *p0 = &st->particles[0];
@@ -1545,6 +1618,7 @@ int main(int argc, char **argv) {
 }
 """
         with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "Marker.txtex.ex").write_bytes(marker_ex)
             (Path(tmpdir) / "fx_test.3de").write_bytes(fx_ex)
             out = compile_and_run(
                 harness,

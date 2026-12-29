@@ -1153,19 +1153,26 @@ static struct mot *mot_load(const char *name, struct model *model, struct archiv
 	return mot;
 }
 
-struct motion *motion_load(const char *name, struct RE_instance *instance, struct archive *aar)
+struct mot *model_get_motion(struct model *model, struct archive *aar, enum RE_plugin_version version, const char *name)
 {
-	struct model *model = instance->model;
 	if (!model || !model->mot_cache)
 		return NULL;
 	struct mot *mot = ht_get(model->mot_cache, name, NULL);
 	if (!mot) {
-		enum RE_plugin_version version = instance->plugin ? instance->plugin->version : RE_REIGN_PLUGIN;
 		mot = mot_load(name, model, aar, version);
 		if (!mot)
 			return NULL;
 		ht_put(model->mot_cache, name, mot);
 	}
+	return mot;
+}
+
+struct motion *motion_load(const char *name, struct RE_instance *instance, struct archive *aar)
+{
+	enum RE_plugin_version version = instance->plugin ? instance->plugin->version : RE_REIGN_PLUGIN;
+	struct mot *mot = model_get_motion(instance->model, aar, version, name);
+	if (!mot)
+		return NULL;
 	struct motion *motion = xcalloc(1, sizeof(struct motion));
 	motion->instance = instance;
 	motion->mot = mot;

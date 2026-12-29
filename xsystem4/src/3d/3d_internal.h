@@ -363,6 +363,7 @@ struct RE_renderer {
 	struct re_frame_uniforms frame_uniforms;
 	struct re_gl_state gl_state;
 
+	GLuint particle_bone_texture;
 	GLuint billboard_particle_vao;
 	GLuint billboard_particle_attr_buffer;
 	GLuint billboard_particle_ebo;
@@ -400,6 +401,7 @@ void model_free(struct model *model);
 struct model *model_create_sphere(int r, int g, int b, int a);
 GLuint RE_load_aar_texture(struct archive *aar, const char *dir, const char *name, const char **exts, int nr_exts, bool *has_alpha_out);
 
+struct mot *model_get_motion(struct model *model, struct archive *aar, enum RE_plugin_version version, const char *name);
 struct motion *motion_load(const char *name, struct RE_instance *instance, struct archive *aar);
 void motion_free(struct motion *motion);
 
@@ -621,6 +623,7 @@ enum s3de_spawn_position_type {
 	S3DE_SPAWN_NORMAL,
 	S3DE_SPAWN_SPHERE,
 	S3DE_SPAWN_HORIZONTAL,
+	S3DE_SPAWN_BOX,
 };
 
 enum s3de_blend_type {
@@ -699,6 +702,8 @@ struct s3de_object {
 	enum s3de_move_type movement_type;
 	enum s3de_spawn_position_type spawn_position_type;
 	float spawn_distance;
+	vec3 spawn_range;
+	uint32_t random_seed;
 	int particle_count;
 	int loop_copy_count;
 
@@ -706,6 +711,8 @@ struct s3de_object {
 
 	enum s3de_blend_type blend_type;
 	char *polygon_name;
+	char *motion_name;
+	struct motion motion;  // clip template, MOT owned by the polygon model
 	char *ref_emitter_name;
 	int ref_emitter_idx;
 	enum s3de_emitter_link_type emitter_link_type;

@@ -39,12 +39,7 @@ static bool mt2002_initialized;
 
 static void mt2002_init(uint32_t seed)
 {
-	mt2002.st[0] = seed;
-	for (int i = 1; i < MT19937_STATE_SIZE; i++) {
-		uint32_t prev = mt2002.st[i - 1];
-		mt2002.st[i] = 1812433253u * (prev ^ (prev >> 30)) + (uint32_t)i;
-	}
-	mt2002.i = MT19937_STATE_SIZE;
+	mt19937_init_2002(&mt2002, seed);
 	mt2002_initialized = true;
 }
 

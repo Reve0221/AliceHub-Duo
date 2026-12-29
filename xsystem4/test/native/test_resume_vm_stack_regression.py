@@ -7,10 +7,11 @@ from test_vm_reign_regressions import extract_function
 
 
 class ResumeVmStackRegressionTest(unittest.TestCase):
-    def test_evenicle_rance_resume_bonus_skill_strings(self):
+    def test_evenicle_resume_skill_strings_and_stage_groups(self):
         names = [
             "static void repair_evenicle_rance_bonus_skill_string",
             "static void repair_evenicle_rance_resume_skills",
+            "static void repair_evenicle2_resume_groups",
             "void vm_load_image",
         ]
         functions = "\n".join(extract_function("src/resume.c", name) for name in names)
@@ -21,6 +22,7 @@ class ResumeVmStackRegressionTest(unittest.TestCase):
 #include <string.h>
 
 #include "system4/ain.h"
+#include "system4/mt19937int.h"
 #include "system4/savefile.h"
 #include "system4/string.h"
 #include "system4/utfsjis.h"
@@ -29,7 +31,7 @@ class ResumeVmStackRegressionTest(unittest.TestCase):
 #include "xsystem4.h"
 
 struct ain *ain;
-bool game_evenicle_rance_cn, dg_callbegin_pending;
+bool game_evenicle_rance_cn, game_evenicle2, dg_callbegin_pending;
 static struct vm_pointer slots[10];
 struct vm_pointer *heap = slots;
 size_t heap_size = sizeof(slots) / sizeof(slots[0]);
@@ -73,6 +75,65 @@ static void expect_string(int slot, const char *utf8, bool gbk) {
     char *bytes = utf2cjk(utf8, 0, gbk);
     assert(!strcmp(heap[slot].s->text, bytes));
     free(bytes);
+}
+
+static void test_stage_group(void) {
+    ain = ain_new(14, 0);
+    int index = ain_add_struct(ain, "stageeditor::detail::CGroupGame");
+    struct ain_type element = { .data = AIN_FLOAT };
+    struct ain_variable members[24] = {
+        [3] = { .name = "<m_randTable>", .type = { .data = AIN_ARRAY, .array_type = &element } },
+        [11] = { .name = "<CreateNum>", .type.data = AIN_INT },
+        [22] = { .name = "<RandomSeed>", .type.data = AIN_INT },
+    };
+    ain->structures[index].nr_members = 24;
+    ain->structures[index].members = members;
+    struct page *group = calloc(1, sizeof(*group) + 24 * sizeof(union vm_value));
+    struct page *table = calloc(1, sizeof(*table) + 7 * sizeof(union vm_value));
+    group->type = STRUCT_PAGE;
+    group->index = index;
+    group->nr_vars = 24;
+    group->values[3].i = 1;
+    group->values[11].i = 1;
+    group->values[22].i = 998723780;
+    table->type = ARRAY_PAGE;
+    table->index = AIN_ARRAY;
+    table->array.rank = 1;
+    table->array.element_type.data = AIN_FLOAT;
+    table->nr_vars = 7;
+    slots[0] = (struct vm_pointer){ .ref = 1, .type = VM_PAGE, .page = group };
+    slots[1] = (struct vm_pointer){ .ref = 1, .type = VM_PAGE, .page = table };
+
+    struct mt19937 legacy;
+    mt19937_init(&legacy, 998723781);
+    mt19937_genrand(&legacy);
+    for (int i = 0; i < 7; i++)
+        table->values[i].f = mt19937_genrand(&legacy) / 4294967295.0;
+    float first = table->values[0].f, last = table->values[6].f;
+    load_result = SAVEFILE_SUCCESS;
+    vm_load_image("", "");
+    assert(table->values[0].f == first); // another game
+    game_evenicle2 = true;
+    table->values[6].f = 0.25f;
+    vm_load_image("", "");
+    assert(table->values[0].f == first && table->values[6].f == 0.25f); // partial match
+    table->values[6].f = last;
+    group->values[11].i = 2;
+    vm_load_image("", "");
+    assert(table->values[0].f == first); // truncated table
+    group->values[11].i = 1;
+    vm_load_image("", "");
+    assert(table->values[0].f == (float)(2604328642u / 4294967296.0));
+    assert(table->values[2].f == (float)(4011009579u / 4294967296.0));
+    assert(table->values[6].f == (float)(3184228986u / 4294967296.0));
+    load_result = SAVEFILE_INVALID_SIGNATURE;
+    vm_load_image("", "");
+    assert(table->values[0].f == (float)(2604328642u / 4294967296.0)); // already correct
+    free(group);
+    free(table);
+    ain->structures[index].nr_members = 0;
+    ain->structures[index].members = NULL;
+    ain_free(ain);
 }
 
 int main(void) {
@@ -135,6 +196,9 @@ int main(void) {
     ain->structures[index].nr_members = 0;
     ain->structures[index].members = NULL;
     ain_free(ain);
+    memset(slots, 0, sizeof(slots));
+    game_evenicle_rance_cn = false;
+    test_stage_group();
     puts("OK");
     return 0;
 }

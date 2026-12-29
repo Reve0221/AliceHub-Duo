@@ -27,6 +27,7 @@
 #include "system4/file.h"
 #include "system4/instructions.h"
 #include "system4/little_endian.h"
+#include "system4/mt19937int.h"
 #include "system4/savefile.h"
 #include "system4/string.h"
 #include "system4/utfsjis.h"
@@ -2262,6 +2263,63 @@ static void repair_evenicle_rance_resume_skills(void)
 	}
 }
 
+// Evenicle 2 saves the seven random values per stage object in the VM heap.
+// Restoring bypasses CGroupTool::UpdateRandTable, so saves from before the
+// Math.MTSetSeed fix keep placing trees away from their baked shadows.
+static void repair_evenicle2_resume_groups(void)
+{
+	if (!game_evenicle2)
+		return;
+	int group = ain_get_struct(ain, "stageeditor::detail::CGroupGame");
+	if (group < 0)
+		return;
+	const struct ain_struct *type = &ain->structures[group];
+	int table = -1, count = -1, seed = -1;
+	for (int i = 0; i < type->nr_members; i++) {
+		const struct ain_variable *m = &type->members[i];
+		if (!m->name)
+			continue;
+		if (m->type.data == AIN_ARRAY && !strcmp(m->name, "<m_randTable>"))
+			table = i;
+		else if (m->type.data == AIN_INT && !strcmp(m->name, "<CreateNum>"))
+			count = i;
+		else if (m->type.data == AIN_INT && !strcmp(m->name, "<RandomSeed>"))
+			seed = i;
+	}
+	if (table < 0 || count < 0 || seed < 0)
+		return;
+
+	for (size_t i = 0; i < heap_size; i++) {
+		if (!page_index_valid(i))
+			continue;
+		struct page *p = heap[i].page;
+		if (!p || p->type != STRUCT_PAGE || p->index != group || p->nr_vars != type->nr_members)
+			continue;
+		int slot = p->values[table].i;
+		if (!page_index_valid(slot))
+			continue;
+		struct page *a = heap[slot].page;
+		if (!a || a->type != ARRAY_PAGE || a->array.rank != 1 || a->array.element_type.data != AIN_FLOAT
+		    || a->nr_vars <= 0 || a->nr_vars != 7LL * p->values[count].i)
+			continue;
+
+		// Only replace an exact legacy sequence. Keep PC, current and edited
+		// tables intact, and never advance either live Math generator.
+		uint32_t key = p->values[seed].i;
+		struct mt19937 mt;
+		mt19937_init(&mt, key | 1u);
+		mt19937_genrand(&mt);
+		int j = 0;
+		while (j < a->nr_vars && a->values[j].f == (float)(mt19937_genrand(&mt) * (1.0 / 4294967295.0)))
+			j++;
+		if (j != a->nr_vars)
+			continue;
+		mt19937_init_2002(&mt, key);
+		for (j = 0; j < a->nr_vars; j++)
+			a->values[j].f = (float)(mt19937_genrand(&mt) * (1.0 / 4294967296.0));
+	}
+}
+
 void vm_load_image(const char *key, const char *path)
 {
 	dg_callbegin_pending = false;
@@ -2279,6 +2337,7 @@ void vm_load_image(const char *key, const char *path)
 		VM_ERROR("Failed to read VM image '%s': %s", display_sjis0(path), savefile_strerror(error));
 	}
 	repair_evenicle_rance_resume_skills();
+	repair_evenicle2_resume_groups();
 	modifier_on_config_loaded();
 	modifier_on_globals_loaded();
 }
@@ -2616,6 +2675,7 @@ bool vm_quicksave_restore(struct rsave *save)
 	record_resumed_dg_call_frames(save);
 	rsave_free(save);
 	repair_evenicle_rance_resume_skills();
+	repair_evenicle2_resume_groups();
 	modifier_on_config_loaded();
 	modifier_on_globals_loaded();
 	return true;

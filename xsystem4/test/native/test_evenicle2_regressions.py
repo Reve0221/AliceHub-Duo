@@ -3620,6 +3620,8 @@ void model_free(struct model *m) { (void)m; }
 void model_reset_gl(struct model *m, struct archive *aar, enum RE_plugin_version v) {
     (void)m; (void)aar; (void)v;
 }
+struct mot *model_get_motion(struct model *m, struct archive *a, enum RE_plugin_version v, const char *n) { return NULL; }
+struct archive_data *RE_archive_find_txtex(struct archive *a, const char *p) { return NULL; }
 struct model *model_load(struct archive *aar, const char *path, enum RE_plugin_version v) {
     (void)aar; (void)path; (void)v; return NULL;
 }

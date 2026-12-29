@@ -543,6 +543,7 @@ static void re_renderer_on_gl_reset(void *user)
 	r->depth_buffer = 0;
 	memset(&r->shadow, 0, sizeof(r->shadow));
 	memset(&r->outline, 0, sizeof(r->outline));
+	r->particle_bone_texture = 0;
 	r->billboard_particle_vao = 0;
 	r->billboard_particle_attr_buffer = 0;
 	r->billboard_particle_ebo = 0;
@@ -642,6 +643,7 @@ void RE_renderer_free(struct RE_renderer *r)
 	if (r->fbo)
 		glDeleteFramebuffers(1, &r->fbo);
 	glDeleteRenderbuffers(1, &r->depth_buffer);
+	glDeleteTextures(1, &r->particle_bone_texture);
 	free(r->sorted_instances);
 	ht_foreach_value(r->billboard_textures_by_no, free_billboard_texture);
 	ht_free_int(r->billboard_textures_by_no);
@@ -1267,6 +1269,18 @@ static void render_static_model(struct RE_instance *inst, struct RE_renderer *r,
 	render_model(inst, r, phase, false);
 }
 
+static void bind_instance_bones(struct RE_renderer *r, struct RE_instance *inst)
+{
+	bool will_upload = !inst->bone_transforms_texture || inst->bone_texture_dirty;
+	RE_instance_upload_bones(inst);
+	if (will_upload) {
+		// RE_instance_upload_bones binds GL_TEXTURE0 and unbinds tex 0.
+		r->gl_state.active_tex_unit_valid = false;
+		r->gl_state.tex_valid[COLOR_TEXTURE_UNIT] = false;
+	}
+	re_bind_texture(r, BONE_TEXTURE_UNIT, inst->bone_transforms_texture);
+}
+
 static void render_skinned_model(struct RE_instance *inst, struct RE_renderer *r, enum draw_phase phase)
 {
 	if (!inst->draw)
@@ -1277,16 +1291,8 @@ static void render_skinned_model(struct RE_instance *inst, struct RE_renderer *r
 
 	if (!inst->culled_main) {
 		bool use_bones = model->nr_bones > 0 && inst->motion;
-		if (use_bones) {
-			bool will_upload = !inst->bone_transforms_texture || inst->bone_texture_dirty;
-			RE_instance_upload_bones(inst);
-			if (will_upload) {
-				// RE_instance_upload_bones binds GL_TEXTURE0 and unbinds tex 0.
-				r->gl_state.active_tex_unit_valid = false;
-				r->gl_state.tex_valid[COLOR_TEXTURE_UNIT] = false;
-			}
-			re_bind_texture(r, BONE_TEXTURE_UNIT, inst->bone_transforms_texture);
-		}
+		if (use_bones)
+			bind_instance_bones(r, inst);
 		render_model(inst, r, phase, use_bones);
 	}
 
@@ -1692,6 +1698,27 @@ static void render_s3de_billboard_particles(struct RE_renderer *r, struct RE_ins
 	}
 }
 
+// A model is shared across particles, but each particle has its own age.
+// Sample a local pose and reuse one renderer-owned texture across draws.
+static void bind_particle_bones(struct RE_renderer *r, struct s3de_object *obj, float age)
+{
+	struct motion motion = obj->motion;
+	motion.current_frame = motion.frame_begin + fmodf(age, motion.frame_end - motion.frame_begin);
+	mat3x4 bones[MAX_BONES];
+	struct RE_instance pose = {
+		.type = RE_ITYPE_SKINNED,
+		.model = obj->model,
+		.motion = &motion,
+		.bone_transforms = bones,
+		.bone_transforms_texture = r->particle_bone_texture,
+		.bones_dirty = true,
+		.local_transform = GLM_MAT4_IDENTITY_INIT,
+	};
+	RE_instance_sync_bones(&pose);
+	bind_instance_bones(r, &pose);
+	r->particle_bone_texture = pose.bone_transforms_texture;
+}
+
 static void render_s3de_polygon_particles(struct RE_renderer *r, struct RE_instance *inst,
 					  struct s3de_object *obj, struct s3de_object_state *st,
 					  mat3 camera_rot, vec3 camera_pos, float frame,
@@ -1713,7 +1740,7 @@ static void render_s3de_polygon_particles(struct RE_renderer *r, struct RE_insta
 	re_set_blend(r, true);
 	re_set_depth_func(r, GL_LESS);
 
-	bool can_cull = r->cam_frustum_valid && aabb_is_valid_finite(model->aabb);
+	bool can_cull = !obj->motion.mot && r->cam_frustum_valid && aabb_is_valid_finite(model->aabb);
 
 	for (int i = 0; i < obj->particle_count; i++) {
 		struct s3de_particle *p_part = &st->particles[i];
@@ -1750,6 +1777,9 @@ static void render_s3de_polygon_particles(struct RE_renderer *r, struct RE_insta
 		if (GFX_UNIFORM_VALID(p->normal_transform))
 			glUniformMatrix3fv(p->normal_transform, 1, GL_FALSE, normal_transform[0]);
 
+		bool bones_bound = false;
+		float age = frame - p_part->begin_frame;
+		float seconds = age / (inst->fps > 0 ? inst->fps : 30.0f);
 		for (int j = 0; j < model->nr_meshes; j++) {
 			struct mesh *mesh = &model->meshes[j];
 			if (mesh->hidden || mesh->material < 0 || mesh->material >= model->nr_materials)
@@ -1758,6 +1788,14 @@ static void render_s3de_polygon_particles(struct RE_renderer *r, struct RE_insta
 			bool is_transparent = mesh->is_transparent || alpha < 1.0f || is_additive;
 			if (phase != (is_transparent ? DRAW_TRANSPARENT : DRAW_OPAQUE))
 				continue;
+			bool use_bones = obj->motion.mot && mesh->has_bones;
+			if (use_bones && !bones_bound) {
+				bind_particle_bones(r, obj, age);
+				bones_bound = true;
+			}
+			re_set_u1i(r, p->has_bones, RE_U_HAS_BONES, &uc->has_bones, use_bones);
+			re_set_u2f(r, p->uv_scroll, RE_U_UV_SCROLL, uc->uv_scroll,
+				mesh->uv_scroll[0] * seconds, mesh->uv_scroll[1] * seconds);
 			re_set_blend_additive(r, is_additive);
 			re_set_depth_mask(r, phase != DRAW_TRANSPARENT && !(mesh->flags & MESH_NO_ZWRITE));
 			struct material *material = &model->materials[mesh->material];

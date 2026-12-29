@@ -632,6 +632,35 @@ void s3de_reset_gl(struct s3de *s, struct archive *aar)
 	}
 }
 
+// Seal effects refer to a named clip in the polygon's .txtex.ex. The
+// underlying MOT can contain extra frames before and after that clip.
+static void load_polygon_motion(struct s3de_object *obj, struct archive *aar)
+{
+	struct archive_data *d = RE_archive_find_txtex(aar, obj->model->path);
+	struct ex *ex = d && RE_is_exf(d->data, d->size) ? ex_read(d->data, d->size) : NULL;
+	if (d)
+		archive_free_data(d);
+	struct ex_value *clips = RE_ex_block(ex, "モーション");
+	struct ex_tree *clip = clips && clips->type == EX_TREE
+		? ex_tree_get_child(clips->tree, obj->motion_name) : NULL;
+	const char *name = RE_ex_sjis_str(clip, "モーション名");
+	struct mot *mot = model_get_motion(obj->model, aar, RE_SEAL_PLUGIN,
+					  name && *name ? name : obj->motion_name);
+	if (mot && mot->nr_frames) {
+		vec2 range = { 0, mot->nr_frames };
+		RE_ex_vec2(clip, "フレーム", range);
+		obj->motion.mot = mot;
+		if (range[0] >= 0 && range[0] < range[1] && range[1] <= mot->nr_frames) {
+			obj->motion.frame_begin = range[0];
+			obj->motion.frame_end = range[1];
+		} else {
+			obj->motion.frame_end = mot->nr_frames;
+		}
+	}
+	if (ex)
+		ex_free(ex);
+}
+
 static void load_polygons(struct s3de *s, struct archive *aar)
 {
 	for (int i = 0; i < s->nr_objects; i++) {
@@ -641,6 +670,8 @@ static void load_polygons(struct s3de *s, struct archive *aar)
 			sprintf(pol_path, "%s\\%s", s->path, o->polygon_name);
 			o->model = model_load(aar, pol_path, RE_SEAL_PLUGIN);
 			free(pol_path);
+			if (o->model && o->model->nr_bones > 0 && o->motion_name)
+				load_polygon_motion(o, aar);
 		}
 	}
 }
@@ -829,6 +860,9 @@ static struct s3de *parse_s3de_ex(const uint8_t *data, size_t size)
 			const char *pol = RE_ex_sjis_str(c, "ポリゴン");
 			if (pol && *pol)
 				o->polygon_name = strdup(pol);
+			const char *motion = RE_ex_sjis_str(c, "モーション");
+			if (motion && *motion)
+				o->motion_name = strdup(motion);
 			const char *ref_em = RE_ex_sjis_str(c, "参照エミッタ");
 			if (ref_em && *ref_em)
 				o->ref_emitter_name = strdup(ref_em);
@@ -849,12 +883,20 @@ static struct s3de *parse_s3de_ex(const uint8_t *data, size_t size)
 					o->spawn_position_type = S3DE_SPAWN_SPHERE;
 				else if (iv == 2)
 					o->spawn_position_type = S3DE_SPAWN_HORIZONTAL;
+				else if (iv == 3)
+					o->spawn_position_type = S3DE_SPAWN_BOX;
 				else
 					o->spawn_position_type = S3DE_SPAWN_NORMAL;
 			}
-			struct ex_value *spawn_range = RE_ex_field(c, "生成範囲");
-			if (spawn_range && spawn_range->type == EX_LIST && spawn_range->list->nr_items > 0)
-				o->spawn_distance = ex_val_float(ex_list_get(spawn_range->list, 0), 0.0f);
+			if (o->spawn_position_type == S3DE_SPAWN_BOX) {
+				RE_ex_vec3(c, "生成範囲", o->spawn_range);
+			} else {
+				struct ex_value *range = RE_ex_field(c, "生成範囲");
+				if (range && range->type == EX_LIST && range->list->nr_items > 0)
+					o->spawn_distance = ex_val_float(ex_list_get(range->list, 0), 0.0f);
+			}
+			if (RE_ex_int(c, "乱数の種", &iv))
+				o->random_seed = (uint32_t)iv;
 			if (RE_ex_int(c, "個数", &iv))
 				o->particle_count = iv;
 			if (RE_ex_int(c, "ブレンドタイプ", &iv))
@@ -1019,6 +1061,7 @@ void s3de_free(struct s3de *s)
 		free(o->name);
 		free(o->texture);
 		free(o->polygon_name);
+		free(o->motion_name);
 		free(o->ref_emitter_name);
 		free(o->goal_emitter_name);
 		free(o->damages);
@@ -1386,7 +1429,7 @@ static void init_particle(struct s3de_rng *rng, struct s3de_object *obj, int ind
 
 	// Spawn position offset from the emitter, built in two stages:
 	//   offset = R_y(spawn_angle) * (spawn_radius, 0, 0)
-	//   offset += spawn_distance * random_unit_(sphere|disk)
+	//   offset += random displacement within the spawn volume
 	float spawn_radius = 0.0f, spawn_angle = 0.0f;
 	interp_spawn_params(obj->position_list, obj->nr_position_entries,
 			    p->begin_frame, &spawn_radius, &spawn_angle);
@@ -1396,7 +1439,10 @@ static void init_particle(struct s3de_rng *rng, struct s3de_object *obj, int ind
 		0.0f,
 		spawn_radius * sinf(spawn_angle),
 	};
-	if (obj->spawn_distance != 0.0f) {
+	if (obj->spawn_position_type == S3DE_SPAWN_BOX) {
+		for (int axis = 0; axis < 3; axis++)
+			offset[axis] += (randf(rng) - 0.5f) * obj->spawn_range[axis];
+	} else if (obj->spawn_distance != 0.0f) {
 		vec3 sp = GLM_VEC3_ZERO_INIT;
 		if (obj->spawn_position_type == S3DE_SPAWN_SPHERE)
 			random_in_unit_ball(rng, sp);
@@ -1955,7 +2001,7 @@ struct s3de_effect *s3de_effect_create(struct s3de *s, struct archive *aar)
 
 		if (obj->particle_count <= 0 || obj->type == S3DE_OBJ_CAMERA)
 			continue;
-		struct s3de_rng rng = {};
+		struct s3de_rng rng = { .state = obj->random_seed };
 		st->particles = xcalloc(obj->particle_count, sizeof(struct s3de_particle));
 		for (int j = 0; j < obj->particle_count; j++)
 			init_particle(&rng, obj, j, &st->particles[j]);
@@ -2100,40 +2146,39 @@ void s3de_calc_frame_range(struct s3de *s, struct motion *motion)
 {
 	if (!s || !motion)
 		return;
-	int64_t min_frame = INT64_MAX;
-	int64_t max_frame = INT64_MIN;
+	float min_frame = INFINITY;
+	float max_frame = -INFINITY;
 	for (int i = 0; i < s->nr_objects; i++) {
 		struct s3de_object *obj = &s->objects[i];
 		if (obj->hidden || obj->type == S3DE_OBJ_FOLDER)
 			continue;
-		int64_t first = obj->nr_position_entries > 0 ? obj->position_list[0].frame : 0;
-		int64_t last = obj->nr_position_entries > 0 ? obj->position_list[obj->nr_position_entries - 1].frame : 0;
-		int64_t obj_end;
-		if (obj->particle_count <= 0) {
-			obj_end = first > last ? first : last;
-		} else if (obj->particle_count == 1) {
-			int64_t child_end = first + (int64_t)obj->child_frame;
-			obj_end = child_end > last ? child_end : last;
-		} else {
-			obj_end = last + (int64_t)obj->child_frame;
+		float first = obj->nr_position_entries > 0 ? obj->position_list[0].frame : 0;
+		float last = obj->nr_position_entries > 0 ? obj->position_list[obj->nr_position_entries - 1].frame : 0;
+		float obj_end = fmaxf(first, last);
+		if (obj->particle_count > 0) {
+			// NOLOOP holds the final frame. Include the full lifetime spread
+			// from eval_range so even the longest-lived particle has expired.
+			float lifetime = obj->child_frame + ceilf(fabsf(obj->child_frame_random) * 0.5f);
+			float last_spawn = obj->particle_count == 1 ? first : last;
+			obj_end = fmaxf(obj_end, last_spawn + lifetime);
 		}
 		if (first < min_frame)
 			min_frame = first;
 		if (obj_end > max_frame)
 			max_frame = obj_end;
 	}
-	if (min_frame == INT64_MAX)
+	if (min_frame == INFINITY)
 		min_frame = 0;
-	if (max_frame == INT64_MIN)
+	if (max_frame == -INFINITY)
 		max_frame = 0;
 
-	motion->frame_begin = (float)min_frame;
-	motion->frame_end = (float)max_frame;
+	motion->frame_begin = min_frame;
+	motion->frame_end = max_frame;
 	if (s->loop_start_frame >= 0 && s->loop_end_frame >= 0) {
 		motion->loop_frame_begin = (float)s->loop_start_frame;
 		motion->loop_frame_end = (float)s->loop_end_frame;
 	} else {
-		motion->loop_frame_begin = (float)min_frame;
-		motion->loop_frame_end = (float)max_frame;
+		motion->loop_frame_begin = min_frame;
+		motion->loop_frame_end = max_frame;
 	}
 }
