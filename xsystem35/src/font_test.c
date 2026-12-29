@@ -374,6 +374,62 @@ static void typography_settings_test(void) {
 	ASSERT_TRUE(font_overflow_guard_enabled());
 }
 
+static void halfwidth_condense_and_hanamina_test(void) {
+	// Re-init after typography_settings_test() called font_fini().
+	font_init();
+	font_set_name_and_index(FONT_GOTHIC, TEST_FONT_DIR "/MTLc3m.ttf", 0);
+	font_set_name_and_index(FONT_MINCHO, TEST_FONT_DIR "/mincho.ttf", 0);
+
+	// Bundled HanaMinA.ttf (used as Android Mincho fallback) must align ideographs
+	// to the MS Mincho em box top (via has_cjk_em_box) and keep 0.5em ASCII advance.
+	const char *hanamina = TEST_FONT_DIR "/../../xsystem4/fonts/HanaMinA.ttf";
+	if (access(hanamina, R_OK) == 0) {
+		font_set_name_and_index(FONT_MINCHO, hanamina, 0);
+		static const char *const kou = "\xe5\x8f\xa3";  // 口
+		for (int si = 0; si < NSIZES; si++) {
+			FontSpec fs = {FONT_MINCHO, FONT_WEIGHT_NORMAL, sizes[si]};
+			assert_ideograph_at_cell_top(fs, kou);
+			ASSERT_EQUAL(measure_w(fs, "WMia", false), (sizes[si] / 2) * 4);
+		}
+		font_set_name_and_index(FONT_MINCHO, TEST_FONT_DIR "/mincho.ttf", 0);
+	}
+
+	// Proportional fonts must condense over-wide ASCII glyphs into half-width cells
+	// (<= size/2 per char) so System 3.9 boxes (e.g. Daiakuji ENG) never overflow,
+	// while keeping surface width == measured width and valid ink pixels.
+	static const char *const prop_candidates[] = {
+		"/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+		"/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc",
+		"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+		"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+		NULL
+	};
+	for (int i = 0; prop_candidates[i]; i++) {
+		if (access(prop_candidates[i], R_OK) != 0)
+			continue;
+		font_set_name_and_index(FONT_MINCHO, prop_candidates[i], 0);
+		const char *sample = "WWMM Kamio Tokunori";
+		int sample_len = (int)strlen(sample);
+		for (int si = 1; si < NSIZES; si++) {
+			FontSpec fs = {FONT_MINCHO, FONT_WEIGHT_NORMAL, sizes[si]};
+			int cell_w = sizes[si] / 2;
+			int w_W = measure_w(fs, "W", true);
+			int w_M = measure_w(fs, "M", true);
+			ASSERT_TRUE(w_W > 0 && w_W <= cell_w);
+			ASSERT_TRUE(w_M > 0 && w_M <= cell_w);
+			int w_line = measure_w(fs, sample, true);
+			ASSERT_TRUE(w_line > 0 && w_line <= sample_len * cell_w);
+			SDL_Surface *sf = font_render_text(fs, sample, white, true);
+			ASSERT_TRUE(sf);
+			ASSERT_EQUAL(sf->w, w_line);
+			ASSERT_TRUE(surface_has_ink(sf));
+			SDL_DestroySurface(sf);
+		}
+		font_set_name_and_index(FONT_MINCHO, TEST_FONT_DIR "/mincho.ttf", 0);
+		break;
+	}
+}
+
 void font_test(void) {
 	font_init();
 	font_set_name_and_index(FONT_GOTHIC, TEST_FONT_DIR "/MTLc3m.ttf", 0);
@@ -383,4 +439,5 @@ void font_test(void) {
 	glyph_cache_test();
 	utf8_encoding_test();
 	typography_settings_test();
+	halfwidth_condense_and_hanamina_test();
 }

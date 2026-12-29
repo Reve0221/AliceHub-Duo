@@ -37,6 +37,8 @@ struct gpx_surface {
 	int h;
 	bool has_pixel;
 	bool has_alpha;
+	bool has_amap_text;
+	int amap_text_max_x;
 	int no;
 };
 
@@ -81,14 +83,54 @@ static void free_surface(struct gpx_surface *sf)
 	free(sf);
 }
 
+static struct gpx_surface *get_surface(int sf_no)
+{
+	if (sf_no < 0 || sf_no >= nr_surfaces)
+		return NULL;
+	return surfaces[sf_no];
+}
+
 static struct texture *get_texture(int sf_no)
 {
-	if (sf_no < 0 || sf_no >= nr_surfaces || !surfaces[sf_no])
+	struct gpx_surface *sf = get_surface(sf_no);
+	if (!sf)
 		return NULL;
-	struct gpx_surface *sf = surfaces[sf_no];
 	if (!sf->texture.handle)
 		gfx_init_texture_rgba(&sf->texture, sf->w, sf->h, (SDL_Color){0, 0, 0, 255});
 	return &sf->texture;
+}
+
+static void clear_amap_text_extent(struct gpx_surface *sf)
+{
+	if (!sf)
+		return;
+	sf->has_amap_text = false;
+	sf->amap_text_max_x = 0;
+}
+
+static int measure_amap_text_width(const char *text)
+{
+	if (!text || !text[0])
+		return 0;
+	int base_size = gfx_get_font_size();
+	if (base_size <= 0)
+		return 0;
+	int pct = gfx_get_modifier_font_scale();
+	float eff_size = gfx_scale_modifier_font_size_pct((float)base_size, pct);
+	int ls_pct = gfx_get_letter_spacing_pct();
+	float ls_scale = (ls_pct > 0 && ls_pct != 100) ? (float)ls_pct / 100.0f : 1.0f;
+	float cfg_sx = config.text_x_scale > 0.0f ? config.text_x_scale : 1.0f;
+	int space = gfx_get_font_space();
+	float half_w = eff_size / 2.0f;
+	float full_w = eff_size;
+	float w = 0.0f;
+	for (const char *p = text; *p; ) {
+		bool two_byte = SJIS_2BYTE(*p) && p[1] != '\0';
+		float cw = two_byte ? full_w : half_w;
+		w += cw * cfg_sx * ls_scale + (float)space;
+		p += two_byte ? 2 : 1;
+	}
+	return w > 0.0f ? (int)ceilf(w) : 0;
 }
 
 static void Gpx2Plus_Init(possibly_unused void *imainsystem, possibly_unused struct string *link_file_name)
@@ -234,10 +276,12 @@ static void Gpx2Plus_CopyBright(int destSurface, int dx, int dy, int srcSurface,
 
 static void Gpx2Plus_CopyAMap(int destSurface, int dx, int dy, int srcSurface, int sx, int sy, int width, int height)
 {
+	struct gpx_surface *dst_sf = get_surface(destSurface);
 	struct texture *dst = get_texture(destSurface);
 	struct texture *src = get_texture(srcSurface);
 	if (!dst || !src)
 		return;
+	clear_amap_text_extent(dst_sf);
 	gfx_copy_amap(dst, dx, dy, src, sx, sy, width, height);
 }
 
@@ -310,9 +354,11 @@ static void Gpx2Plus_FillAlphaColor(int surface, int x, int y, int width, int he
 
 static void Gpx2Plus_FillAMap(int surface, int x, int y, int width, int height, int alpha)
 {
+	struct gpx_surface *dst_sf = get_surface(surface);
 	struct texture *dst = get_texture(surface);
 	if (!dst)
 		return;
+	clear_amap_text_extent(dst_sf);
 	gfx_fill_amap(dst, x, y, width, height, alpha);
 }
 
@@ -360,12 +406,27 @@ static void Gpx2Plus_CopyStretchReduce(int destSurface, int dx, int dy, int dWid
 
 static void Gpx2Plus_CopyStretchReduceAMap(int destSurface, int dx, int dy, int dWidth, int dHeight, int srcSurface, int sx, int sy, int sWidth, int sHeight)
 {
-	if (game_daibanchou_en)
-		sWidth /= 2;
+	struct gpx_surface *dst_sf = get_surface(destSurface);
+	struct gpx_surface *src_sf = get_surface(srcSurface);
+	if (!dst_sf || !src_sf)
+		return;
+	if (game_daibanchou_en && src_sf->has_amap_text && sx >= 0 && sWidth > 0 && dWidth > 0) {
+		// Daibanchou EN's StructRegionalSelect::DrawMenuItem passes 2x the
+		// rendered ASCII width (full-width cell estimate), whereas building
+		// icon headers pass the true 1x width. Clamp only trailing blank
+		// width past the rendered text extent so 1x headers are not halved.
+		int actual_w = src_sf->amap_text_max_x - sx;
+		if (actual_w > 0 && sWidth > actual_w) {
+			int clamped_w = actual_w > dWidth ? actual_w : dWidth;
+			if (clamped_w < sWidth)
+				sWidth = clamped_w;
+		}
+	}
 	struct texture *dst = get_texture(destSurface);
 	struct texture *src = get_texture(srcSurface);
 	if (!dst || !src)
 		return;
+	clear_amap_text_extent(dst_sf);
 	gfx_copy_stretch_amap(dst, dx, dy, dWidth, dHeight, src, sx, sy, sWidth, sHeight);
 }
 
@@ -389,10 +450,12 @@ static void Gpx2Plus_CopyReverseUD(int destSurface, int dx, int dy, int srcSurfa
 
 static void Gpx2Plus_CopyReverseAMapLR(int destSurface, int dx, int dy, int srcSurface, int sx, int sy, int width, int height)
 {
+	struct gpx_surface *dst_sf = get_surface(destSurface);
 	struct texture *dst = get_texture(destSurface);
 	struct texture *src = get_texture(srcSurface);
 	if (!dst || !src)
 		return;
+	clear_amap_text_extent(dst_sf);
 	gfx_copy_reverse_amap_LR(dst, dx, dy, src, sx, sy, width, height);
 }
 
@@ -422,10 +485,22 @@ static void Gpx2Plus_DrawText(int surface, int x, int y, struct string *text)
 
 static void Gpx2Plus_DrawTextToAMap(int surface, int x, int y, struct string *text)
 {
+	struct gpx_surface *dst_sf = get_surface(surface);
 	struct texture *dst = get_texture(surface);
-	if (!dst)
+	if (!dst || !dst_sf || !text)
 		return;
 	gfx_draw_text_to_amap(dst, x, y, text->text);
+	int tw = measure_amap_text_width(text->text);
+	if (tw > 0) {
+		int end_x = x + tw;
+		if (end_x > dst_sf->w)
+			end_x = dst_sf->w;
+		if (end_x > 0) {
+			if (!dst_sf->has_amap_text || end_x > dst_sf->amap_text_max_x)
+				dst_sf->amap_text_max_x = end_x;
+			dst_sf->has_amap_text = true;
+		}
+	}
 }
 
 static void Gpx2Plus_SetFontSize(int size)

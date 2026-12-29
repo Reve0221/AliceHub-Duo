@@ -575,8 +575,8 @@ static FT_Face get_fallback_face(FontType type) {
 	};
 	static const char *const mincho_candidates[] = {
 #ifdef __ANDROID__
-		"/system/fonts/NotoSerifCJK-Regular.ttc",
 		"fonts/HanaMinA.ttf",
+		"/system/fonts/NotoSerifCJK-Regular.ttc",
 		"/system/fonts/NotoSansCJK-Regular.ttc",
 		"/system/fonts/NotoSansSC-Regular.otf",
 		"/system/fonts/NotoSansSC-VF.ttf",
@@ -752,7 +752,8 @@ static bool font_select(FontSpec spec, Font *font) {
 static bool has_cjk_em_box(const TT_OS2 *os2, int upem) {
 	enum { CJK_CODE_PAGES = 0x1f << 17 };  // JIS, GBK, Wansung, Big5, Johab
 	return os2->version >= 1 && (os2->ulCodePageRange1 & CJK_CODE_PAGES) &&
-		os2->sTypoLineGap == 0 && os2->sTypoAscender > 0 &&
+		(os2->sTypoLineGap == 0 || os2->usWinAscent >= upem) &&
+		os2->sTypoAscender > 0 &&
 		os2->sTypoAscender < os2->usWinAscent &&
 		os2->sTypoAscender - os2->sTypoDescender == upem;
 }
@@ -866,6 +867,19 @@ static void glyph_destroy(void *data) {
 	free(glyph);
 }
 
+static bool is_halfwidth_codepoint(int code) {
+	return (code >= 0x20 && code <= 0x7e) || (code >= 0xff61 && code <= 0xff9f);
+}
+
+static void invalidate_face_size_cache(FT_Face face) {
+	for (int i = 0; i < 4; i++) {
+		if (this.last_size[i].face == face) {
+			this.last_size[i].face = NULL;
+			this.last_size[i].size = 0;
+		}
+	}
+}
+
 // Load and render a glyph on a cache miss. If allocation fails, return a
 // temporary view of the face's glyph slot so text rendering can continue.
 static const Glyph *get_glyph(FontSpec spec, FT_Face face, int code, bool antialias) {
@@ -886,9 +900,44 @@ static const Glyph *get_glyph(FontSpec spec, FT_Face face, int code, bool antial
 	if (!load_glyph(spec, render_face, code))
 		return NULL;
 	FT_GlyphSlot slot = render_face->glyph;
-	temporary_glyph.advance = slot->advance.x;
+	FT_Pos advance = slot->advance.x;
+	bool condensed = false;
+	// System 3.5/3.9 games assume MS Gothic / MS Mincho half-width (0.5em) cells
+	// for ASCII and half-width katakana. Condense over-wide proportional glyphs
+	// so fallback or user-chosen proportional fonts do not overflow text boxes.
+	if (is_halfwidth_codepoint(code) && spec.size >= 4) {
+		FT_Pos max_adv = (FT_Pos)spec.size * 32;  // 0.5em in 26.6 fixed point
+		if (advance > max_adv + 32) {
+			unsigned x_ppem = (unsigned)((long long)spec.size * max_adv / advance);
+			if (x_ppem < 1)
+				x_ppem = 1;
+			if (!FT_Set_Pixel_Sizes(render_face, x_ppem, (FT_UInt)spec.size)) {
+				condensed = true;
+				if (load_glyph(spec, render_face, code)) {
+					slot = render_face->glyph;
+					advance = slot->advance.x;
+					if (advance > max_adv)
+						advance = max_adv;
+				} else {
+					invalidate_face_size_cache(render_face);
+					if (!set_face_size(render_face, spec, "restore") ||
+					    !load_glyph(spec, render_face, code))
+						return NULL;
+					condensed = false;
+					slot = render_face->glyph;
+					advance = slot->advance.x;
+				}
+			}
+		}
+	}
+	temporary_glyph.advance = advance;
 	FT_Bitmap_Init(&temporary_glyph.bitmap);
-	if (FT_Render_Glyph(slot, antialias ? FT_RENDER_MODE_NORMAL : FT_RENDER_MODE_MONO))
+	FT_Error render_err = FT_Render_Glyph(slot, antialias ? FT_RENDER_MODE_NORMAL : FT_RENDER_MODE_MONO);
+	if (condensed) {
+		invalidate_face_size_cache(render_face);
+		set_face_size(render_face, spec, "restore");
+	}
+	if (render_err)
 		return &temporary_glyph;
 	temporary_glyph.bitmap_left = slot->bitmap_left;
 	temporary_glyph.bitmap_top = slot->bitmap_top;
@@ -908,7 +957,7 @@ static const Glyph *get_glyph(FontSpec spec, FT_Face face, int code, bool antial
 		free(glyph);
 		return &temporary_glyph;
 	}
-	glyph->advance = slot->advance.x;
+	glyph->advance = advance;
 	glyph->bitmap_left = slot->bitmap_left;
 	glyph->bitmap_top = slot->bitmap_top;
 	if (cache_insert(glyph_cache, &key, glyph, cache_size) != CACHE_INSERT_OK) {
