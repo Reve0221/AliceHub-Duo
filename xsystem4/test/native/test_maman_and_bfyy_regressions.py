@@ -6,7 +6,7 @@
    Parts message_type_v8 + -1 empty-queue sentinel, and parts_v2 scrollbar no <= 0 guard.
 4. Heartful Maman backlog text and voice HLL return signatures.
 5. Heartful Maman mixed-encoding speaker labels.
-6. Heartful Maman and Haha Ranman extra-save lookup keys.
+6. Heartful Maman, Haha Ranman and Rance Quest mixed-encoding save lookup keys.
 """
 import unittest
 
@@ -487,12 +487,76 @@ static void check_group(bool modern, char *save_key, char *group, bool expected_
     gsave_free(save);
 }
 
+// Rance Quest Magnum checks the new-version event with A_FIND on restart.
+// A miss reruns the expansion installer, even for an existing World 2 save.
+static void check_rance8_events(char *key, char *stored, char *function_name,
+                                char *expected_key, char *display_text)
+{
+    char *group = "SAVE_SYSTEM_DATA";
+    struct ain_function fn = { .name = function_name };
+    struct ain_variable globals[] = {
+        { .name = "g_aszEventBackup", .type = { .data = AIN_ARRAY_STRING, .rank = 1 } },
+        { .name = "g_label", .type = { .data = AIN_STRING } },
+    };
+    struct ain script = {
+        .version = 6, .nr_globals = 2, .globals = globals,
+        .nr_global_groups = 1, .global_group_names = &group,
+        .nr_functions = 1, .functions = &fn,
+    };
+    ain = &script;
+    struct gsave *save = gsave_create(7, key, 2, group);
+    struct string *value = make_string(stored, strlen(stored));
+    int idx = gsave_add_string(save, value);
+    free_string(value);
+    struct gsave_array arr = {
+        .rank = 1, .dimensions = xmalloc(sizeof(int32_t)),
+        .nr_flat_arrays = 1, .flat_arrays = xcalloc(1, sizeof(struct gsave_flat_array)),
+    };
+    arr.dimensions[0] = 1;
+    arr.flat_arrays[0] = (struct gsave_flat_array) {
+        .type = AIN_STRING, .nr_values = 1, .values = xmalloc(sizeof(struct gsave_array_value)),
+    };
+    arr.flat_arrays[0].values[0] = (struct gsave_array_value){ .type = AIN_STRING, .value = idx };
+    gsave_add_globals_record(save, 2);
+    save->globals[0] = (struct gsave_global) {
+        .name = xstrdup(globals[0].name), .type = AIN_ARRAY_STRING, .value = gsave_add_array(save, &arr),
+    };
+    save->globals[1] = (struct gsave_global) {
+        .name = xstrdup(globals[1].name), .type = AIN_STRING, .value = idx,
+    };
+    int n = 0;
+    assert(load_globals_from_gsave(save, key, group, &n) && n == 2);
+    int slot = heap_alloc_slot(VM_STRING);
+    heap[slot].s = make_string(function_name, strlen(function_name));
+    struct page *events = heap_get_page(global_get(0).i);
+    assert(events && events->nr_vars == 1);
+    assert(!strcmp(heap[events->values[0].i].s->text, expected_key));
+    int found = array_find(events, 0, 1, vm_int(slot), 0, -1);
+    assert(found == (!strcmp(function_name, expected_key) ? 0 : -1));
+    assert(!strcmp(heap[global_get(1).i].s->text, display_text));
+    heap_unref(slot);
+    heap_unref(global_get(0).i);
+    heap_unref(global_get(1).i);
+    gsave_free(save);
+}
+
 int main(void)
 {
     sys4_set_text_gbk(true);
     heap_init();
     heap[0].ref = 1;
-    heap_set_page(0, alloc_page(GLOBAL_PAGE, 0, 1));
+    heap_set_page(0, alloc_page(GLOBAL_PAGE, 0, 2));
+
+    // Same text in two different roles. Only the event key must match the script.
+    char *sjis = "\x83\x41\x83\x8a\x83\x58\x81\x5e\x90\x56\x83\x6f\x81\x5b\x83\x57\x83\x87\x83\x93\x90\xe0\x96\xbe";
+    char *gbk = "\xa5\xa2\xa5\xea\xa5\xb9\xa3\xaf\xd0\xc2\xa5\xd0\xa9\x60\xa5\xb8\xa5\xe7\xa5\xf3\xd5\x68\xc3\xf7";
+    check_rance8_events("RANCE8MAGNUM", sjis, sjis, sjis, gbk);
+    check_rance8_events("RANCE8MAGNUM", gbk, sjis, sjis, gbk);
+    check_rance8_events("RANCE8MAGNUM", "アリス／新バージョン説明", sjis, sjis, gbk);
+    check_rance8_events("RANCE8", sjis, gbk, gbk, gbk);
+    // No matching function: keep literal keys unchanged and leave unseen events unseen.
+    check_rance8_events("RANCE8MAGNUM", sjis, "other", sjis, gbk);
+    check_rance8_events("OTHER", sjis, sjis, gbk, gbk);
 
     game_maman = true;
     check_group(false, "MAMAN_EXTRA", "MAMAN_EXTRA_DATA", true);

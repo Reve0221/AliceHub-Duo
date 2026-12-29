@@ -48,6 +48,7 @@
 #include "system4.h"
 #include "system4/ain.h"
 #include "system4/file.h"
+#include "system4/hashtable.h"
 #include "system4/savefile.h"
 #include "system4/string.h"
 #include "system4/utfsjis.h"
@@ -2008,6 +2009,9 @@ static bool ain_has_function_name(const char *name)
 {
 	if (!ain || !name || !name[0])
 		return false;
+	// Large event lists can otherwise require a full function scan for each key.
+	if (ain->_func_ht)
+		return ht_get(ain->_func_ht, name, NULL) != NULL;
 	for (int i = 0; i < ain->nr_functions; i++) {
 		const char *fn = ain->functions[i].name;
 		if (fn && fn[0] == name[0] && !strcmp(fn, name))
@@ -2021,7 +2025,31 @@ struct gsave_str_ctx {
 	bool src_is_utf8;
 	bool dst_is_gbk;
 	bool raw_lookup_keys;
+	bool event_keys;
 };
+
+// Rance Quest compares event flags byte-for-byte with AIN function names. The
+// Chinese release mixes CP932 identifiers with GBK text, including literal flags.
+// Repair previously transcoded names only when the script confirms the match.
+static struct string *save_decode_event_key(const char *s, size_t len, bool src_is_utf8)
+{
+	if (cjk_is_ascii_only(s) || ain_has_function_name(s))
+		return make_string(s, len);
+	bool utf8 = src_is_utf8 && save_is_strict_utf8(s, len);
+	for (int dst_is_gbk = 0; dst_is_gbk <= 1; dst_is_gbk++) {
+		size_t n = 0;
+		char *candidate = utf8
+			? save_transcode_utf8_to_cstr(s, len, dst_is_gbk, &n)
+			: save_transcode_cstr_strict(s, len, !dst_is_gbk, dst_is_gbk, &n);
+		if (candidate && ain_has_function_name(candidate)) {
+			struct string *key = make_string(candidate, n);
+			free(candidate);
+			return key;
+		}
+		free(candidate);
+	}
+	return make_string(s, len);
+}
 
 static struct string *save_decode_raw_lookup_key(const char *s, size_t len,
 		bool default_src_is_gbk, bool dst_is_gbk)
@@ -2071,6 +2099,8 @@ static struct string *save_decode_raw_lookup_key(const char *s, size_t len,
 
 static struct string *save_decode_gsave_string(const char *s, size_t len, const struct gsave_str_ctx *ctx)
 {
+	if (ctx->event_keys)
+		return save_decode_event_key(s, len, ctx->src_is_utf8);
 	if (ctx->src_is_utf8 && s && len > 0 && save_is_strict_utf8(s, len)) {
 		if (ctx->raw_lookup_keys && ain_has_function_name(s))
 			return make_string(s, len);
@@ -2734,6 +2764,8 @@ int load_globals_from_gsave(struct gsave *save, const char *keyname, const char 
 		.dst_is_gbk = dst_is_gbk,
 		.raw_lookup_keys = gsave_is_raw_lookup_extra_group(keyname, group_name),
 	};
+	bool rance8_system_data = keyname && !strcmp(group_name, "SAVE_SYSTEM_DATA")
+		&& (!strcmp(keyname, "RANCE8MAGNUM") || !strcmp(keyname, "RANCE8"));
 	int retval = 1;
 	for (int gi = 0; gi < save->nr_globals; gi++) {
 		struct gsave_global *g = &save->globals[gi];
@@ -2780,8 +2812,14 @@ int load_globals_from_gsave(struct gsave *save, const char *keyname, const char 
 				(*n)++;
 			continue;
 		}
+		// SAVE_SYSTEM_DATA also contains ordinary display text. Only the event
+		// backup is copied to _EV_TABLE on a fresh launch.
+		struct gsave_str_ctx value_ctx = str_ctx;
+		value_ctx.event_keys = rance8_system_data && type->data == AIN_ARRAY_STRING
+			&& ain->globals[global_index].name
+			&& !strcmp(ain->globals[global_index].name, "g_aszEventBackup");
 		bool call_dtors = false; // Destructors for old objects should not be called.
-		global_set(global_index, gsave_to_vm_value_typed(save, type, g->value, &str_ctx), call_dtors);
+		global_set(global_index, gsave_to_vm_value_typed(save, type, g->value, &value_ctx), call_dtors);
 		if (n)
 			(*n)++;
 	}

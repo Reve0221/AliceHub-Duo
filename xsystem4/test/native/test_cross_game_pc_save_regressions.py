@@ -1786,7 +1786,7 @@ FILE *atomic_save_open(const char *path, const char *mode, char **tmp_out) { *tm
 void atomic_save_abort(FILE *f, char *tmp) { if (f) fclose(f); free(tmp); }
 bool atomic_save_commit(FILE *f, const char *path, char *tmp, bool backup) { (void)path;(void)backup; if (f) fclose(f); free(tmp); return true; }
 
-struct gsave_str_ctx { bool src_is_gbk; bool src_is_utf8; bool dst_is_gbk; bool raw_lookup_keys; };
+struct gsave_str_ctx { bool src_is_gbk; bool src_is_utf8; bool dst_is_gbk; bool raw_lookup_keys; bool event_keys; };
 static struct string *save_decode_gsave_string(const char *s, size_t n, const struct gsave_str_ctx *c) { (void)c; return make_string(s, n); }
 static bool gsave_struct_matches(struct ain_struct *st, const char *n, struct gsave_record *r, struct gsave *s, struct gsave_struct_def *sd) {
     (void)r;(void)s;(void)sd; return st && st->name && n && strcmp(st->name, n) == 0;
