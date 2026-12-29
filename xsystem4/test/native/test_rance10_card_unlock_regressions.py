@@ -7,12 +7,90 @@ fixture, and verifies cross-platform UI contracts across all 7 frontends.
 """
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import unittest
+import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = ROOT.parent
+
+
+def _ex_encode_tables():
+    inv = [0] * 256
+    for i in range(256):
+        t = i
+        bc = bin(i).count("1")
+        if bc % 2 == 0:
+            t = ((t << (8 - bc)) | (t >> bc)) & 0xFF
+        else:
+            t = ((t >> (8 - bc)) | (t << bc)) & 0xFF
+        inv[t] = i
+    return bytes(inv)
+
+
+_EX_ENC = _ex_encode_tables()
+
+
+def _ex_pstr(b: bytes) -> bytes:
+    return struct.pack("<i", len(b)) + b
+
+
+def _ex_table(fields, rows) -> bytes:
+    out = bytearray(struct.pack("<I", len(fields)))
+    for ft, fname, is_index in fields:
+        out.extend(struct.pack("<I", ft))
+        out.extend(_ex_pstr(fname))
+        out.extend(struct.pack("<II", 0, is_index))
+    out.extend(struct.pack("<II", len(fields), len(rows)))
+    for row in rows:
+        for cell_type, payload in row:
+            out.extend(struct.pack("<I", cell_type))
+            out.extend(payload)
+    return bytes(out)
+
+
+def _ex_block(name: bytes, val_type: int, payload: bytes) -> bytes:
+    body = _ex_pstr(name) + payload
+    return struct.pack("<II", val_type, len(body)) + body
+
+
+def _build_extf(blocks) -> bytes:
+    raw = b"".join(blocks)
+    comp = zlib.compress(raw)
+    enc = bytes(_EX_ENC[b] for b in comp)
+    return (
+        b"HEAD\x00\x00\x00\x00"
+        b"EXTF\x00\x00\x00\x00"
+        + struct.pack("<I", len(blocks))
+        + b"DATA"
+        + struct.pack("<II", len(comp), len(raw))
+        + enc
+    )
+
+
+def _sdl_cflags():
+    return subprocess.check_output(["pkg-config", "--cflags", "sdl2"], text=True).split()
+
+
+LIBSYS4_CORE = [
+    ROOT / "subprojects/libsys4/src/buffer.c",
+    ROOT / "subprojects/libsys4/src/hashtable.c",
+    ROOT / "subprojects/libsys4/src/string.c",
+    ROOT / "subprojects/libsys4/src/system.c",
+    ROOT / "subprojects/libsys4/src/utfsjis.c",
+    ROOT / "subprojects/libsys4/src/file.c",
+    ROOT / "subprojects/libsys4/src/ex.c",
+    ROOT / "subprojects/libsys4/src/archive.c",
+    ROOT / "subprojects/libsys4/src/afa.c",
+    ROOT / "subprojects/libsys4/src/afa3.c",
+    ROOT / "subprojects/libsys4/src/aar.c",
+    ROOT / "subprojects/libsys4/src/zlib.c",
+    ROOT / "subprojects/libsys4/src/ain.c",
+    ROOT / "subprojects/libsys4/src/instructions.c",
+    ROOT / "subprojects/libsys4/src/mt19937int.c",
+]
 
 
 def extract_function(rel_path: str, signature_prefix: str) -> str:
@@ -38,7 +116,7 @@ def extract_block(rel_path: str, start_marker: str, end_marker: str) -> str:
     return source[s:e]
 
 
-def compile_and_run_c(code: str, extra_sources=(), extra_includes=()) -> str:
+def compile_and_run_c(code: str, extra_sources=(), extra_includes=(), extra_flags=(), run_args=()) -> str:
     with tempfile.TemporaryDirectory() as tmp:
         c_path = Path(tmp) / "test.c"
         exe_path = Path(tmp) / "test"
@@ -62,9 +140,14 @@ def compile_and_run_c(code: str, extra_sources=(), extra_includes=()) -> str:
         cmd.append(str(c_path))
         for src in extra_sources:
             cmd.append(str(src))
+        cmd.extend(extra_flags)
         cmd.extend(["-o", str(exe_path)])
         subprocess.run(cmd, check=True)
-        res = subprocess.run([str(exe_path)], check=True, capture_output=True, text=True)
+        res = subprocess.run([str(exe_path), *run_args], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise AssertionError(
+                f"Test binary failed ({res.returncode}):\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+            )
         return res.stdout.strip()
 
 
@@ -120,6 +203,7 @@ struct heap_slot { struct page *page; int ref; };
 
 static struct ain *ain = NULL;
 static struct ex *g_test_ex = NULL;
+static uint64_t g_test_ex_gen = 1;
 static int call_stack_ptr = 1;
 static struct heap_slot heap[256];
 static struct string *g_strings[256];
@@ -137,6 +221,7 @@ static int g_ctor_calls = 0;
 static int g_org_override = -1;
 
 static const struct ex *main_ex_get_file(void) { return g_test_ex; }
+static uint64_t main_ex_get_generation(void) { return g_test_ex_gen; }
 static bool vm_globals_ready(void) { return ain != NULL && heap[0].page != NULL; }
 static bool page_index_valid(int slot) { return slot >= 0 && slot < 256 && heap[slot].page != NULL; }
 static struct page *vm_safe_get_page(int slot) { return page_index_valid(slot) ? heap[slot].page : NULL; }
@@ -556,6 +641,22 @@ int main(void) {
     assert(g_pcc_add_calls == 1); /* skipped safely! */
     g_org_override = -1;
 
+    /* 9. Generation bump refreshes cached catalog even with identical EX pointer */
+    r3[3].i = 2;
+    r3[10].i = 0; /* previously skipped mimic card becomes a valid org-2 char card */
+    g_test_ex_gen++;
+    root = cJSON_CreateObject();
+    vm_r10_populate_card_items(root);
+    assert(find_card_json(cJSON_GetObjectItem(root, "modItems"), "Mimic Ticket") != NULL);
+    cJSON_Delete(root);
+
+    /* Clearing EX clears cached catalog cleanly */
+    g_test_ex = NULL;
+    g_test_ex_gen++;
+    vm_r10_ensure_ex_catalog();
+    assert(s_r10_ex_card_count == 0);
+    assert(s_r10_ex_catalog_ex == NULL);
+
     vm_r10_free_card_meta();
     printf("ALL_R10_CARD_UNLOCK_TESTS_PASSED\n");
     return 0;
@@ -568,6 +669,236 @@ int main(void) {
             extra_sources=[ROOT / "src" / "cJSON.c"],
         )
         self.assertEqual(out, "ALL_R10_CARD_UNLOCK_TESTS_PASSED")
+
+    def test_real_mainex_v12_exposes_catalog_to_r10_modifier(self):
+        """Regression: Rance 10 is AIN v12 and loads Rance10EX.ex via MainEXFile_v12.c.
+        main_ex_get_file() must return MainEXFile_v12's readers[1] instead of NULL,
+        otherwise vm_r10_ensure_ex_catalog() sees 0 EX cards and only owned cards appear.
+        """
+        find_table_fn = extract_function(
+            "xsystem4/src/modifier.c",
+            "static const struct ex_table *vm_r10_find_ex_card_table(",
+        )
+
+        fields = [
+            (3, b"Id", 1),
+            (3, b"CharId", 0),
+            (3, b"Name", 0),
+            (1, b"OrgId", 0),
+            (1, b"F4", 0),
+            (1, b"F5", 0),
+            (1, b"F6", 0),
+            (1, b"F7", 0),
+            (1, b"BaseHP", 0),
+            (1, b"BaseATK", 0),
+            (1, b"CardType", 0),
+        ]
+
+        def _card_row(cid: bytes, ch: bytes, org: int, hp: int, atk: int, ctype: int):
+            return [
+                (3, _ex_pstr(cid)),
+                (3, _ex_pstr(ch)),
+                (3, _ex_pstr(cid)),
+                (1, struct.pack("<i", org)),
+                (1, struct.pack("<i", 0)),
+                (1, struct.pack("<i", 0)),
+                (1, struct.pack("<i", 0)),
+                (1, struct.pack("<i", 0)),
+                (1, struct.pack("<i", hp)),
+                (1, struct.pack("<i", atk)),
+                (1, struct.pack("<i", ctype)),
+            ]
+
+        base_ex = _build_extf([
+            _ex_block(
+                "卡牌数据".encode("gbk"),
+                4,
+                _ex_table(
+                    fields,
+                    [
+                        _card_row(b"Lv42 Rance", b"Rance", 1, 50, 42, 0),
+                        _card_row(b"Demon Rance", b"Rance", 8, 1500, 2000, 5),
+                        _card_row(b"Chaos Sword", b"Chaos Sword", 1, 0, 300, 10),
+                    ],
+                ),
+            ),
+        ])
+        addon_ex = _build_extf([
+            _ex_block(b"ModExtraValue", 1, struct.pack("<i", 777)),
+        ])
+
+        harness = (
+            r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "xsystem4.h"
+#include "hll/hll.h"
+#include "mainex_v12.h"
+#include "reign.h"
+#include "system4/ain.h"
+#include "system4/archive.h"
+#include "system4/ex.h"
+#include "system4/string.h"
+#include "system4/utfsjis.h"
+#include "vm/heap.h"
+#include "vm/page.h"
+#include "vm/v12.h"
+
+struct config config;
+struct ain *ain = NULL;
+struct vm_pointer *heap = NULL;
+size_t heap_size = 0;
+bool game_evenicle2 = false;
+bool game_okusama = false;
+bool game_haharanman = false;
+
+extern struct static_library lib_MainEXFile;
+extern const struct ex *main_ex_get_file(void);
+extern uint64_t main_ex_get_generation(void);
+void mainex_v12_prelink(struct static_library *library);
+
+static void *find_exported(struct static_library *lib, const char *name) {
+    for (int i = 0; lib->functions[i].name; i++) {
+        if (!strcmp(lib->functions[i].name, name))
+            return lib->functions[i].fun;
+    }
+    return NULL;
+}
+
+void static_library_replace(struct static_library *lib, const char *name, void *fun) {
+    for (int i = 0; lib->functions[i].name; i++) {
+        if (!strcmp(lib->functions[i].name, name)) {
+            lib->functions[i].fun = fun;
+            return;
+        }
+    }
+}
+
+struct page *v12_array_new(const struct ain_type *type, int size, bool init) {
+    (void)type; (void)size; (void)init; return NULL;
+}
+struct page *alloc_array(int rank, union vm_value *dimensions, enum ain_data_type type, int struc, bool init) {
+    (void)rank; (void)dimensions; (void)type; (void)struc; (void)init; return NULL;
+}
+void delete_page_vars(struct page *p) { (void)p; }
+void free_page(struct page *p) { (void)p; }
+char *gamedir_path(const char *p) { return strdup(p); }
+char *gamedir_path_icase(const char *p) { return strdup(p); }
+struct archive *RE_open_3d_archive(void) { return NULL; }
+struct archive_data *RE_archive_find_txtex(struct archive *ar, const char *model_dir) {
+    (void)ar; (void)model_dir; return NULL;
+}
+const char *display_utf0(const char *s) { return s ? s : ""; }
+
+'''
+            + find_table_fn
+            + r'''
+
+int main(int argc, char **argv) {
+    assert(argc == 3);
+    config.ex_path = argv[1];
+    sys4_set_text_gbk(true);
+
+    /* 1. Legacy MainEXFile.c path (pre-v12 games such as Rance 09) */
+    {
+        void (*init_fn)(void) = find_exported(&lib_MainEXFile, "_ModuleInit");
+        void (*fini_fn)(void) = find_exported(&lib_MainEXFile, "_ModuleFini");
+        assert(init_fn && fini_fn);
+        assert(main_ex_get_file() == NULL);
+        uint64_t g0 = main_ex_get_generation();
+        init_fn();
+        const struct ex *ex_legacy = main_ex_get_file();
+        uint64_t g1 = main_ex_get_generation();
+        assert(ex_legacy != NULL);
+        assert(g1 > g0);
+        assert(vm_r10_find_ex_card_table(ex_legacy) != NULL);
+        fini_fn();
+        assert(main_ex_get_file() == NULL);
+        assert(main_ex_get_generation() > g1);
+    }
+
+    /* 2. AIN v12 MainEXFile_v12.c path (Rance 10) */
+    {
+        ain = ain_new(12, 0);
+        ain->libraries = xcalloc(1, sizeof(struct ain_library));
+        ain->nr_libraries = 1;
+        ain->libraries[0].name = strdup("MainEXFile");
+
+        mainex_v12_prelink(&lib_MainEXFile);
+        void (*init_fn)(void) = find_exported(&lib_MainEXFile, "_ModuleInit");
+        void (*fini_fn)(void) = find_exported(&lib_MainEXFile, "_ModuleFini");
+        bool (*add_ex_fn)(struct string *) = find_exported(&lib_MainEXFile, "AddEX");
+        assert(init_fn && fini_fn && add_ex_fn);
+
+        assert(main_ex_get_file() == NULL);
+        uint64_t g0 = main_ex_get_generation();
+        init_fn();
+        const struct ex *ex_v12 = main_ex_get_file();
+        uint64_t g1 = main_ex_get_generation();
+        assert(ex_v12 != NULL);
+        assert(ex_v12 == mainex_v12_get_file());
+        assert(g1 > g0);
+
+        const struct ex_table *tbl = vm_r10_find_ex_card_table(ex_v12);
+        assert(tbl != NULL);
+        assert(tbl->nr_rows == 3);
+        assert(strcmp(tbl->rows[1][0].s->text, "Demon Rance") == 0);
+
+        /* AddEX appends blocks to readers[1] in place and bumps generation */
+        struct string *addon_path = make_string(argv[2], strlen(argv[2]));
+        assert(add_ex_fn(addon_path));
+        free_string(addon_path);
+        assert(main_ex_get_file() == ex_v12);
+        uint64_t g2 = main_ex_get_generation();
+        assert(g2 > g1);
+        assert(ex_v12->nr_blocks == 2);
+
+        fini_fn();
+        assert(main_ex_get_file() == NULL);
+        assert(main_ex_get_generation() > g2);
+        ain_free(ain);
+        ain = NULL;
+    }
+
+    printf("MAINEX_V12_R10_CATALOG_OK\n");
+    return 0;
+}
+'''
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_path = Path(tmpdir) / "Rance10EX.ex"
+            addon_path = Path(tmpdir) / "Addon.ex"
+            base_path.write_bytes(base_ex)
+            addon_path.write_bytes(addon_ex)
+            out = compile_and_run_c(
+                harness,
+                extra_sources=[
+                    ROOT / "src" / "hll" / "MainEXFile.c",
+                    ROOT / "src" / "hll" / "MainEXFile_v12.c",
+                    *LIBSYS4_CORE,
+                ],
+                extra_includes=[
+                    ROOT / "src" / "hll",
+                ],
+                extra_flags=[
+                    "-DUSE_GLES",
+                    "-Wno-unused-parameter",
+                    "-Wno-unused-function",
+                    "-Wno-sign-compare",
+                    "-Wno-type-limits",
+                    *_sdl_cflags(),
+                    "-lz",
+                    "-lm",
+                ],
+                run_args=[str(base_path), str(addon_path)],
+            )
+            self.assertEqual(out, "MAINEX_V12_R10_CATALOG_OK")
 
     def test_cross_platform_card_unlock_ui_contracts(self):
         # None of the 7 platforms should label Rance 10 card picker as "(Owned)" / "（已拥有）" anymore.

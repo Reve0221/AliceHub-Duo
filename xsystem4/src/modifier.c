@@ -195,6 +195,7 @@ static int s_last_observed_summary_mode = -1;
 #define LOCK_R02_NO_ENCOUNT       (1 << 4)
 
 extern const struct ex *main_ex_get_file(void);
+extern uint64_t main_ex_get_generation(void);
 
 /* Shift-JIS global/member names for Evenicle (Evenicle.ain v6) */
 /* NOTE: split hex escapes before [0-9a-fA-F] so C doesn't fold them into >0xFF. */
@@ -4239,6 +4240,7 @@ static struct r10_card_meta_entry *s_r10_card_meta = NULL;
 static int s_r10_card_meta_count = 0;
 static int s_r10_card_meta_cap = 0;
 static const struct ex *s_r10_ex_catalog_ex = NULL;
+static uint64_t s_r10_ex_catalog_gen = 0;
 static struct r10_ex_card_entry *s_r10_ex_cards = NULL;
 static int s_r10_ex_card_count = 0;
 static int s_r10_ex_card_cap = 0;
@@ -4266,6 +4268,7 @@ static void vm_r10_free_ex_catalog(void)
 	s_r10_ex_card_count = 0;
 	s_r10_ex_card_cap = 0;
 	s_r10_ex_catalog_ex = NULL;
+	s_r10_ex_catalog_gen = 0;
 }
 
 static void vm_r10_free_card_meta(void)
@@ -4385,10 +4388,17 @@ static void vm_r10_ensure_ex_catalog(void)
 {
 	vm_r10_ensure_card_fns();
 	const struct ex *ex = main_ex_get_file();
-	if (!ex || ex == s_r10_ex_catalog_ex)
+	uint64_t ex_gen = main_ex_get_generation();
+	if (!ex) {
+		if (s_r10_ex_catalog_ex)
+			vm_r10_free_ex_catalog();
+		return;
+	}
+	if (ex == s_r10_ex_catalog_ex && ex_gen == s_r10_ex_catalog_gen)
 		return;
 	vm_r10_free_ex_catalog();
 	s_r10_ex_catalog_ex = ex;
+	s_r10_ex_catalog_gen = ex_gen;
 	const struct ex_table *t = vm_r10_find_ex_card_table(ex);
 	if (!t || t->nr_rows == 0)
 		return;
