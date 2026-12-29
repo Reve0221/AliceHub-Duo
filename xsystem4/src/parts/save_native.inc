@@ -4185,7 +4185,8 @@ static bool npe_state_is_native_supported(const struct parts_state *state, int m
 	case PARTS_FLAT:
 		return !state->flat.stopped
 			&& state->flat.begin_seek_frame == 0
-			&& state->flat.pending_seek_delta == 0;
+			&& state->flat.pending_seek_delta == 0
+			&& state->flat.nr_disabled_layers == 0;
 	case PARTS_3DLAYER:
 		return state->layer3d.plugin < 0;
 	case PARTS_CONSTRUCTION_PROCESS: {

@@ -1895,7 +1895,7 @@ int main(void) {
         save_fn = _extract_fn_by_sig("src/parts/save.c", "static void save_message_window(")
         load_fn = _extract_fn_by_sig("src/parts/save.c", "static void load_message_window(")
         save_src = (ROOT / "src/parts/save.c").read_text(encoding="utf-8")
-        self.assertIn("#define CURRENT_SAVE_VERSION 42", save_src)
+        self.assertIn("#define CURRENT_SAVE_VERSION 43", save_src)
 
         harness = (
             r"""

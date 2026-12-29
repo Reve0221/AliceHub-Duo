@@ -768,14 +768,14 @@ static bool parse_library(struct flat *fl, struct flat_library *lib, struct buff
 			lib->cg.size = buffer_remaining(&r_payload);
 			break;
 		case FLAT_LIB_MEMORY:
-			WARNING("FLAT_LIB_MEMORY not implemented");
-			return false;
+			WARNING("FLAT_LIB_MEMORY not implemented; skipping library");
+			break;
 		case FLAT_LIB_TIMELINE:
 			if (!parse_timelines(fl, &r_payload, &lib->timeline.timelines, &lib->timeline.nr_timelines)) {
 				char *utf = sjis2utf(lib->name->text, lib->name->size);
-				WARNING("Failed to parse LIBL timeline library '%s'", utf);
+				WARNING("Failed to parse LIBL timeline library '%s' (kept %zu timelines)",
+						utf, lib->timeline.nr_timelines);
 				free(utf);
-				return false;
 			}
 			break;
 		case FLAT_LIB_STOP_MOTION:
@@ -785,8 +785,8 @@ static bool parse_library(struct flat *fl, struct flat_library *lib, struct buff
 			parse_emitter(&r_payload, &lib->emitter, fl->hdr.version);
 			break;
 		default:
-			WARNING("Unknown LIBL entry type %d", lib->type);
-			return false;
+			WARNING("Unknown LIBL entry type %d; skipping library", lib->type);
+			break;
 	}
 
 	buffer_skip(r, lib->size);

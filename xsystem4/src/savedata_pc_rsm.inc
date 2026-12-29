@@ -916,6 +916,11 @@ static bool rsm_read_xpe_state(struct rsm_ir *r, struct rsm_xpe_state *st,
 			if (stopped || begin_seek_frame != 0 || pending_seek_delta != 0)
 				return false;
 		}
+		if (version >= 43) {
+			int32_t nr_disabled = rsm_ir_i32(r);
+			if (r->err || nr_disabled < 0 || nr_disabled > 4096 || nr_disabled != 0)
+				return false;
+		}
 		return !r->err;
 	case 11: /* RECT_DETECTION */
 		if (version >= 13) {
@@ -1848,7 +1853,7 @@ static bool rsm_convert_xpe_array(struct rsave *rs, int32_t heap_idx,
 
 	struct rsm_ir r = { .slots = a->slots, .n = a->nr_slots, .pos = 4, .err = false };
 	int32_t version = rsm_ir_i32(&r);
-	if (r.err || version < 12 || version > 42)
+	if (r.err || version < 12 || version > 43)
 		return false;
 
 	/* Numeral fonts */
@@ -2188,7 +2193,7 @@ static bool rsm_convert_xpp2_array(struct rsave *rs, int32_t heap_idx,
 	struct rsm_ir r = { .slots = a->slots, .n = a->nr_slots, .pos = 5, .err = false };
 	int32_t version = rsm_ir_i32(&r);
 	int32_t total_size = rsm_ir_i32(&r);
-	if (r.err || version < 32 || version > 42 || total_size != a->nr_slots)
+	if (r.err || version < 32 || version > 43 || total_size != a->nr_slots)
 		return false;
 
 	int32_t nfonts = rsm_ir_i32(&r);

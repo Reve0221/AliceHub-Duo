@@ -533,6 +533,7 @@ static bool get_alpha_clipper_info(int alpha_clipper, GLuint *tex_out, vec4 **in
 	static uint64_t cached_clip_gen = 0;
 	static int cached_clip_no = 0;
 	static struct parts_context *cached_clip_ctx = NULL;
+	static bool cached_clip_valid = false;
 	static mat4 cached_clip_inv;
 	static GLuint cached_clip_tex = 0;
 	static float clip_min_x, clip_max_x, clip_min_y, clip_max_y;
@@ -541,25 +542,36 @@ static bool get_alpha_clipper_info(int alpha_clipper, GLuint *tex_out, vec4 **in
 	bool needs_cproc_build = (c_state->type == PARTS_CONSTRUCTION_PROCESS &&
 			c_state->cproc.needs_build && !clipper->textures_suspended);
 	if (cached_clip_gen != parts_render_gen || cached_clip_no != alpha_clipper ||
-			cached_clip_ctx != parts_current || needs_cproc_build) {
+			cached_clip_ctx != parts_current || needs_cproc_build || !cached_clip_valid) {
 		if (needs_cproc_build) {
 			flush_flat_batch();
 			flush_quad_batch();
 			parts_build_construction_process(clipper, &c_state->cproc);
 		}
 		struct parts_common *c_common = &c_state->common;
-		mat4 clip_mw;
-		parts_world_matrix(clipper, clip_mw);
-		glm_translate(clip_mw, (vec3){ c_common->origin_offset.x, c_common->origin_offset.y, 0 });
-		glm_scale(clip_mw, (vec3){ c_common->w, c_common->h, 1.0 });
-		glm_mat4_inv(clip_mw, cached_clip_inv);
-		quad_screen_aabb(clip_mw, &clip_min_x, &clip_max_x, &clip_min_y, &clip_max_y);
 		gfx_remap_texture(&c_common->texture);
 		cached_clip_tex = c_common->texture.handle;
 		cached_clip_gen = parts_render_gen;
 		cached_clip_no = alpha_clipper;
 		cached_clip_ctx = parts_current;
+		if (!cached_clip_tex || c_common->w <= 0 || c_common->h <= 0) {
+			cached_clip_valid = false;
+			return false;
+		}
+		mat4 clip_mw;
+		parts_world_matrix(clipper, clip_mw);
+		glm_translate(clip_mw, (vec3){ c_common->origin_offset.x, c_common->origin_offset.y, 0 });
+		glm_scale(clip_mw, (vec3){ c_common->w, c_common->h, 1.0 });
+		float cdet = glm_mat4_det(clip_mw);
+		if (isfinite(cdet) && fabsf(cdet) >= 1e-12f)
+			glm_mat4_inv(clip_mw, cached_clip_inv);
+		else
+			glm_mat4_zero(cached_clip_inv);
+		quad_screen_aabb(clip_mw, &clip_min_x, &clip_max_x, &clip_min_y, &clip_max_y);
+		cached_clip_valid = true;
 	}
+	if (!cached_clip_valid)
+		return false;
 
 	if (tex_out) *tex_out = cached_clip_tex;
 	if (inv_out) *inv_out = cached_clip_inv;
@@ -2625,7 +2637,8 @@ static void render_flat_item(struct parts *parts, struct parts_flat *f,
 		// cannot happen, handled above
 		break;
 	case FLAT_LIB_MEMORY:
-		// not implemented
+	default:
+		// not implemented / skipped library type
 		break;
 	}
 }

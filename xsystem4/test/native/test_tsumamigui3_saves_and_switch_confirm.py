@@ -237,15 +237,15 @@ class TestTsumamigui3ActivitySaveLoad(unittest.TestCase):
         self.assertIn("parts_activity_recover_legacy_named", save_native_src)
 
         save_src = (ROOT / "src/parts/save.c").read_text(encoding="utf-8")
-        self.assertIn("#define CURRENT_SAVE_VERSION 42", save_src)
+        self.assertIn("#define CURRENT_SAVE_VERSION 43", save_src)
         self.assertIn("parts_motion_save_snapshot_fn(&is_motion, &motion_t, &motion_end_t,", save_src)
         self.assertIn("parts_motion_restore_state(is_motion, motion_t, motion_end_t);", save_src)
         self.assertIn("parts_motion_add_global_fn", save_src)
 
         rsm_inc_src = (ROOT / "src/savedata_pc_rsm.inc").read_text(encoding="utf-8")
         self.assertIn("if (r.err || na != 0) goto fail_parts;", rsm_inc_src)
-        self.assertIn("if (r.err || version < 12 || version > 42)", rsm_inc_src)
-        self.assertIn("if (r.err || version < 32 || version > 42 || total_size != a->nr_slots)", rsm_inc_src)
+        self.assertIn("if (r.err || version < 12 || version > 43)", rsm_inc_src)
+        self.assertIn("if (r.err || version < 32 || version > 43 || total_size != a->nr_slots)", rsm_inc_src)
         self.assertIn("if (version >= 38)", rsm_inc_src)
 
         c_code = r"""

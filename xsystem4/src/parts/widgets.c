@@ -600,10 +600,10 @@ static struct parts *find_radio_button_box_parent(int child_no)
 	return NULL;
 }
 
-void parts_widget_check(struct parts *parts, bool checked)
+static void parts_widget_set_checked(struct parts *parts, bool checked, bool require_enabled)
 {
 	struct parts_widget *w = parts->widget;
-	if (!w || !w->enabled || parts->component_type != 1 || w->checked == checked) return;
+	if (!w || (require_enabled && !w->enabled) || parts->component_type != 1 || w->checked == checked) return;
 	struct parts *rbox = find_radio_button_box_parent(parts->no);
 	if (rbox) {
 		if (!checked)
@@ -629,7 +629,17 @@ void parts_widget_check(struct parts *parts, bool checked)
 	parts_msg_push(parts, PARTS_MSG_CHECK_CHANGED, "b", checked);
 	parts_dirty(parts);
 }
-void PE_CheckBoxChecked(int no, bool checked) { checkbox(no); parts_widget_check(parts_get(no), checked); }
+
+void parts_widget_check(struct parts *parts, bool checked)
+{
+	parts_widget_set_checked(parts, checked, true);
+}
+
+void PE_CheckBoxChecked(int no, bool checked)
+{
+	checkbox(no);
+	parts_widget_set_checked(parts_get(no), checked, false);
+}
 bool PE_IsCheckBoxChecked(int no) { return checkbox(no)->checked; }
 
 void PE_SetCheckBoxColor(int no, int r, int g, int b)

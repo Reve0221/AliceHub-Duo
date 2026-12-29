@@ -528,6 +528,8 @@ struct parts_flat {
 	struct string **proxy_cg_names;
 	// Indexed by library index. Only entries for STOP_MOTION libraries have lib_indices populated.
 	struct flat_stop_motion_frames *stop_motion_frames;
+	struct string **disabled_layers;
+	size_t nr_disabled_layers;
 };
 
 struct movie_context;
@@ -1308,6 +1310,7 @@ struct flat_key_stack {
 	int count;
 	struct parts_flat_asset *asset;
 	const int *timeline_lib_idx;
+	struct parts_flat *flat_instance;
 };
 
 typedef void (*flat_emitter_particle_fn)(const struct flat_emitter_particle *p,

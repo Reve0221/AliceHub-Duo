@@ -31,7 +31,7 @@
 #include "sprite.h"
 #include "../hll/iarray.h"
 
-#define CURRENT_SAVE_VERSION 42
+#define CURRENT_SAVE_VERSION 43
 #define MIN_SINGLE_PART_SAVE_VERSION 32
 
 static struct parts_context *back_scene;
@@ -1024,6 +1024,35 @@ static struct flat_layer_state *load_flat_layer_state(struct iarray_reader *r,
 	return s;
 }
 
+static void apply_flat_disabled_layers(struct flat *fl, struct flat_layer_state *s,
+		struct flat_timeline *timelines, size_t nr_timelines,
+		struct string *const *disabled, size_t nr_disabled, int depth)
+{
+	if (!fl || !s || !timelines || !disabled || !nr_disabled || depth > FLAT_MAX_ANCESTOR_DEPTH)
+		return;
+	size_t n = min(s->nr_timelines, nr_timelines);
+	for (size_t i = 0; i < n; i++) {
+		if (timelines[i].name) {
+			for (size_t d = 0; d < nr_disabled; d++) {
+				if (disabled[d] && !strcmp(timelines[i].name->text, disabled[d]->text)) {
+					s->disabled_timelines[i] = true;
+					break;
+				}
+			}
+		}
+		if (timelines[i].type == FLAT_TIMELINE_GRAPHIC && s->children && s->children[i]
+				&& timelines[i].library_name) {
+			int lib_idx = parts_flat_find_library(fl, timelines[i].library_name->text);
+			if (lib_idx >= 0 && fl->libraries[lib_idx].type == FLAT_LIB_TIMELINE) {
+				apply_flat_disabled_layers(fl, s->children[i],
+						fl->libraries[lib_idx].timeline.timelines,
+						fl->libraries[lib_idx].timeline.nr_timelines,
+						disabled, nr_disabled, depth + 1);
+			}
+		}
+	}
+}
+
 static void save_parts_flat(struct iarray_writer *w, struct parts_flat *flat)
 {
 	iarray_write_string_or_null(w, flat->name);
@@ -1034,6 +1063,9 @@ static void save_parts_flat(struct iarray_writer *w, struct parts_flat *flat)
 	iarray_write(w, flat->begin_seek_frame);
 	iarray_write(w, flat->pending_seek_delta);
 	save_flat_layer_state(w, flat->root_state);
+	iarray_write(w, (int)flat->nr_disabled_layers);
+	for (size_t i = 0; i < flat->nr_disabled_layers; i++)
+		iarray_write_string_or_null(w, flat->disabled_layers[i]);
 }
 
 static void load_parts_flat(struct iarray_reader *r, struct parts *parts,
@@ -1060,6 +1092,48 @@ static void load_parts_flat(struct iarray_reader *r, struct parts *parts,
 			flat->root_state = loaded;
 		} else {
 			parts_flat_layer_state_free(loaded);
+		}
+	}
+	if (version >= 43) {
+		int nr_disabled = iarray_read(r);
+		if (r->error || nr_disabled < 0 || nr_disabled > 4096) {
+			r->error = 1;
+			return;
+		}
+		if (nr_disabled > 0) {
+			struct string **list = xcalloc((size_t)nr_disabled, sizeof(*list));
+			size_t count = 0;
+			for (int i = 0; i < nr_disabled && !r->error; i++) {
+				struct string *layer = iarray_read_string_or_null(r);
+				if (!layer)
+					continue;
+				if (flat->flat) {
+					bool dup = false;
+					for (size_t j = 0; j < count; j++) {
+						if (!strcmp(list[j]->text, layer->text)) {
+							dup = true;
+							break;
+						}
+					}
+					if (!dup)
+						list[count++] = layer;
+					else
+						free_string(layer);
+				} else {
+					free_string(layer);
+				}
+			}
+			if (!r->error && flat->flat && count > 0) {
+				flat->disabled_layers = list;
+				flat->nr_disabled_layers = count;
+				apply_flat_disabled_layers(flat->flat, flat->root_state,
+						flat->flat->timelines, flat->flat->nr_timelines,
+						flat->disabled_layers, flat->nr_disabled_layers, 0);
+			} else {
+				for (size_t i = 0; i < count; i++)
+					free_string(list[i]);
+				free(list);
+			}
 		}
 	}
 }
