@@ -2100,7 +2100,13 @@ final class GameLibrary: ObservableObject {
             SaveSyncSession.begin(game: saveName, onSyncStateChange: { [weak self] syncing in
                 self?.launchSyncing = syncing
             }) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
+                // Schedule engine entry via a RunLoop.main Timer rather than
+                // DispatchQueue.main.async/asyncAfter. The blocking engine main()
+                // pumps CFRunLoop via SDL_PumpEvents(); running it inside a
+                // DispatchQueue.main block permanently occupies GCD's serial main
+                // queue, deadlocking UIKit touch/window/scene delivery,
+                // NotificationCenter(.main) observers, and modifier button layout.
+                let timer = Timer(timeInterval: 0.01, repeats: false) { _ in
                     let previousDirectory = open(".", O_RDONLY)
                     let previousStdout = dup(STDOUT_FILENO)
                     let previousStderr = dup(STDERR_FILENO)
@@ -2232,6 +2238,7 @@ final class GameLibrary: ObservableObject {
                     }
                     for argument in argv { free(argument) }
                 }
+                RunLoop.main.add(timer, forMode: .default)
             }
         } catch { self.error = error.localizedDescription }
     }

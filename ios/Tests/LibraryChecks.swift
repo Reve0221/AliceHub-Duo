@@ -74,7 +74,18 @@ private func recordUpscaler(for engine: GameEngine) {
     )
 }
 
+private func assertMainQueueNotBlockedByEngine() {
+    var drained = false
+    DispatchQueue.main.async { drained = true }
+    let deadline = Date().addingTimeInterval(0.5)
+    while !drained && Date() < deadline {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    precondition(drained, "Blocking engine entry must not run inside DispatchQueue.main")
+}
+
 func xsystem4_main(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32 {
+    assertMainQueueNotBlockedByEngine()
     precondition(argc > 1)
     engineLaunches.append(String(cString: argv![Int(argc) - 1]!))
     recordUpscaler(for: .system4)
@@ -85,12 +96,14 @@ func xsystem4_main(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePoin
     return 0
 }
 func xsystem35_main(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32 {
+    assertMainQueueNotBlockedByEngine()
     recordUpscaler(for: .system3)
     lastSys35FontScaleEnv = getenv("XSYS35_FONT_SCALE").map { String(cString: $0) }
     lastSys35DisplayScale = ModifierBridge.lastDisplayScale
     return 0
 }
 func system3_main(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32 {
+    assertMainQueueNotBlockedByEngine()
     recordUpscaler(for: .legacySystem3)
     return 0
 }
