@@ -2239,6 +2239,27 @@ static void limit_evenicle_backlog_width(struct activity *a)
 		text->states[0].text.layout_width_limit = (int)width;
 }
 
+static void reset_activity_committed_matrices(struct activity *a)
+{
+	if (!a || !parts_v2)
+		return;
+	bool any = false;
+	for (struct activity_part *ap = a->parts; ap; ap = ap->next) {
+		struct parts *p = parts_try_get(ap->no);
+		if (!p)
+			continue;
+		memset(p->committed_matrix, 0, sizeof(p->committed_matrix));
+		p->committed_matrix[0][0] = 1.0f;
+		p->committed_matrix[1][1] = 1.0f;
+		p->committed_matrix[2][2] = 1.0f;
+		p->committed_matrix[3][3] = 1.0f;
+		parts_mark_transform_dirty(p);
+		any = true;
+	}
+	if (any && parts_current)
+		parts_current->pending_v2_update = true;
+}
+
 static bool parse_binary_pact_stream_impl(struct string *act_name, const uint8_t *buf, size_t size,
 		bool recover_only)
 {
@@ -3083,8 +3104,10 @@ static bool parse_binary_pact_stream_impl(struct string *act_name, const uint8_t
 		PE_ReleaseActivity(act_name, NULL);
 		return false;
 	}
-	if (!recover_only)
+	if (!recover_only) {
 		PE_UpdateComponent(0);
+		reset_activity_committed_matrices(a);
+	}
 	limit_evenicle_backlog_width(a);
 	return true;
 }
@@ -3216,6 +3239,7 @@ bool PE_ReadActivityFile(struct string *name, struct string *file, bool edit)
 	for (unsigned i = 0; i < layout->tree->nr_children; i++) load_part_links(a, &layout->tree->children[i]);
 	current_pact_sjis_under_gbk = prev_sjis_under_gbk;
 	PE_UpdateComponent(0);
+	reset_activity_committed_matrices(a);
 	limit_evenicle_backlog_width(a);
 	ex_free(ex);
 	return true;

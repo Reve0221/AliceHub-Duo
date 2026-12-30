@@ -799,6 +799,7 @@ struct parts_context {
 	uint64_t next_z_seq;
 	uint64_t text_layout_gen;
 	bool full_tree_dirty;
+	bool pending_v2_update;
 	int activity_unlinked_binds;
 	uint32_t ui_transition_gen;
 };

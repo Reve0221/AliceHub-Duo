@@ -652,7 +652,8 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 			if (parts_began_click)
 				parts_msg_push(parts, PARTS_MSG_MOUSE_LEAVE, "ii", cur_pos.x, cur_pos.y);
 		}
-		parts_set_state(parts, PARTS_STATE_DEFAULT);
+		if (was_hovered || click_down_parts == parts->no || drag_parts == parts)
+			parts_set_state(parts, PARTS_STATE_DEFAULT);
 		parts_input_reset_part(parts);
 		return;
 	}

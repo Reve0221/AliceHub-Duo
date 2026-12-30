@@ -3334,6 +3334,7 @@ void parts_end_session(void)
 	parts_frame_did_heavy_load = false;
 	live_context.z_dirty = false;
 	live_context.full_tree_dirty = false;
+	live_context.pending_v2_update = false;
 	live_context.next_z_seq = 0;
 	live_context.text_layout_gen = 0;
 	live_context.activity_unlinked_binds = 0;
@@ -3508,6 +3509,7 @@ void PE_UpdateComponent(possibly_unused int passed_time)
 			|| v2_synced_view_h != config.view_height;
 		bool needs_v2_update = had_dirty_list
 			|| full_update
+			|| parts_current->pending_v2_update
 			|| v2_synced_render_gen != parts_render_gen;
 		if (needs_v2_update) {
 			parts_current->full_tree_dirty = full_update;
@@ -3536,6 +3538,7 @@ void PE_UpdateComponent(possibly_unused int passed_time)
 				}
 			}
 			parts_current->full_tree_dirty = false;
+			parts_current->pending_v2_update = false;
 			if (parts_render_gen != gen_start) {
 				PARTS_LIST_FOREACH(parts) {
 					if (parts->world_matrix_self == parts && parts->world_matrix_gen >= gen_start)
