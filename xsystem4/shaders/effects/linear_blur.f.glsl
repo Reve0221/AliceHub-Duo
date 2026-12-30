@@ -18,6 +18,7 @@ uniform sampler2D tex;   // the new scene
 uniform sampler2D old;   // the old scene
 uniform vec2 resolution; // the screen resolution
 uniform float progress;  // effect progress (0..1)
+uniform float param;     // 0: horizontal, 1: vertical
 
 in vec2 tex_coord;
 out vec4 frag_color;
@@ -30,11 +31,12 @@ vec3 get_pixel(vec2 xy, float fade) {
 
 void main() {
         vec2 p = tex_coord * resolution;
+        vec2 axis = param > 0.5 ? vec2(0.0, 1.0) : vec2(1.0, 0.0);
 	// 1 - (x - 1)^2
 	float fade_progress = 1.0 - pow(progress - 1.0, 2.0); // (0..0.5..1) -> (0..1) [parabolic]
 	// sin(PI*x)^4
 	float blur_size = pow(sin(PI * progress), 4.0); // (0..0.5..1) -> (0..1..0) [sine wave ^ 4]
-	float blur_half = (blur_size * resolution.x) / 2.0;
+	float blur_half = (blur_size * dot(resolution, axis)) / 2.0;
 	const int MAX_TAPS = 24;
 	float step_px = max(2.0, blur_half / float(MAX_TAPS));
 
@@ -48,8 +50,8 @@ void main() {
 		float i = 1.0 + float(tap - 1) * step_px;
 		if (i > blur_half)
 			break;
-		avg += get_pixel(vec2(p.x + i, p.y) / resolution, fade_progress);
-		avg += get_pixel(vec2(p.x - i, p.y) / resolution, fade_progress);
+		avg += get_pixel((p + i * axis) / resolution, fade_progress);
+		avg += get_pixel((p - i * axis) / resolution, fade_progress);
 		count += 2.0;
         }
 

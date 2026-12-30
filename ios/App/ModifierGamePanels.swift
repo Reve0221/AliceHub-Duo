@@ -454,9 +454,9 @@ struct ModifierGamePanel {
             ],
             resources: [ModifierField("gold", "金钱"), ModifierField("luck", "幸运")], characters: exSb),
         ModifierGamePanel("dorapeko", "饥饿的龙",
-            locks: ["我方满 HP", "锁定高爱情度", "我方无限行动"],
+            locks: ["我方满 HP", "锁定高爱情度"],
             cheats: [
-                cheat("重置我方行动", ["cheat": "fullHeal"]),
+                cheat("全员回满 HP", ["cheat": "fullHeal"]),
                 boostAll(exDp),
             ], characters: exDp),
         ModifierGamePanel("haruurare", "春风物语",
@@ -468,7 +468,7 @@ struct ModifierGamePanel {
                 boostAll(exHu),
             ],
             resources: [
-                ModifierField("gold", "金钱"), ModifierField("credit", "信用点数"), ModifierField("quota", "上缴额度"),
+                ModifierField("gold", "金钱"), ModifierField("credit", "信用等级（最高 3）"), ModifierField("quota", "上缴额度"),
             ], characters: exHu),
         ModifierGamePanel("oyakorankan", "母女乱馆",
             locks: ["满爱情防卫值", "满星级评价", "清空受孕槽", "敌方能力清零"],

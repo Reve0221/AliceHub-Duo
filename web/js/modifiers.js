@@ -492,7 +492,7 @@ export const SYS4_MODIFIER_SPECS = Object.freeze({
   yorugakuru: { locks: ['Infinite money', 'Lock party HP', 'Block debuffs', 'Casual boosts'] },
   waidonyo: { locks: ['Lock party HP', 'Infinite gold', 'One-hit defeats'] },
   sanbiki: { locks: ['Infinite gold', 'Lock party HP', 'Max luck', 'Infinite items'] },
-  dorapeko: { locks: ['Lock party HP', 'Max affection', 'Unlimited actions'] },
+  dorapeko: { locks: ['Lock party HP', 'Max affection'] },
   haruurare: { locks: ['Infinite money', 'Lock girl HP', 'Max credit'] },
   oyakorankan: { locks: ['Lock Love Guard', 'Max win stars', 'Zero fertilization', 'Zero enemy power'] },
   tsumashibori: { locks: ['Infinite money', 'Lock HP & stamina', 'Max affection, zero jealousy', 'Weaken rivals', 'Infinite items'] },

@@ -41,7 +41,12 @@ static int seeded;
 void init_libraries(void) {}
 void modifier_on_ain_init(void) {}
 void modifier_before_method(void) {}
-void modifier_after_method_return(void) {}
+static int returns, first_return = -1;
+void modifier_after_method_return(void)
+{
+	if (!returns++)
+		first_return = call_stack[call_stack_ptr - 1].fno;
+}
 void math_seed_for_new_session(void) { seeded++; }
 void quicksave_cancel_pending(void) {}
 void screenshot_cancel_pending(void) {}
@@ -86,6 +91,38 @@ static int run(void)
 
 
 class ScriptVmTests(unittest.TestCase):
+    def test_games_with_a_return_hook_reach_it(self):
+        out = compile_and_run(VM_PRELUDE + r'''
+static int returns_of_callee(void)
+{
+	new_program(6, 0);
+	begin_function(1, "SceneBattle@calcResult");
+	op1(PUSH, 7); op(RETURN); op1(ENDFUNC, 1);
+	begin_function(0, "main");
+	op1(CALLFUNC, 1); op(RETURN);
+	returns = 0;
+	assert(run() == 7);
+	return returns;
+}
+
+int main(void)
+{
+	assert(returns_of_callee() == 0);
+
+	// The hook has to run while the frame of the returning function is still there.
+	bool *games[] = { &game_rance01, &game_rance02, &game_rance03, &game_rance8, &game_rance9, &game_daiteikoku };
+	for (int i = 0; i < 6; i++) {
+		*games[i] = true;
+		first_return = -1;
+		assert(returns_of_callee() >= 1 && first_return == 1);
+		*games[i] = false;
+	}
+	puts("OK");
+	return 0;
+}
+''', VM_SOURCES, VM_FLAGS)
+        self.assertIn("OK", out)
+
     def test_getpart_jump_global_reference_and_seed(self):
         out = compile_and_run(VM_PRELUDE + r'''
 static jmp_buf jumped;

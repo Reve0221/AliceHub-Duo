@@ -1622,8 +1622,11 @@ static void polygon_mask_draw(struct effect *eff, float progress) {
 	struct polygon_mask_effect *this = (struct polygon_mask_effect *)eff;
 	int w = eff->dst_rect.w;
 	int h = eff->dst_rect.h;
+	// The polygon is a hole in the upper texture. Where it shrinks, the old
+	// scene is what remains visible in it.
+	bool shrink = eff->type == EFFECT_PENTAGRAM_OUT_IN || eff->type == EFFECT_HEXAGRAM_OUT_IN;
 	SDL_SetRenderTarget(gfx_renderer, this->tx_tmp);
-	render_effect_texture(eff->tx_old, NULL, NULL);
+	render_effect_texture(shrink ? eff->tx_new : eff->tx_old, NULL, NULL);
 	switch (eff->type) {
 	case EFFECT_PENTAGRAM_IN_OUT:
 		draw_pentagram(w / 2, h / 2, max(w, h) * progress, M_PIf * progress);
@@ -1650,7 +1653,7 @@ static void polygon_mask_draw(struct effect *eff, float progress) {
 		assert(!"Cannot happen");
 	}
 	SDL_SetRenderTarget(gfx_renderer, NULL);
-	render_effect_texture(eff->tx_new, NULL, &eff->dst_rect);
+	render_effect_texture(shrink ? eff->tx_old : eff->tx_new, NULL, &eff->dst_rect);
 	SDL_SetTextureBlendMode(this->tx_tmp, SDL_BLENDMODE_BLEND);
 	sdl_RenderTexture(gfx_renderer, this->tx_tmp, NULL, &eff->dst_rect);
 }

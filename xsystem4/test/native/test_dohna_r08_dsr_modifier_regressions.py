@@ -999,7 +999,8 @@ static bool game_evenicle = false;
 static bool game_sengokurance = false;
 static bool game_rance01 = false;
 static bool game_rance02 = false;
-static bool game_rance03 = false;
+static bool game_rance03 = false, game_daiteikoku = false;
+static int s_dt_fn_calc_result = -1;
 static bool game_rance8 = false;
 static bool game_rance9 = false;
 

@@ -4071,7 +4071,7 @@ export const SYS4_FULL_CATALOG = Object.freeze({
         "bit": 16,
         "zh": "我方星域满治安",
         "en": "Max Star Peace",
-        "ja": "自国治安100"
+        "ja": "自国治安最大"
       }
     ],
     "locks": [
@@ -5253,24 +5253,17 @@ export const SYS4_FULL_CATALOG = Object.freeze({
         "zh": "满好感度",
         "en": "Max Affection",
         "ja": "好感度最大"
-      },
-      {
-        "bit": 4,
-        "zh": "我方无限行动",
-        "en": "Unlimited Actions",
-        "ja": "味方無限行動"
       }
     ],
     "locks": [
       "Party Full HP",
-      "Max Affection",
-      "Unlimited Actions"
+      "Max Affection"
     ],
     "actions": [
       {
-        "zh": "全员回满 HP 并重置行动",
-        "en": "Full Heal & Reset Actions",
-        "ja": "全員全回復・行動リセット",
+        "zh": "全员回满 HP",
+        "en": "Full Heal",
+        "ja": "全員全回復",
         "payload": {
           "cheat": "fullHeal"
         },
@@ -5450,9 +5443,9 @@ export const SYS4_FULL_CATALOG = Object.freeze({
         "key": "credit",
         "actionKey": "credit",
         "stateKey": "credit",
-        "zh": "信用点数",
-        "en": "Credit",
-        "ja": "信用ポイント"
+        "zh": "信用等级（最高 3）",
+        "en": "Credit (max 3)",
+        "ja": "信用度（最大 3）"
       },
       {
         "key": "quota",

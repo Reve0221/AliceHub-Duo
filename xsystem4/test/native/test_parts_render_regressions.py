@@ -1377,15 +1377,18 @@ typedef struct texture { GLuint handle; int w, h; bool opaque; unsigned int ctx_
 struct shader { GLuint program; void (*prepare)(void *, void *); };
 struct effect_shader { struct shader s; const char *f_path; GLint old, resolution, progress; };
 typedef void (*gfx_reset_callback)(void *);
-enum effect { EFFECT_CROSSFADE = 1, EFFECT_BLUR_CROSSFADE = 2, NR_EFFECTS = 3 };
-static const char *effect_names[NR_EFFECTS] = { NULL, "CROSSFADE", "BLUR_CROSSFADE" };
+enum effect { EFFECT_CROSSFADE = 1, EFFECT_BLUR_CROSSFADE = 2, EFFECT_AMAP_CROSSFADE = 3, NR_EFFECTS = 4 };
+static const char *effect_names[NR_EFFECTS] = { NULL, "CROSSFADE", "BLUR_CROSSFADE", "AMAP_CROSSFADE" };
 static void (*effect_functions[NR_EFFECTS])(Texture *, Texture *, Texture *, float) = {0};
 static struct effect_shader crossfade_shader = { .f_path = "cf" };
 static struct effect_shader blur_crossfade_shader = { .f_path = "bcf" };
+static struct effect_shader amap_crossfade_shader = { .f_path = "amap" };
 static struct effect_shader *effect_shaders[NR_EFFECTS] = {
     [EFFECT_CROSSFADE] = &crossfade_shader,
     [EFFECT_BLUR_CROSSFADE] = &blur_crossfade_shader,
+    [EFFECT_AMAP_CROSSFADE] = &amap_crossfade_shader,
 };
+static Texture effect_mask;
 static struct { bool on; enum effect type; Texture old, view; } effect = {0};
 static bool effect_reset_registered = false;
 static gfx_reset_callback registered_cb = NULL;
@@ -1407,6 +1410,7 @@ static void gfx_reset_view(void) {}
 ''' + '\n'.join([
             function('src/effect.c', 'static void effect_on_gl_reset'),
             function('src/effect.c', 'static void ensure_effect_reset_registered'),
+            function('src/effect.c', 'static struct effect_shader *get_effect_shader'),
             function('src/effect.c', 'int effect_init'),
             function('src/effect.c', 'int effect_fini'),
             function('src/effect.c', 'void effect_end_session'),
@@ -1432,6 +1436,17 @@ int main(void) {
     assert(!effect_reset_registered && crossfade_shader.s.program == 0);
     assert(effect_init(EFFECT_CROSSFADE) == 1);
     assert(register_calls == 2 && shader_loads == 3 && crossfade_shader.s.program == 503);
+
+    // The alpha map effect is a crossfade until it has a mask, which survives a context reset.
+    assert(effect_init(EFFECT_AMAP_CROSSFADE) == 1 && shader_loads == 3);
+    effect_mask.handle = 7;
+    assert(effect_init(EFFECT_AMAP_CROSSFADE) == 1 && amap_crossfade_shader.s.program == 504);
+    GLuint mask = effect_mask.handle;
+    effect_mask.handle = 8;
+    registered_cb(NULL);
+    assert(mask == 1007 && effect_mask.handle == 1008 && !amap_crossfade_shader.s.program);
+    effect_end_session();
+    assert(!effect_mask.handle);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

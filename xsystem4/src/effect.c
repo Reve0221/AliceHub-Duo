@@ -17,6 +17,9 @@
 #include <stdlib.h>
 #include <math.h>
 #include <SDL.h>
+#include "system4/cg.h"
+
+#include "asset_manager.h"
 #include "effect.h"
 #include "gfx/gfx.h"
 #include "system4.h"
@@ -84,7 +87,11 @@ struct effect_shader {
 	GLint old;
 	GLint resolution;
 	GLint progress;
+	GLint param;
+	GLint mask;
+	GLint mask_size;
 	const char *f_path;
+	float param_value; // selects a variant of the shader
 };
 
 struct effect_data {
@@ -101,6 +108,20 @@ static struct {
 	Texture view;
 } effect = {0};
 
+// The alpha map of EFFECT_AMAP_CROSSFADE. It stays set until the next one.
+static Texture effect_mask;
+
+bool effect_set_mask(int cg_no)
+{
+	gfx_delete_texture(&effect_mask);
+	struct cg *cg = asset_cg_load(cg_no);
+	if (!cg)
+		return false;
+	gfx_init_texture_with_cg(&effect_mask, cg);
+	cg_free(cg);
+	return true;
+}
+
 static void prepare_effect_shader(struct gfx_render_job *job, void *data)
 {
 	struct effect_shader *s = (struct effect_shader*)job->shader;
@@ -113,6 +134,13 @@ static void prepare_effect_shader(struct gfx_render_job *job, void *data)
 
 	glUniform2f(s->resolution, d->dst->w, d->dst->h);
 	glUniform1f(s->progress, d->progress);
+	glUniform1f(s->param, s->param_value);
+	if (s->mask >= 0) {
+		glActiveTexture(GL_TEXTURE2);
+		glBindTexture(GL_TEXTURE_2D, effect_mask.handle);
+		glUniform1i(s->mask, 2);
+		glUniform2f(s->mask_size, effect_mask.w, effect_mask.h);
+	}
 }
 
 static void load_effect_shader(struct effect_shader *s)
@@ -121,6 +149,9 @@ static void load_effect_shader(struct effect_shader *s)
 	s->old = glGetUniformLocation(s->s.program, "old");
 	s->resolution = glGetUniformLocation(s->s.program, "resolution");
 	s->progress = glGetUniformLocation(s->s.program, "progress");
+	s->param = glGetUniformLocation(s->s.program, "param");
+	s->mask = glGetUniformLocation(s->s.program, "mask");
+	s->mask_size = glGetUniformLocation(s->s.program, "mask_size");
 	s->s.prepare = prepare_effect_shader;
 }
 
@@ -151,7 +182,9 @@ static void render_effect_shader(struct effect_shader *shader, Texture *dst, Tex
 	gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
 }
 
-#define EFFECT_SHADER(path) { .s = { .prepare = prepare_effect_shader }, .f_path = path}
+#define EFFECT_SHADER_PARAM(path, param) \
+	{ .s = { .prepare = prepare_effect_shader }, .f_path = path, .param_value = param }
+#define EFFECT_SHADER(path) EFFECT_SHADER_PARAM(path, 0.0f)
 static struct effect_shader crossfade_shader = EFFECT_SHADER("shaders/effects/crossfade.f.glsl");
 static struct effect_shader crossfade_lr_shader = EFFECT_SHADER("shaders/effects/crossfade_lr.f.glsl");
 static struct effect_shader crossfade_up_down_shader = EFFECT_SHADER("shaders/effects/crossfade_up_down.f.glsl");
@@ -168,6 +201,23 @@ static struct effect_shader blur_fadeout_shader = EFFECT_SHADER("shaders/effects
 static struct effect_shader blur_crossfade_shader = EFFECT_SHADER("shaders/effects/blur_crossfade.f.glsl");
 static struct effect_shader vwave_scroll_crossfade_shader = EFFECT_SHADER("shaders/effects/vwave_scroll_crossfade.f.glsl");
 static struct effect_shader vwave_crossfade_shader = EFFECT_SHADER("shaders/effects/vwave_crossfade.f.glsl");
+static struct effect_shader amap_crossfade_shader = EFFECT_SHADER("shaders/effects/amap_crossfade.f.glsl");
+static struct effect_shader blind_down_lr_shader = EFFECT_SHADER("shaders/effects/blind_down_lr.f.glsl");
+static struct effect_shader zoom_blend_blur_shader = EFFECT_SHADER("shaders/effects/zoom_blend_blur.f.glsl");
+static struct effect_shader pentagram_in_out_shader = EFFECT_SHADER_PARAM("shaders/effects/star.f.glsl", 0.0f);
+static struct effect_shader hexagram_in_out_shader = EFFECT_SHADER_PARAM("shaders/effects/star.f.glsl", 1.0f);
+static struct effect_shader pentagram_out_in_shader = EFFECT_SHADER_PARAM("shaders/effects/star.f.glsl", 2.0f);
+static struct effect_shader hexagram_out_in_shader = EFFECT_SHADER_PARAM("shaders/effects/star.f.glsl", 3.0f);
+static struct effect_shader rotate_in_shader = EFFECT_SHADER_PARAM("shaders/effects/rotate.f.glsl", 1.0f);
+static struct effect_shader rotate_out_cw_shader = EFFECT_SHADER_PARAM("shaders/effects/rotate.f.glsl", 2.0f);
+static struct effect_shader rotate_in_cw_shader = EFFECT_SHADER_PARAM("shaders/effects/rotate.f.glsl", 3.0f);
+static struct effect_shader polygon_rotate_y_shader = EFFECT_SHADER_PARAM("shaders/effects/polygon_rotate.f.glsl", 0.0f);
+static struct effect_shader polygon_rotate_x_shader = EFFECT_SHADER_PARAM("shaders/effects/polygon_rotate.f.glsl", 1.0f);
+static struct effect_shader polygon_rotate_y_cw_shader = EFFECT_SHADER_PARAM("shaders/effects/polygon_rotate.f.glsl", 2.0f);
+static struct effect_shader polygon_rotate_x_cw_shader = EFFECT_SHADER_PARAM("shaders/effects/polygon_rotate.f.glsl", 3.0f);
+static struct effect_shader vertical_bar_blur_shader = EFFECT_SHADER_PARAM("shaders/effects/linear_blur.f.glsl", 1.0f);
+static struct effect_shader horizontal_zigzag_shader = EFFECT_SHADER_PARAM("shaders/effects/zigzag_crossfade.f.glsl", 1.0f);
+static struct effect_shader crossfade_rl_shader = EFFECT_SHADER_PARAM("shaders/effects/crossfade_lr.f.glsl", 1.0f);
 
 static struct effect_shader *effect_shaders[NR_EFFECTS] = {
 	[EFFECT_CROSSFADE] = &crossfade_shader,
@@ -186,7 +236,38 @@ static struct effect_shader *effect_shaders[NR_EFFECTS] = {
 	[EFFECT_BLUR_CROSSFADE] = &blur_crossfade_shader,
 	[EFFECT_VWAVE_SCROLL_CROSSFADE] = &vwave_scroll_crossfade_shader,
 	[EFFECT_VWAVE_CROSSFADE] = &vwave_crossfade_shader,
+	[EFFECT_AMAP_CROSSFADE] = &amap_crossfade_shader,
+	[EFFECT_AMAP_CROSSFADE2] = &amap_crossfade_shader,
+	[EFFECT_BLIND_DOWN_LR] = &blind_down_lr_shader,
+	[EFFECT_ZOOM_BLEND_BLUR] = &zoom_blend_blur_shader,
+	[EFFECT_PENTAGRAM_IN_OUT] = &pentagram_in_out_shader,
+	[EFFECT_PENTAGRAM_OUT_IN] = &pentagram_out_in_shader,
+	[EFFECT_HEXAGRAM_IN_OUT] = &hexagram_in_out_shader,
+	[EFFECT_HEXAGRAM_OUT_IN] = &hexagram_out_in_shader,
+	[EFFECT_ROTATE_IN] = &rotate_in_shader,
+	[EFFECT_ROTATE_OUT_CW] = &rotate_out_cw_shader,
+	[EFFECT_ROTATE_IN_CW] = &rotate_in_cw_shader,
+	[EFFECT_POLYGON_ROTATE_Y] = &polygon_rotate_y_shader,
+	[EFFECT_POLYGON_ROTATE_Y_CW] = &polygon_rotate_y_cw_shader,
+	[EFFECT_POLYGON_ROTATE_X] = &polygon_rotate_x_shader,
+	[EFFECT_POLYGON_ROTATE_X_CW] = &polygon_rotate_x_cw_shader,
+	[EFFECT_VERTICAL_BAR_BLUR] = &vertical_bar_blur_shader,
+	[EFFECT_VERTICAL_BAR_BLUR_HD] = &vertical_bar_blur_shader,
+	[EFFECT_LINEAR_BLUR_HD] = &linear_blur_shader,
+	[EFFECT_HORIZONTAL_ZIGZAG] = &horizontal_zigzag_shader,
+	[EFFECT_CROSSFADE_RL] = &crossfade_rl_shader,
 };
+
+static struct effect_shader *get_effect_shader(int type)
+{
+	// An alpha map effect needs its mask.
+	if (effect_shaders[type] == &amap_crossfade_shader) {
+		gfx_remap_texture(&effect_mask);
+		if (!effect_mask.handle)
+			return &crossfade_shader;
+	}
+	return effect_shaders[type];
+}
 
 static void effect_fadeout(Texture *dst, Texture *old, Texture *new, float rate)
 {
@@ -300,6 +381,7 @@ static bool effect_reset_registered = false;
 void effect_end_session(void)
 {
 	effect_fini();
+	gfx_delete_texture(&effect_mask);
 	for (int i = 0; i < NR_EFFECTS; i++) {
 		if (effect_shaders[i])
 			effect_shaders[i]->s.program = 0;
@@ -317,6 +399,7 @@ static void effect_on_gl_reset(void *user)
 	}
 	gfx_remap_texture(&effect.old);
 	gfx_remap_texture(&effect.view);
+	gfx_remap_texture(&effect_mask);
 }
 
 static void ensure_effect_reset_registered(void)
@@ -337,7 +420,7 @@ void effect_update_texture(int type, Texture *dst, Texture *old, Texture *new, f
 	if (effect_functions[type]) {
 		effect_functions[type](dst, old, new, rate);
 	} else {
-		struct effect_shader *s = effect_shaders[type];
+		struct effect_shader *s = get_effect_shader(type);
 		if (!s) {
 			if (effect_names[type])
 				WARNING("Unimplemented effect: %s", effect_names[type]);
@@ -363,7 +446,7 @@ int effect_init(enum effect type)
 		// nothing to do
 	}
 	else {
-		struct effect_shader *s = effect_shaders[type];
+		struct effect_shader *s = get_effect_shader(type);
 		if (!s) {
 			if (effect_names[type])
 				WARNING("Unimplemented effect: %s", effect_names[type]);
@@ -397,7 +480,7 @@ int effect_update(float rate)
 	if (effect_functions[effect.type]) {
 		effect_functions[effect.type](&effect.view, &effect.old, gfx_main_surface(), rate);
 	} else {
-		render_effect_shader(effect_shaders[effect.type], &effect.view, &effect.old, gfx_main_surface(), rate);
+		render_effect_shader(get_effect_shader(effect.type), &effect.view, &effect.old, gfx_main_surface(), rate);
 	}
 
 	gfx_swap();

@@ -1071,8 +1071,8 @@ static void ex_db_locks(int mask)
 				if (mhp > 0) vm_set_field_int(c, "nNowHelth", NULL, mhp);
 				if (mvit > 0) vm_set_field_int(c, "nNowVit", NULL, mvit);
 			}
-			if ((mask & (1 << 2)) && vm_get_field_int(c, "nLoyalty", NULL, 0) < 100)
-				vm_set_field_int(c, "nLoyalty", NULL, 100);
+			if ((mask & (1 << 2)) && vm_get_field_int(c, "nLoyalty", NULL, 0) != 99)
+				vm_set_field_int(c, "nLoyalty", NULL, 99); /* the game's maximum */
 		}
 	}
 	if ((mask & (1 << 3)) && vm_get_field_int(gv, "nTurnCount", NULL, 0) > 1)
@@ -1104,14 +1104,15 @@ static void ex_db_action(cJSON *act)
 			if (!c || vm_get_field_int(c, "nMaxHelth", NULL, 0) <= 0) continue;
 			if (ex_json_int(ce, "lv", &v)) vm_set_field_int(c, "nLv", NULL, vm_dd_clamp(v, 1, 99));
 			if (ex_json_int(ce, "exp", &v)) vm_set_field_int(c, "nExp", NULL, vm_dd_clamp(v, 0, 999999));
-			if (ex_json_int(ce, "hpMax", &v)) vm_set_field_int(c, "nMaxHelth", NULL, vm_dd_clamp(v, 1, 99999));
-			if (ex_json_int(ce, "hp", &v)) vm_set_field_int(c, "nNowHelth", NULL, vm_dd_clamp(v, 0, 99999));
-			if (ex_json_int(ce, "vitMax", &v)) vm_set_field_int(c, "nMaxVit", NULL, vm_dd_clamp(v, 1, 9999));
-			if (ex_json_int(ce, "vit", &v)) vm_set_field_int(c, "nNowVit", NULL, vm_dd_clamp(v, 0, 9999));
-			if (ex_json_int(ce, "atk", &v)) vm_set_field_int(c, "nAttack", NULL, vm_dd_clamp(v, 0, 9999));
+			/* These are the limits the game applies when a servant grows. */
+			if (ex_json_int(ce, "hpMax", &v)) vm_set_field_int(c, "nMaxHelth", NULL, vm_dd_clamp(v, 1, 999));
+			if (ex_json_int(ce, "hp", &v)) vm_set_field_int(c, "nNowHelth", NULL, vm_dd_clamp(v, 0, 999));
+			if (ex_json_int(ce, "vitMax", &v)) vm_set_field_int(c, "nMaxVit", NULL, vm_dd_clamp(v, 1, 10));
+			if (ex_json_int(ce, "vit", &v)) vm_set_field_int(c, "nNowVit", NULL, vm_dd_clamp(v, 0, 10));
+			if (ex_json_int(ce, "atk", &v)) vm_set_field_int(c, "nAttack", NULL, vm_dd_clamp(v, 0, 999));
 			if (ex_json_int(ce, "hit", &v)) vm_set_field_int(c, "nHit", NULL, vm_dd_clamp(v, 0, 999));
 			if (ex_json_int(ce, "eva", &v)) vm_set_field_int(c, "nAvoid", NULL, vm_dd_clamp(v, 0, 999));
-			if (ex_json_int(ce, "love", &v)) vm_set_field_int(c, "nLoyalty", NULL, vm_dd_clamp(v, 0, 100));
+			if (ex_json_int(ce, "love", &v)) vm_set_field_int(c, "nLoyalty", NULL, vm_dd_clamp(v, 0, 99));
 			if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ce, "fullHeal"))) {
 				int mhp = vm_get_field_int(c, "nMaxHelth", NULL, 0);
 				int mvit = vm_get_field_int(c, "nMaxVit", NULL, 0);
@@ -1125,9 +1126,35 @@ static void ex_db_action(cJSON *act)
 /* =========================================================================
  * 4. Daiteikoku (daiteikoku)
  * ========================================================================= */
+
+/* Admiral.state_: 0 serves the player, 1 an enemy nation, 2 is a captive, 3 has
+ * left the game. Unused entries have -1. */
+#define DT_ADMIRAL_OWN 0
+
+/*
+ * Star.peace_ goes from 0 to 8, and to 9 once the empire is japanized. It selects
+ * the icon of the star: any other value has no picture. Versions that locked it
+ * at 100 left such values in saves, so these are always repaired.
+ */
+static void ex_dt_fix_peace(struct page *ctx, bool fill_own)
+{
+	int my_nat = vm_get_field_int(ctx, "myNation", NULL, 0);
+	int full = vm_get_field_int(ctx, "japanize", NULL, 0) ? 9 : 8;
+	struct page *stars = vm_get_field_page(ctx, "star", NULL);
+	for (int i = 0; i < vm_dd_array_len(stars); i++) {
+		struct page *st = vm_safe_get_page(vm_dd_array_elem_slot(stars, i));
+		if (!st) continue;
+		int peace = vm_get_field_int(st, "peace_", NULL, 0);
+		bool own = vm_get_field_int(st, "manageNationIndex_", NULL, -1) == my_nat;
+		if (peace > 9 || (fill_own && own && peace < full))
+			vm_set_field_int(st, "peace_", NULL, own ? full : 8);
+	}
+}
+
 static void ex_dt_populate(cJSON *root)
 {
 	struct page *ctx = vm_get_global_page("context", NULL);
+	if (ctx) ex_dt_fix_peace(ctx, false);
 	struct page *adms = vm_get_field_page(ctx, "admiral", NULL);
 	int an = vm_dd_array_len(adms);
 	cJSON_AddBoolToObject(root, "inGame", ctx != NULL && an > 0);
@@ -1140,7 +1167,7 @@ static void ex_dt_populate(cJSON *root)
 	int added = 0;
 	for (int i = 0; i < an && added < 60; i++) {
 		struct page *a = vm_safe_get_page(vm_dd_array_elem_slot(adms, i));
-		if (!a || vm_get_field_int(a, "state_", NULL, 0) != 1) continue;
+		if (!a || vm_get_field_int(a, "state_", NULL, -1) != DT_ADMIRAL_OWN) continue;
 		char *nm = vm_dd_get_field_utf8(a, "name_", NULL);
 		if (!nm[0]) { free(nm); continue; }
 		cJSON *jc = cJSON_CreateObject();
@@ -1172,7 +1199,7 @@ static void ex_dt_locks(int mask)
 		struct page *adms = vm_get_field_page(ctx, "admiral", NULL);
 		for (int i = 0; i < vm_dd_array_len(adms); i++) {
 			struct page *a = vm_safe_get_page(vm_dd_array_elem_slot(adms, i));
-			if (!a || vm_get_field_int(a, "state_", NULL, 0) != 1) continue;
+			if (!a || vm_get_field_int(a, "state_", NULL, -1) != DT_ADMIRAL_OWN) continue;
 			if (mask & (1 << 2)) {
 				int mhp = vm_get_field_int(a, "maxHp_", NULL, 0);
 				if (mhp > 0) vm_set_field_int(a, "hp_", NULL, mhp);
@@ -1181,17 +1208,17 @@ static void ex_dt_locks(int mask)
 				vm_set_field_int(a, "movedCount_", NULL, 0);
 		}
 	}
-	if (mask & (1 << 4)) {
-		int my_nat = vm_get_field_int(ctx, "myNation", NULL, 0);
-		struct page *stars = vm_get_field_page(ctx, "star", NULL);
-		for (int i = 0; i < vm_dd_array_len(stars); i++) {
-			struct page *st = vm_safe_get_page(vm_dd_array_elem_slot(stars, i));
-			if (st && vm_get_field_int(st, "manageNationIndex_", NULL, -1) == my_nat) {
-				if (vm_get_field_int(st, "peace_", NULL, 0) < 100)
-					vm_set_field_int(st, "peace_", NULL, 100);
-			}
-		}
-	}
+	ex_dt_fix_peace(ctx, mask & (1 << 4));
+}
+
+/* Called when the script has applied the damage of an attack. It looks for destroyed
+ * fleets, and may end the battle, before the frame does. */
+static void ex_dt_on_battle_damage(void)
+{
+	pthread_mutex_lock(&g_mod_mutex);
+	int mask = ex_get_lock_mask_locked("daiteikoku");
+	pthread_mutex_unlock(&g_mod_mutex);
+	if (mask & (1 << 2)) ex_dt_locks(1 << 2);
 }
 
 static void ex_dt_action(cJSON *act)
@@ -1219,13 +1246,15 @@ static void ex_dt_action(cJSON *act)
 	if (ce && cJSON_IsObject(ce)) {
 		struct page *adms = vm_get_field_page(ctx, "admiral", NULL);
 		int32_t target = -1;
+		/* The level picture and the experience formula stop at the maximum, 10. */
+		int max_level = vm_dd_clamp(vm_get_field_int(ctx, "admiralMaxLevel", NULL, 10), 1, 99);
 		ex_json_int(ce, "target", &target);
 		for (int i = 0; i < vm_dd_array_len(adms); i++) {
 			if (target >= 0 && i != target) continue;
 			struct page *a = vm_safe_get_page(vm_dd_array_elem_slot(adms, i));
-			if (!a || (target < 0 && vm_get_field_int(a, "state_", NULL, 0) != 1)) continue;
-			if (ex_json_int(ce, "lv", &v)) vm_set_field_int(a, "level_", NULL, vm_dd_clamp(v, 1, 99));
-			if (ex_json_int(ce, "exp", &v)) vm_set_field_int(a, "exp_", NULL, vm_dd_clamp(v, 0, 999999));
+			if (!a || (target < 0 && vm_get_field_int(a, "state_", NULL, -1) != DT_ADMIRAL_OWN)) continue;
+			if (ex_json_int(ce, "lv", &v)) vm_set_field_int(a, "level_", NULL, vm_dd_clamp(v, 1, max_level));
+			if (ex_json_int(ce, "exp", &v)) vm_set_field_int(a, "exp_", NULL, vm_dd_clamp(v, 0, 999)); /* 1000 is a level */
 			if (ex_json_int(ce, "hpMax", &v)) vm_set_field_int(a, "maxHp_", NULL, vm_dd_clamp(v, 1, 99999));
 			if (ex_json_int(ce, "hp", &v)) vm_set_field_int(a, "hp_", NULL, vm_dd_clamp(v, 0, 99999));
 			if (ex_json_int(ce, "scout", &v)) vm_set_field_int(a, "scout_", NULL, vm_dd_clamp(v, 0, 9999));
@@ -1564,6 +1593,8 @@ static void ex_t3_action(cJSON *act)
 /* =========================================================================
  * 7. Blade Briders (bladebriders)
  * ========================================================================= */
+#define BB_MAX_MONEY 99999 /* CGameData@SetMoney */
+
 static void ex_bb_populate(cJSON *root)
 {
 	struct page *gd = vm_get_global_page("g_GrobalData", NULL);
@@ -1608,8 +1639,8 @@ static void ex_bb_locks(int mask, bool one_shot)
 	struct page *game = vm_get_field_page(gd, "m_GameData", NULL);
 	struct page *chap = vm_get_field_page(gd, "m_ChapterData", NULL);
 	if (!game) return;
-	if ((mask & (1 << 0)) && vm_get_field_int(game, "m_nMoney", NULL, 0) < 999999)
-		vm_set_field_int(game, "m_nMoney", NULL, 999999);
+	if ((mask & (1 << 0)) && vm_get_field_int(game, "m_nMoney", NULL, 0) != BB_MAX_MONEY)
+		vm_set_field_int(game, "m_nMoney", NULL, BB_MAX_MONEY);
 	if (mask & (1 << 1)) {
 		struct page *allies = vm_get_field_page(game, "m_aAllyUnitData", NULL);
 		for (int i = 0; i < vm_dd_array_len(allies); i++) {
@@ -1678,10 +1709,10 @@ static void ex_bb_action(cJSON *act)
 	struct page *game = vm_get_field_page(gd, "m_GameData", NULL);
 	struct page *chap = vm_get_field_page(gd, "m_ChapterData", NULL);
 	int32_t v;
-	if (ex_json_int(act, "gold", &v) && game) vm_set_field_int(game, "m_nMoney", NULL, vm_dd_clamp(v, 0, 99999999));
+	if (ex_json_int(act, "gold", &v) && game) vm_set_field_int(game, "m_nMoney", NULL, vm_dd_clamp(v, 0, BB_MAX_MONEY));
 	if (ex_json_int(act, "addGold", &v) && game) {
 		int64_t _s = (int64_t)(vm_get_field_int(game, "m_nMoney", NULL, 0)) + v;
-		int _c = _s < 0 ? 0 : (_s > 99999999 ? 99999999 : (int)_s);
+		int _c = _s < 0 ? 0 : (_s > BB_MAX_MONEY ? BB_MAX_MONEY : (int)_s);
 		vm_set_field_int(game, "m_nMoney", NULL, _c);
 	}
 	if (ex_json_int(act, "ap", &v) && chap) vm_set_field_int(chap, "m_nActionPoint", NULL, vm_dd_clamp(v, 0, 999));
@@ -1997,6 +2028,10 @@ static void ex_wd_action(cJSON *act)
 #define SB_G_BAD_JP   "g_n\x95\x73\x89\x5e"
 #define SB_G_CHR_CN   "\xa5\xad\xa5\xe3\xa5\xe9\xa5\xaf\xa5\xbf"
 #define SB_G_CHR_JP   "\x83\x4c\x83\x83\x83\x89\x83\x4e\x83\x5e"
+#define SB_G_PLACE_CN "g_an\xb5\xc7\x88\xf6\xce\xbb\xd6\xc3"
+#define SB_G_PLACE_JP "g_an\x93\x6f\x8f\xea\x88\xca\x92\x75"
+#define SB_G_MERC_CN  "g_n\x82\xf2\xb1\xf8"
+#define SB_G_MERC_JP  "g_n\x97\x62\x95\xba"
 #define SB_G_ITEM_CN  "\xb5\xc0\xbe\xdf"
 #define SB_G_ITEM_JP  "\x93\xb9\x8b\xef"
 #define SB_F_NAME_CN  "g_sz\xc3\xfb\xb3\xc6"
@@ -2026,6 +2061,21 @@ static void ex_wd_action(cJSON *act)
 #define SB_F_ILIM_CN  "g_n\xcf\xde\xbd\xe7"
 #define SB_F_ILIM_JP  "g_n\x8c\xc0\x8a\x45"
 
+/*
+ * The character table holds everyone in the game. Ours are the three heroes, the
+ * hired mercenary and whoever stands on the first four of the eight battle places;
+ * the rest are enemies.
+ */
+static bool ex_sb_is_own(int no)
+{
+	if (no <= 0) return false;
+	if (no <= 3 || no == ex_get_global_int(SB_G_MERC_CN, SB_G_MERC_JP, 0)) return true;
+	struct page *place = vm_get_global_page(SB_G_PLACE_CN, SB_G_PLACE_JP);
+	for (int i = 0; i < 4; i++)
+		if (ex_arr_int_get(place, i, 0) == no) return true;
+	return false;
+}
+
 static void ex_sb_populate(cJSON *root)
 {
 	struct page *chrs = vm_get_global_page(SB_G_CHR_CN, SB_G_CHR_JP);
@@ -2039,7 +2089,7 @@ static void ex_sb_populate(cJSON *root)
 	int added = 0;
 	for (int i = 0; i < n && added < 32; i++) {
 		struct page *c = vm_safe_get_page(vm_dd_array_elem_slot(chrs, i));
-		if (!c || vm_get_field_int(c, SB_F_HPMAX_CN, SB_F_HPMAX_JP, 0) <= 0) continue;
+		if (!c || !ex_sb_is_own(i) || vm_get_field_int(c, SB_F_HPMAX_CN, SB_F_HPMAX_JP, 0) <= 0) continue;
 		char *nm = vm_dd_get_field_utf8(c, SB_F_NAME_CN, SB_F_NAME_JP);
 		if (!nm[0]) { free(nm); continue; }
 		cJSON *jc = cJSON_CreateObject();
@@ -2067,7 +2117,7 @@ static void ex_sb_locks(int mask)
 		for (int i = 0; i < vm_dd_array_len(chrs); i++) {
 			struct page *c = vm_safe_get_page(vm_dd_array_elem_slot(chrs, i));
 			int mhp = vm_get_field_int(c, SB_F_HPMAX_CN, SB_F_HPMAX_JP, 0);
-			if (c && mhp > 0) vm_set_field_int(c, SB_F_HP_CN, SB_F_HP_JP, mhp);
+			if (c && mhp > 0 && ex_sb_is_own(i)) vm_set_field_int(c, SB_F_HP_CN, SB_F_HP_JP, mhp);
 		}
 	}
 	if (mask & (1 << 2)) {
@@ -2107,7 +2157,7 @@ static void ex_sb_action(cJSON *act)
 		int32_t target = -1;
 		ex_json_int(ce, "target", &target);
 		for (int i = 0; i < vm_dd_array_len(chrs); i++) {
-			if (target >= 0 && i != target) continue;
+			if (target >= 0 ? i != target : !ex_sb_is_own(i)) continue;
 			struct page *c = vm_safe_get_page(vm_dd_array_elem_slot(chrs, i));
 			if (!c || vm_get_field_int(c, SB_F_HPMAX_CN, SB_F_HPMAX_JP, 0) <= 0) continue;
 			if (ex_json_int(ce, "hpMax", &v)) vm_set_field_int(c, SB_F_HPMAX_CN, SB_F_HPMAX_JP, vm_dd_clamp(v, 1, 99999));
@@ -2131,10 +2181,21 @@ static void ex_sb_action(cJSON *act)
 #define DP_F_LV   "c\x82\x6b\x82\x75"
 #define DP_F_HP   "c\x82\x67\x82\x6f"
 #define DP_F_ATK  "c\x8d\x55\x8c\x82\x92\x6c"
-#define DP_F_ACT  "c\x8d\x73\x93\xae"
 #define DP_F_LOVE "c\x8d\x44\x8a\xb4\x93\x78"
 #define DP_F_JOIN "c\x89\xc1\x93\xfc"
 #define DP_F_EXP  "c\x82\x64\x82\x77\x82\x6f"
+#define DP_F_BATTLE_HP "\x82\x67\x82\x6f"
+
+/* The object with the given struct whose method is running, if any. */
+static struct page *ex_object_in_call_stack(char *struct_name)
+{
+	int type = ain_get_struct(ain, struct_name);
+	for (int i = call_stack_ptr - 1; type >= 0 && i >= 0; i--) {
+		struct page *p = r03_checked_page(call_stack[i].struct_page, STRUCT_PAGE, type, 1);
+		if (p) return p;
+	}
+	return NULL;
+}
 
 static void ex_dp_populate(cJSON *root)
 {
@@ -2194,14 +2255,19 @@ static void ex_dp_locks(int mask)
 		}
 		if ((mask & (1 << 1)) && vm_get_field_int(c, DP_F_LOVE, NULL, 0) < 100)
 			vm_set_field_int(c, DP_F_LOVE, NULL, 100);
-		if (mask & (1 << 2))
-			vm_set_field_int(c, DP_F_ACT, NULL, 1);
+	}
+	if (mask & (1 << 0)) {
+		/* A battle takes the maximum from CD when it starts, then has its own HP. */
+		struct page *battle = ex_object_in_call_stack("CBattleMain");
+		struct page *hp = vm_get_field_page(vm_get_field_page(battle, "m_AllyData", NULL), DP_F_BATTLE_HP, NULL);
+		int mhp = ex_arr_int_get(hp, 1, 0);
+		if (mhp > 0) ex_arr_int_set(hp, 0, mhp);
 	}
 }
 
 static void ex_dp_action(cJSON *act)
 {
-	if (ex_json_cheat_is(act, "fullHeal")) ex_dp_locks((1 << 0) | (1 << 2));
+	if (ex_json_cheat_is(act, "fullHeal")) ex_dp_locks(1 << 0);
 	cJSON *ce = cJSON_GetObjectItemCaseSensitive(act, "exCharEdit");
 	if (ce && cJSON_IsObject(ce)) {
 		struct page *cd = vm_get_global_page("CD", NULL);
@@ -2222,7 +2288,6 @@ static void ex_dp_action(cJSON *act)
 			if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ce, "fullHeal"))) {
 				int mhp = ex_arr_int_get(hp, 1, 0);
 				if (mhp > 0) ex_arr_int_set(hp, 0, mhp);
-				vm_set_field_int(c, DP_F_ACT, NULL, 1);
 			}
 		}
 	}
@@ -2231,15 +2296,30 @@ static void ex_dp_action(cJSON *act)
 /* =========================================================================
  * 12. Haruurare (haruurare)
  * ========================================================================= */
+
+/*
+ * creditLevel goes from -3 to 3 and selects an icon. Between -1 and 1, creditPoint
+ * counts towards the next level. Older versions wrote 10 and 9999, which have no
+ * icon and never change again: bring such values back into range.
+ */
+static void ex_hu_fix_credit(struct page *gc)
+{
+	int level = vm_get_field_int(gc, "creditLevel", NULL, 0);
+	int point = vm_get_field_int(gc, "creditPoint", NULL, 0);
+	if (level < -3 || level > 3) vm_set_field_int(gc, "creditLevel", NULL, vm_dd_clamp(level, -3, 3));
+	if (point < -1 || point > 1) vm_set_field_int(gc, "creditPoint", NULL, 0);
+}
+
 static void ex_hu_populate(cJSON *root)
 {
 	struct page *gc = vm_get_global_page("g_gameContext", NULL);
+	if (gc) ex_hu_fix_credit(gc);
 	struct page *mems = vm_get_field_page(gc, "member", NULL);
 	cJSON_AddBoolToObject(root, "inGame", gc != NULL && vm_dd_array_len(mems) > 0);
 	cJSON_AddBoolToObject(root, "inBattle", false);
 	cJSON_AddNumberToObject(root, "gold", vm_get_field_int(gc, "money", NULL, 0));
 	cJSON_AddNumberToObject(root, "turn", vm_get_field_int(gc, "turn", NULL, 0));
-	cJSON_AddNumberToObject(root, "credit", vm_get_field_int(gc, "creditPoint", NULL, 0));
+	cJSON_AddNumberToObject(root, "credit", vm_get_field_int(gc, "creditLevel", NULL, 0));
 	cJSON_AddNumberToObject(root, "quota", vm_get_field_int(gc, "jounou", NULL, 0));
 
 	cJSON *chars = cJSON_CreateArray();
@@ -2277,12 +2357,9 @@ static void ex_hu_locks(int mask)
 				vm_set_field_int(c, "hp_", NULL, 100);
 		}
 	}
-	if (mask & (1 << 2)) {
-		if (vm_get_field_int(gc, "creditLevel", NULL, 0) < 10)
-			vm_set_field_int(gc, "creditLevel", NULL, 10);
-		if (vm_get_field_int(gc, "creditPoint", NULL, 0) < 9999)
-			vm_set_field_int(gc, "creditPoint", NULL, 9999);
-	}
+	ex_hu_fix_credit(gc);
+	if ((mask & (1 << 2)) && vm_get_field_int(gc, "creditLevel", NULL, 0) < 3)
+		vm_set_field_int(gc, "creditLevel", NULL, 3);
 }
 
 static void ex_hu_action(cJSON *act)
@@ -2296,7 +2373,7 @@ static void ex_hu_action(cJSON *act)
 		int _c = _s < 0 ? 0 : (_s > 99999999 ? 99999999 : (int)_s);
 		vm_set_field_int(gc, "money", NULL, _c);
 	}
-	if (ex_json_int(act, "credit", &v)) vm_set_field_int(gc, "creditPoint", NULL, vm_dd_clamp(v, 0, 99999));
+	if (ex_json_int(act, "credit", &v)) vm_set_field_int(gc, "creditLevel", NULL, vm_dd_clamp(v, -3, 3));
 	if (ex_json_int(act, "quota", &v)) vm_set_field_int(gc, "jounou", NULL, vm_dd_clamp(v, 0, 99999999));
 	if (ex_json_cheat_is(act, "fullHeal")) ex_hu_locks(1 << 1);
 	if (ex_json_cheat_is(act, "unlockItems")) {
@@ -2507,7 +2584,7 @@ static void ex_ts_action(cJSON *act)
 	if (ex_json_int(act, "hpMax", &v)) vm_set_field_int(hero, TS_F_HPMAX, NULL, vm_dd_clamp(v, 1, 99999));
 	if (ex_json_int(act, "sp", &v)) vm_set_field_int(hero, TS_F_SP, NULL, vm_dd_clamp(v, 0, 99999));
 	if (ex_json_int(act, "spMax", &v)) vm_set_field_int(hero, TS_F_SPMAX, NULL, vm_dd_clamp(v, 1, 99999));
-	if (ex_json_int(act, "lv", &v)) vm_set_field_int(hero, TS_F_LV, NULL, vm_dd_clamp(v, 1, 99));
+	if (ex_json_int(act, "lv", &v)) vm_set_field_int(hero, TS_F_LV, NULL, vm_dd_clamp(v, 1, 50)); /* the game's maximum */
 	if (ex_json_int(act, "exp", &v)) vm_set_field_int(hero, TS_F_EXP, NULL, vm_dd_clamp(v, 0, 9999999));
 	if (ex_json_cheat_is(act, "fullHeal")) ex_ts_locks((1 << 1) | (1 << 2));
 	if (ex_json_cheat_is(act, "weakenEnemy")) ex_ts_locks(1 << 3);

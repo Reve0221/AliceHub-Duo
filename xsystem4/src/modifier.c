@@ -3928,6 +3928,7 @@ void modifier_on_config_loaded(void)
 }
 
 static void ex_hhr_reset_assists(void);
+static void ex_dt_on_battle_damage(void);
 static int ex_r06_heal_corrupted_items(void);
 
 static uint32_t mod_entropy_seed(void)
@@ -9904,8 +9905,13 @@ static void r02_on_rand_encount(void)
 
 static uint32_t s_frame_tick = 0;
 
+/* SceneBattle@calcResult of Daiteikoku: applies the damage of one attack. */
+static int s_dt_fn_calc_result = -1;
+
 void modifier_on_ain_init(void)
 {
+	s_dt_fn_calc_result = ain && game_daiteikoku
+		? ain_get_function(ain, "SceneBattle@calcResult") : -1;
 	s_in_modifier_frame = false;
 	s_frame_tick = 0;
 	int init_font_pct = 0;
@@ -10134,6 +10140,7 @@ void modifier_end_session(void)
 	s_sr_extra_gm_hi = 0;
 	s_sr_saving_global = false;
 	s_r03_inspected_ain = NULL;
+	s_dt_fn_calc_result = -1;
 	s_card_org_mdata_slot = -1;
 	s_card_org_pair0_slot = -1;
 	s_r03_compatible = false;
@@ -10372,6 +10379,11 @@ void modifier_after_method_return(void)
 {
 	if (call_stack_ptr <= 0)
 		return;
+	if (s_dt_fn_calc_result >= 0) {
+		if (call_stack[call_stack_ptr - 1].fno == s_dt_fn_calc_result)
+			ex_dt_on_battle_damage();
+		return;
+	}
 	if (s_r01_compatible && !s_r01_applying) {
 		struct function_call *f = &call_stack[call_stack_ptr - 1];
 		if (f->fno < 0 || f->fno != s_r01_fn_calc_drop)

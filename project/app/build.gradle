@@ -110,6 +110,12 @@ android {
         unitTests.all {
             // The CI log is all there is to go by when a test fails there.
             testLogging { exceptionFormat 'full' }
+            // Robolectric downloads the Android runtimes itself, without retries, and
+            // Maven Central often answers the runners with "429 Too Many Requests".
+            if (System.getenv('CI')) {
+                systemProperty 'robolectric.dependency.repo.id', 'maven-central-mirror'
+                systemProperty 'robolectric.dependency.repo.url', 'https://maven-central.storage-download.googleapis.com/maven2'
+            }
         }
     }
     lint {

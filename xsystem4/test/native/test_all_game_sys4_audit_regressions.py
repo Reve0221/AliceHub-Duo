@@ -741,7 +741,7 @@ struct page {{
     int nr_vars;
     union vm_value values[16];
     const char *name;
-    int32_t join, lv, atk, act, love;
+    int32_t join, lv, atk, love;
     int32_t money, energy, wild, wlim, condom, mcon, humor;
     int32_t enemy_semen, numof;
     struct page *hp_arr;
@@ -755,6 +755,8 @@ static struct page wd_cm = {{ .type = STRUCT_PAGE }}, wd_arr = {{ .type = ARRAY_
 
 static struct page dp_cd = {{ .type = ARRAY_PAGE, .nr_vars = 2 }};
 static struct page dp_c[2], dp_hp[2], dp_exp[2];
+static struct page dp_main, dp_ally, dp_battle = {{ .type = ARRAY_PAGE, .nr_vars = 2 }};
+static struct page *ex_object_in_call_stack(const char *name) {{ assert(!strcmp(name, "CBattleMain")); return &dp_main; }}
 
 static struct page gp_t3m = {{ .type = STRUCT_PAGE }};
 static struct page t3_hp = {{ .type = STRUCT_PAGE }}, t3_harr = {{ .type = ARRAY_PAGE, .nr_vars = 1 }}, t3_h0 = {{ .type = STRUCT_PAGE }};
@@ -777,6 +779,8 @@ static struct page *vm_get_field_page(struct page *p, const char *n1, const char
     (void)n2;
     if (p == &wd_cm && !strcmp(n1, "m_asData")) return &wd_arr;
     if ((p == &dp_c[0] || p == &dp_c[1]) && !strcmp(n1, DP_F_HP)) return p->hp_arr;
+    if (p == &dp_main && !strcmp(n1, "m_AllyData")) return &dp_ally;
+    if (p == &dp_ally && !strcmp(n1, DP_F_BATTLE_HP)) return &dp_battle;
     if ((p == &dp_c[0] || p == &dp_c[1]) && !strcmp(n1, DP_F_EXP)) return p->exp_arr;
     if (p == &t3_hp && !strcmp(n1, "m_acBase")) return &t3_harr;
     if (p == &t3_ip && !strcmp(n1, "m_acBase")) return &t3_iarr;
@@ -806,7 +810,6 @@ static int32_t vm_get_field_int(struct page *p, const char *n1, const char *n2, 
     if (!strcmp(n1, DP_F_JOIN)) return p->join;
     if (!strcmp(n1, DP_F_LV)) return p->lv;
     if (!strcmp(n1, DP_F_ATK)) return p->atk;
-    if (!strcmp(n1, DP_F_ACT)) return p->act;
     if (!strcmp(n1, DP_F_LOVE)) return p->love;
     return def;
 }}
@@ -815,7 +818,6 @@ static void vm_set_field_int(struct page *p, const char *n1, const char *n2, int
     if (!p) return;
     if (!strcmp(n1, DP_F_LV)) p->lv = v;
     else if (!strcmp(n1, DP_F_ATK)) p->atk = v;
-    else if (!strcmp(n1, DP_F_ACT)) p->act = v;
     else if (!strcmp(n1, DP_F_LOVE)) p->love = v;
 }}
 static int32_t ex_cint_read(struct page *p, int32_t def) {{ (void)p; return def; }}
@@ -876,9 +878,14 @@ int main(void) {{
     dp_exp[1] = (struct page){{ .type = ARRAY_PAGE, .nr_vars = 2 }};
     dp_c[0] = (struct page){{ .name = "Est", .join = 0, .love = 10, .hp_arr = &dp_hp[0], .exp_arr = &dp_exp[0] }};
     dp_c[1] = (struct page){{ .name = "",    .join = 0, .love = 10, .hp_arr = &dp_hp[1], .exp_arr = &dp_exp[1] }};
-    ex_dp_locks((1 << 0) | (1 << 1) | (1 << 2));
-    assert(dp_hp[0].values[0].i == 250 && dp_c[0].love == 100 && dp_c[0].act == 1);
-    assert(dp_c[1].love == 10 && dp_c[1].act == 0);
+    // The HP of a running battle are a copy, which the lock has to keep full, too.
+    dp_battle.values[0].i = 3; dp_battle.values[1].i = 80;
+    ex_dp_locks((1 << 0) | (1 << 1));
+    assert(dp_hp[0].values[0].i == 250 && dp_c[0].love == 100 && dp_c[1].love == 10);
+    assert(dp_battle.values[0].i == 80);
+    dp_battle.values[0].i = 3;
+    ex_dp_locks(1 << 1);
+    assert(dp_battle.values[0].i == 3);
 
     // 3. Tsumamigui 3 bytecode-safe clamps: energy 0..20, money 0..999999, lv 0..10.
     gp_t3m.money = 0; gp_t3m.energy = 0;

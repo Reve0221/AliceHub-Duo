@@ -5384,7 +5384,7 @@ bool PE_SetPartsCGDetectionSize(int parts_no, struct string *cg_name, int state)
 	if (rect->cg_name)
 		free_string(rect->cg_name);
 	rect->cg_name = cg_name ? string_dup(cg_name) : string_ref(&EMPTY_STRING);
-	int w, h;
+	int w = 0, h = 0;
 	if (rect->cg_name->size <= 0 || !parts_load_detection_mask(&rect->common, rect->cg_name->text, &w, &h))
 		return false;
 	parts_set_dims(parts, &rect->common, w, h);

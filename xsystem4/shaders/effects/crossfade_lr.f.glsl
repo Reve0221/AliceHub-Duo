@@ -18,6 +18,7 @@ uniform sampler2D tex;   // the new scene
 uniform sampler2D old;   // the old scene
 uniform vec2 resolution; // the screen resolution
 uniform float progress;  // effect progress (0..1)
+uniform float param;     // 0: left to right, 1: right to left
 
 in vec2 tex_coord;
 out vec4 frag_color;
@@ -28,7 +29,7 @@ void main() {
         // start position of effect
         float lhs = ((resolution.x + EFFECT_WIDTH) * progress) - EFFECT_WIDTH;
         // current pixel x-coordinate
-        float p = tex_coord.x * resolution.x;
+        float p = (param > 0.5 ? 1.0 - tex_coord.x : tex_coord.x) * resolution.x;
 	// calculate alpha value
 	float alpha = clamp((p - lhs) / EFFECT_WIDTH, 0.0, 1.0);
 	vec3 col = mix(texture(tex, tex_coord).rgb, texture(old, tex_coord).rgb, alpha);

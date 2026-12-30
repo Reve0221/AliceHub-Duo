@@ -41,6 +41,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .native_harness import GAME_FLAGS_C
+else:
+    from native_harness import GAME_FLAGS_C
+
 ROOT = Path(__file__).resolve().parents[2]
 LIBSYS4_INC = ROOT / "subprojects" / "libsys4" / "include"
 LIBSYS4_SRC = ROOT / "subprojects" / "libsys4" / "src"
@@ -881,15 +886,6 @@ int main(void)
 
 /* --- Minimal external stubs for linking real vm.c + page.c + heap.c --- */
 struct config config;
-bool game_dungeons_and_dolls = false;
-bool game_rance01 = false;
-bool game_rance02 = false;
-bool game_rance03 = false;
-bool game_rance8 = false;
-bool game_rance8_mg = false;
-bool game_rance9 = false;
-bool game_tsumamigui3_jun = false;
-bool game_tsumamigui3_ntr = false;
 
 static int g_hll_calls = 0;
 static size_t g_hll_observed_ip = 0;
@@ -1439,7 +1435,7 @@ int main(void)
                 LIBSYS4_SRC / "file.c",
             ],
             cflags=_pkg_flags("sdl2", "--cflags"),
-            ldflags=["-lpthread"],
+            ldflags=[str(GAME_FLAGS_C), "-lpthread"],
         )
         self.assertIn("VM_WAVE4_OK", out)
 

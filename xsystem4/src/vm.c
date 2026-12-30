@@ -1497,7 +1497,7 @@ void vm_call_method_1(int fno, int struct_page, int value)
 
 static void function_return(void)
 {
-	if (game_rance01 || game_rance02 || game_rance03 || game_rance8 || game_rance9)
+	if (game_rance01 || game_rance02 || game_rance03 || game_rance8 || game_rance9 || game_daiteikoku)
 		modifier_after_method_return();
 	unref_call_frame(&call_stack[call_stack_ptr-1]);
 	instr_ptr = call_stack[call_stack_ptr-1].return_address;

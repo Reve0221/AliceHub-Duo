@@ -732,7 +732,7 @@ int main(void)
 """, [ROOT / "src/cJSON.c"], ["-lm"])
 
     def test_toushin3_and_bladebriders_battle_sync(self):
-        defines = extract_defines(EXTRA_INC, r"T3_")
+        defines = extract_defines(EXTRA_INC, r"(?:T3|BB)_")
         funcs = "\n\n".join(extract_function(EXTRA_INC, fn) for fn in (
             "ex_arr_int_get",
             "ex_arr_int_set",
@@ -908,6 +908,7 @@ int main(void)
     def test_fullheal_max_gt_0_guards_okusama_gold_and_pascha3_skip(self):
         defines = (
             extract_defines(EXTRA_INC, r"SB_") + "\n"
+            + extract_defines(EXTRA_INC, r"DT_") + "\n"
             + extract_defines(EXTRA_INC, r"EX_KEY_")
         )
         funcs = "\n\n".join(extract_function(EXTRA_INC, fn) for fn in (
@@ -924,6 +925,7 @@ int main(void)
             "ex_dt_action",
             "ex_yk_action",
             "ex_wd_action",
+            "ex_sb_is_own",
             "ex_sb_action",
             "ex_ok_action",
             "ex_p3_locks",

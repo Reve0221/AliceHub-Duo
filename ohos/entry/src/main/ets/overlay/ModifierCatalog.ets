@@ -288,9 +288,9 @@ const CATALOG_ENTRIES: CatalogGameEntry[] = [
     new CatalogCharGroupSpec('chars', '角色属性编辑', 'characters', 'exCharEdit', 'target', 'index', [new CatalogFieldSpec('hp', 'hp', '当前 HP', '0~9999999', 0, 9999999, 0), new CatalogFieldSpec('hpMax', 'hpMax', '最大 HP', '0~9999999', 0, 9999999, 0), new CatalogFieldSpec('atk', 'atk', '攻击', '0~9999999', 0, 9999999, 0), new CatalogFieldSpec('def', 'def', '防御', '0~9999999', 0, 9999999, 0), new CatalogFieldSpec('mag', 'mag', '魔力', '0~9999999', 0, 9999999, 0), new CatalogFieldSpec('spd', 'spd', '速度', '0~9999999', 0, 9999999, 0)], '{"hp":9999,"hpMax":9999,"atk":999,"def":999,"mag":999,"spd":999,"fullHeal":true}')
   ], false),
   new CatalogGameEntry('dorapeko', 'system4', [
-    new CatalogLockSpec(1, '我方满 HP'), new CatalogLockSpec(2, '满好感度'), new CatalogLockSpec(4, '我方无限行动')
+    new CatalogLockSpec(1, '我方满 HP'), new CatalogLockSpec(2, '满好感度')
   ], [
-    new CatalogActionSpec('dorapeko_a0', '全员回满 HP 并重置行动', '{"cheat":"fullHeal"}', false), new CatalogActionSpec('dorapeko_a1', '全员一键强化', '{"exCharEdit":{"target":-1,"lv":99,"hp":9999,"hpMax":9999,"atk":999,"love":100,"fullHeal":true}}', true)
+    new CatalogActionSpec('dorapeko_a0', '全员回满 HP', '{"cheat":"fullHeal"}', false), new CatalogActionSpec('dorapeko_a1', '全员一键强化', '{"exCharEdit":{"target":-1,"lv":99,"hp":9999,"hpMax":9999,"atk":999,"love":100,"fullHeal":true}}', true)
   ], [
   ], [
     new CatalogCharGroupSpec('chars', '角色属性编辑', 'characters', 'exCharEdit', 'target', 'index', [new CatalogFieldSpec('lv', 'lv', '等级', '0~9999999', 0, 9999999, 0), new CatalogFieldSpec('hp', 'hp', '当前 HP', '0~9999999', 0, 9999999, 0), new CatalogFieldSpec('hpMax', 'hpMax', '最大 HP', '0~9999999', 0, 9999999, 0), new CatalogFieldSpec('atk', 'atk', '攻击', '0~9999999', 0, 9999999, 0), new CatalogFieldSpec('love', 'love', '好感度', '0~9999999', 0, 9999999, 0), new CatalogFieldSpec('exp', 'exp', '经验', '0~9999999', 0, 9999999, 0)], '{"lv":99,"hp":9999,"hpMax":9999,"atk":999,"love":100,"fullHeal":true}')
@@ -300,7 +300,7 @@ const CATALOG_ENTRIES: CatalogGameEntry[] = [
   ], [
     new CatalogActionSpec('haruurare_a0', '金钱 +10 万', '{"addGold":100000}', false), new CatalogActionSpec('haruurare_a1', '金钱设为 9999999', '{"gold":9999999}', true), new CatalogActionSpec('haruurare_a2', '上缴额度清零', '{"quota":0}', true), new CatalogActionSpec('haruurare_a3', '全员体力回满', '{"cheat":"fullHeal"}', false), new CatalogActionSpec('haruurare_a4', '解锁全部商品购买', '{"cheat":"unlockItems"}', true), new CatalogActionSpec('haruurare_a5', '全员一键强化', '{"exCharEdit":{"target":-1,"hp":100,"skill":999,"visual":999}}', true)
   ], [
-    new CatalogFieldSpec('gold', 'gold', '金钱', '0~99999999', 0, 99999999, 0), new CatalogFieldSpec('credit', 'credit', '信用点数', '0~99999999', 0, 99999999, 0), new CatalogFieldSpec('quota', 'quota', '上缴额度', '0~99999999', 0, 99999999, 0)
+    new CatalogFieldSpec('gold', 'gold', '金钱', '0~99999999', 0, 99999999, 0), new CatalogFieldSpec('credit', 'credit', '信用等级（最高 3）', '0~3', 0, 3, 0), new CatalogFieldSpec('quota', 'quota', '上缴额度', '0~99999999', 0, 99999999, 0)
   ], [
     new CatalogCharGroupSpec('chars', '角色属性编辑', 'characters', 'exCharEdit', 'target', 'index', [new CatalogFieldSpec('hp', 'hp', '当前 HP', '0~9999999', 0, 9999999, 0), new CatalogFieldSpec('skill', 'skill', '技巧', '0~9999999', 0, 9999999, 0), new CatalogFieldSpec('visual', 'visual', '魅力', '0~9999999', 0, 9999999, 0)], '{"hp":100,"skill":999,"visual":999}')
   ], false),

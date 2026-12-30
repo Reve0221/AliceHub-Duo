@@ -373,7 +373,11 @@ int sact_Effect(int type, int time, possibly_unused int key)
 	return 1;
 }
 
-HLL_WARN_UNIMPLEMENTED(1, int, SACT2, EffectSetMask, int cg);
+static int SACT2_EffectSetMask(int cg)
+{
+	return effect_set_mask(cg);
+}
+
 //int SACT2_EffectSetMaskSP(int sp);
 
 void sact_QuakeScreen(int amp_x, int amp_y, int time, int key)

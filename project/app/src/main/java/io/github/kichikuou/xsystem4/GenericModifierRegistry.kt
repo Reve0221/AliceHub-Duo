@@ -283,7 +283,7 @@ object GenericModifierRegistry {
                     lock(1, "无限技术", "技術無限", "Infinite Technology"),
                     lock(2, "我方提督满 HP", "提督HP最大", "Full Admiral HP"),
                     lock(3, "我方无限行动", "味方無限行動", "Unlimited Actions"),
-                    lock(4, "我方星域满治安", "自国治安100", "Max Star Peace")
+                    lock(4, "我方星域满治安", "自国治安最大", "Max Star Peace")
                 ),
                 resources = listOf(
                     field("resource", "资源", "資源", "Resource"),
@@ -449,11 +449,10 @@ object GenericModifierRegistry {
                 name = t("饥饿的龙", "どらぺこ！", "Dorapeko"),
                 locks = listOf(
                     lock(0, "我方满 HP", "味方HP最大", "Party Full HP"),
-                    lock(1, "满好感度", "好感度最大", "Max Affection"),
-                    lock(2, "我方无限行动", "味方無限行動", "Unlimited Actions")
+                    lock(1, "满好感度", "好感度最大", "Max Affection")
                 ),
                 cheats = listOf(
-                    cheat("全员回满 HP 并重置行动", "全員全回復・行動リセット", "Full Heal & Reset Actions", "cheat" to "fullHeal"),
+                    cheat("全员回满 HP", "全員全回復", "Full Heal", "cheat" to "fullHeal"),
                     boostCheat(boost)
                 ),
                 charFields = listOf(fLv, fHp, fHpMax, fAtk, fLove, fExp),
@@ -472,7 +471,7 @@ object GenericModifierRegistry {
                 ),
                 resources = listOf(
                     fGold,
-                    field("credit", "信用点数", "信用ポイント", "Credit"),
+                    field("credit", "信用等级（最高 3）", "信用度（最大 3）", "Credit (max 3)"),
                     field("quota", "上缴额度", "上納額", "Quota")
                 ),
                 cheats = listOf(

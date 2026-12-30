@@ -150,7 +150,7 @@ static const LiveLocks supported_locks[] = {
      {"Infinite gold", "Lock party HP", "Max luck", "Infinite items"},
      0, (1u << 0) | (1u << 2) | (1u << 3)},
     {"dorapeko",
-     {"Lock party HP", "Max affection", "Unlimited actions"},
+     {"Lock party HP", "Max affection"},
      0, (1u << 1)},
     {"haruurare",
      {"Infinite money", "Lock girl HP", "Max credit"},

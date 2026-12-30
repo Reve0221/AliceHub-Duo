@@ -807,7 +807,7 @@ public static class ModifierGameCatalog
                 L(1, "无限技术", "技術無限", "Infinite Technology"),
                 L(2, "我方提督满 HP", "提督HP最大", "Full Admiral HP"),
                 L(3, "我方无限行动", "味方無限行動", "Unlimited Actions"),
-                L(4, "我方星域满治安", "自国治安100", "Max Star Peace"),
+                L(4, "我方星域满治安", "自国治安最大", "Max Star Peace"),
             ],
             [
                 S4("资源 +10 万", "資源 +10万", "Resource +100K", new() { ["addResource"] = 100_000 }),
@@ -960,10 +960,9 @@ public static class ModifierGameCatalog
             [
                 L(0, "我方满 HP", "味方HP最大", "Party Full HP"),
                 L(1, "满好感度", "好感度最大", "Max Affection"),
-                L(2, "我方无限行动", "味方無限行動", "Unlimited Actions"),
             ],
             [
-                S4("全员回满 HP 并重置行动", "全員全回復・行動リセット", "Full Heal & Reset Actions", new() { ["cheat"] = "fullHeal" }),
+                S4("全员回满 HP", "全員全回復", "Full Heal", new() { ["cheat"] = "fullHeal" }),
                 Boost(DorapekoBoost),
             ],
             CharFields: [FLv, FHp, FHpMax, FAtk, FLove, FExp],
@@ -986,7 +985,7 @@ public static class ModifierGameCatalog
                 S4("解锁全部商品购买", "全アイテム購入解放", "Unlock All Shop Items", new() { ["cheat"] = "unlockItems" }, highRisk: true),
                 Boost(HaruurareBoost),
             ],
-            Resources: [FGold, F("credit", "信用点数", "信用ポイント", "Credit"), F("quota", "上缴额度", "上納額", "Quota")],
+            Resources: [FGold, F("credit", "信用等级（最高 3）", "信用度（最大 3）", "Credit (max 3)"), F("quota", "上缴额度", "上納額", "Quota")],
             CharFields: [FHp, F("skill", "技巧", "テクニック", "Skill"), F("visual", "魅力", "ビジュアル", "Visual")],
             CharBoost: HaruurareBoost,
             SummaryFields: [F("gold", "金", "金", "Gold"), F("credit", "信用", "信用", "Credit")]),
