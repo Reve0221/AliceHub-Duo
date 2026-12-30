@@ -66,6 +66,17 @@ static int g_font_space = 0;
 static int g_last_sw = -1;
 static int g_last_dw = -1;
 static int g_last_sx = -1;
+static int g_last_dx = -1;
+static int g_fill_amap_count = 0;
+static int g_last_fill_x = -1;
+static int g_last_fill_y = -1;
+static int g_last_fill_w = -1;
+static int g_last_fill_h = -1;
+static int g_last_fill_a = -1;
+static Texture *g_last_fill_dst = NULL;
+static int g_op_seq = 0;
+static int g_last_copy_seq = 0;
+static int g_last_fill_seq = 0;
 
 int gfx_init(void) { return 0; }
 void gfx_font_init(void) {}
@@ -87,14 +98,25 @@ void gfx_blend_amap(Texture *d, int dx, int dy, Texture *s, int sx, int sy, int 
 void gfx_blend_amap_alpha(Texture *d, int dx, int dy, Texture *s, int sx, int sy, int w, int h, int a) { (void)d;(void)dx;(void)dy;(void)s;(void)sx;(void)sy;(void)w;(void)h;(void)a; }
 void gfx_fill(Texture *d, int x, int y, int w, int h, int r, int g, int b) { (void)d;(void)x;(void)y;(void)w;(void)h;(void)r;(void)g;(void)b; }
 void gfx_fill_alpha_color(Texture *d, int x, int y, int w, int h, int r, int g, int b, int a) { (void)d;(void)x;(void)y;(void)w;(void)h;(void)r;(void)g;(void)b;(void)a; }
-void gfx_fill_amap(Texture *d, int x, int y, int w, int h, int a) { (void)d;(void)x;(void)y;(void)w;(void)h;(void)a; }
+void gfx_fill_amap(Texture *d, int x, int y, int w, int h, int a) {
+    g_fill_amap_count++;
+    g_last_fill_dst = d;
+    g_last_fill_x = x;
+    g_last_fill_y = y;
+    g_last_fill_w = w;
+    g_last_fill_h = h;
+    g_last_fill_a = a;
+    g_last_fill_seq = ++g_op_seq;
+}
 void gfx_copy_stretch(Texture *d, int dx, int dy, int dw, int dh, Texture *s, int sx, int sy, int sw, int sh) { (void)d;(void)dx;(void)dy;(void)dw;(void)dh;(void)s;(void)sx;(void)sy;(void)sw;(void)sh; }
 void gfx_copy_stretch_blend_amap(Texture *d, int dx, int dy, int dw, int dh, Texture *s, int sx, int sy, int sw, int sh) { (void)d;(void)dx;(void)dy;(void)dw;(void)dh;(void)s;(void)sx;(void)sy;(void)sw;(void)sh; }
 void gfx_copy_stretch_amap(Texture *d, int dx, int dy, int dw, int dh, Texture *s, int sx, int sy, int sw, int sh) {
-    (void)d; (void)dx; (void)dy; (void)dh; (void)s; (void)sy; (void)sh;
+    (void)d; (void)dy; (void)dh; (void)s; (void)sy; (void)sh;
+    g_last_dx = dx;
     g_last_sx = sx;
     g_last_sw = sw;
     g_last_dw = dw;
+    g_last_copy_seq = ++g_op_seq;
 }
 void gfx_copy_reverse_LR(Texture *d, int dx, int dy, Texture *s, int sx, int sy, int w, int h) { (void)d;(void)dx;(void)dy;(void)s;(void)sx;(void)sy;(void)w;(void)h; }
 void gfx_copy_reverse_UD(Texture *d, int dx, int dy, Texture *s, int sx, int sy, int w, int h) { (void)d;(void)dx;(void)dy;(void)s;(void)sx;(void)sy;(void)w;(void)h; }
@@ -170,26 +192,64 @@ int main(void) {
     free(s_long);
 
     // 3. DrawMenuItem medium name: actual rendered width 108px < dWidth 140px < sWidth 216px.
-    // Must clamp to dWidth (140px) so text stays 1:1 instead of stretching horizontally.
+    // Must copy only the painted 108px at 1:1 and clear trailing [108..140) AMap to 0 so
+    // unpainted alpha=255 pixels never become a solid black bar (Issue #482).
     Gpx2Plus_FillAMap(src, 0, 0, 400, 100, 0);
     struct string *s_med = mkstr("1F Classroom");
     Gpx2Plus_DrawTextToAMap(src, 0, 0, s_med);
-    Gpx2Plus_CopyStretchReduceAMap(dst, 0, 0, 140, 18, src, 0, 0, 216, 18);
-    assert(g_last_sw == 140);
+    g_fill_amap_count = 0;
+    Gpx2Plus_CopyStretchReduceAMap(dst, 10, 20, 140, 18, src, 0, 0, 216, 18);
+    assert(g_last_sw == 108);
+    assert(g_last_dx == 10);
+    assert(g_last_dw == 108);
+    assert(g_fill_amap_count == 1);
+    assert(g_last_fill_x == 118 && g_last_fill_y == 20);
+    assert(g_last_fill_w == 32 && g_last_fill_h == 18 && g_last_fill_a == 0);
+    assert(g_last_copy_seq < g_last_fill_seq);
     free(s_med);
+
+    // 3b. Fresh surface without FillAMap(0) (even after Fill sets RGB color):
+    // first DrawTextToAMap clears uninitialized alpha=255 AMap to 0 in Daibanchou EN,
+    // while a second DrawTextToAMap (e.g. drop shadow) preserves the first draw.
+    int fresh = Gpx2Plus_Create(200, 24, 32);
+    Gpx2Plus_Fill(fresh, 0, 0, 200, 24, 0, 0, 0);
+    struct string *s_occult = mkstr("Occult Club"); // 11 * 9 = 99
+    g_fill_amap_count = 0;
+    Gpx2Plus_DrawTextToAMap(fresh, 1, 1, s_occult);
+    assert(g_fill_amap_count == 1);
+    assert(g_last_fill_x == 0 && g_last_fill_y == 0 && g_last_fill_w == 200 && g_last_fill_h == 24 && g_last_fill_a == 0);
+    g_fill_amap_count = 0;
+    Gpx2Plus_DrawTextToAMap(fresh, 0, 0, s_occult);
+    assert(g_fill_amap_count == 0);
+    // Vertical 2:1 reduce (sHeight=36 -> dHeight=18) scales copy_dw proportionally: round(100 * 18 / 36) = 50.
+    Gpx2Plus_CopyStretchReduceAMap(dst, 5, 6, 140, 18, fresh, 0, 0, 200, 36);
+    assert(g_last_sw == 100);
+    assert(g_last_dw == 50);
+    assert(g_fill_amap_count == 1);
+    assert(g_last_fill_x == 55 && g_last_fill_y == 6 && g_last_fill_w == 90 && g_last_fill_h == 18 && g_last_fill_a == 0);
+    Gpx2Plus_Free(fresh);
+    free(s_occult);
 
     // 4. Non-text AMap blit (after FillAMap clears text flag): sWidth must stay untouched.
     Gpx2Plus_FillAMap(src, 0, 0, 400, 100, 255);
+    g_fill_amap_count = 0;
     Gpx2Plus_CopyStretchReduceAMap(dst, 0, 0, 100, 18, src, 0, 0, 240, 18);
     assert(g_last_sw == 240);
+    assert(g_last_dw == 100);
+    assert(g_fill_amap_count == 0);
 
-    // 5. Non-Daibanchou game: never clamp even when AMap contains text.
+    // 5. Non-Daibanchou game: never clamp or auto-clear fresh AMap even when AMap contains text.
     game_daibanchou_en = false;
-    Gpx2Plus_FillAMap(src, 0, 0, 400, 100, 0);
+    int other_fresh = Gpx2Plus_Create(200, 24, 32);
     struct string *s_other = mkstr("Occult Club");
-    Gpx2Plus_DrawTextToAMap(src, 0, 0, s_other);
-    Gpx2Plus_CopyStretchReduceAMap(dst, 0, 0, 100, 18, src, 0, 0, 198, 18);
+    g_fill_amap_count = 0;
+    Gpx2Plus_DrawTextToAMap(other_fresh, 0, 0, s_other);
+    assert(g_fill_amap_count == 0);
+    Gpx2Plus_CopyStretchReduceAMap(dst, 0, 0, 140, 18, other_fresh, 0, 0, 198, 18);
     assert(g_last_sw == 198);
+    assert(g_last_dw == 140);
+    assert(g_fill_amap_count == 0);
+    Gpx2Plus_Free(other_fresh);
     free(s_other);
 
     // 6. Drop-shadow / multi-draw on same surface tracks max extent & self-copy reads before clear.
@@ -198,11 +258,19 @@ int main(void) {
     struct string *s_club = mkstr("Occult Club"); // 11 * 9 = 99
     Gpx2Plus_DrawTextToAMap(src, 1, 1, s_club);   // max_x = 100
     Gpx2Plus_DrawTextToAMap(src, 0, 0, s_club);   // max_x stays 100
-    Gpx2Plus_CopyStretchReduceAMap(src, 0, 0, 60, 18, src, 0, 0, 100, 18);
+    g_fill_amap_count = 0;
+    Gpx2Plus_CopyStretchReduceAMap(src, 0, 0, 140, 18, src, 0, 0, 198, 18);
     assert(g_last_sw == 100);
+    assert(g_last_dw == 100);
+    assert(g_fill_amap_count == 1);
+    assert(g_last_fill_x == 100 && g_last_fill_w == 40 && g_last_fill_a == 0);
+    assert(g_last_copy_seq < g_last_fill_seq);
     // After self-copy into src, src's text extent is cleared.
+    g_fill_amap_count = 0;
     Gpx2Plus_CopyStretchReduceAMap(dst, 0, 0, 60, 18, src, 0, 0, 180, 18);
     assert(g_last_sw == 180);
+    assert(g_last_dw == 60);
+    assert(g_fill_amap_count == 0);
     free(s_club);
 
     // 7. Odd font size (19px): half-width advance is 9.5px (not floored to 9px),
@@ -212,8 +280,11 @@ int main(void) {
     Gpx2Plus_FillAMap(src, 0, 0, 400, 100, 0);
     struct string *s_odd = mkstr("Student Council Room"); // 20 * 9.5 = 190
     Gpx2Plus_DrawTextToAMap(src, 0, 0, s_odd);
+    g_fill_amap_count = 0;
     Gpx2Plus_CopyStretchReduceAMap(dst, 0, 0, 140, 19, src, 0, 0, 380, 19);
     assert(g_last_sw == 190);
+    assert(g_last_dw == 140);
+    assert(g_fill_amap_count == 0);
     free(s_odd);
 
     Gpx2Plus_ModuleFini();

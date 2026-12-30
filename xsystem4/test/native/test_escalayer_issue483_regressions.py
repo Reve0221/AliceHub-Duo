@@ -301,6 +301,210 @@ int main(void) {
         out = compile_and_run(harness, LIBSYS4_FLAT_SRCS, ["-lz", "-lm"], sanitize=True)
         self.assertEqual(out.strip(), "OK")
 
+    def test_1b_flat_libl_recovers_stale_section_sizes_from_patched_assets(self):
+        # Issue #483 follow-up: MangaGamer's EN patcher replaces PNGs inside LIBL
+        # (updating each entry's raw_lib_size) without updating the 4-byte LIBL
+        # section header size. Verify all 5 cases under ASan+UBSan:
+        #   A. Enlarged LIBL (header smaller than actual) without TALT
+        #   B. Enlarged LIBL followed by TALT
+        #   C. Shrunken LIBL (header larger than EOF) without TALT
+        #   D. Shrunken LIBL followed by TALT (both header > EOF and header <= EOF)
+        #   E. Genuinely truncated/corrupt LIBL (header > EOF) safely rejected with NULL
+        harness = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "system4.h"
+#include "system4/buffer.h"
+#include "system4/flat.h"
+#include "system4/string.h"
+
+static void put_pad4(struct buffer *b) {
+    while (b->index & 3)
+        buffer_write_int8(b, 0);
+}
+
+static void put_flat_str(struct buffer *b, const char *s) {
+    uint32_t len = (uint32_t)strlen(s);
+    buffer_write_int32(b, (int32_t)len);
+    if (len)
+        buffer_write_bytes(b, (const uint8_t *)s, len);
+    put_pad4(b);
+}
+
+static void put_section_with_size(struct buffer *dst, const char tag[4],
+        const struct buffer *body, int32_t declared_size) {
+    buffer_write_bytes(dst, (const uint8_t *)tag, 4);
+    buffer_write_int32(dst, declared_size);
+    buffer_write_bytes(dst, body->buf, body->index);
+}
+
+static void put_lib_cg(struct buffer *libl, const char *name, const char *payload) {
+    put_flat_str(libl, name);
+    buffer_write_int32(libl, FLAT_LIB_CG);
+    size_t plen = 4 + strlen(payload);
+    buffer_write_int32(libl, (int32_t)plen);
+    buffer_write_int32(libl, 0); // generate_mipmap
+    buffer_write_bytes(libl, (const uint8_t *)payload, strlen(payload));
+    put_pad4(libl);
+}
+
+static struct buffer build_hdr(void) {
+    struct buffer hdr = {0};
+    buffer_write_int32(&hdr, 30);
+    buffer_write_int32(&hdr, 1280);
+    buffer_write_int32(&hdr, 720);
+    buffer_write_float(&hdr, 1.0f);
+    buffer_write_float(&hdr, 1.0f);
+    buffer_write_int32(&hdr, 1280);
+    buffer_write_int32(&hdr, 720);
+    buffer_write_int32(&hdr, 3);
+    return hdr;
+}
+
+static struct buffer build_empty_mtlc(void) {
+    struct buffer mtlc = {0};
+    buffer_write_int32(&mtlc, 0);
+    return mtlc;
+}
+
+static struct buffer build_sample_libl(void) {
+    struct buffer libl = {0};
+    buffer_write_int32(&libl, 3);
+    put_lib_cg(&libl, "bg.png", "PNG_BG_DATA");
+    put_lib_cg(&libl, "title_en.png", "PAT_LONGER_ENGLISH_ANIMATED_TEXT_PNG_PAYLOAD_1234567890");
+    put_lib_cg(&libl, "victory_en.png", "VICTORY_TEXT_PNG");
+    return libl;
+}
+
+static struct buffer build_sample_talt(void) {
+    struct buffer talt = {0};
+    buffer_write_int32(&talt, 1); // nr_talt_entries
+    const char *img = "TALT_PNG_0";
+    buffer_write_int32(&talt, (int32_t)strlen(img));
+    buffer_write_bytes(&talt, (const uint8_t *)img, strlen(img));
+    put_pad4(&talt);
+    buffer_write_int32(&talt, 0); // nr_meta
+    return talt;
+}
+
+static void assert_sample_libs(const struct flat *fl) {
+    assert(fl != NULL);
+    assert(fl->nr_libraries == 3);
+    assert(!strcmp(fl->libraries[0].name->text, "bg.png"));
+    assert(!strcmp(fl->libraries[1].name->text, "title_en.png"));
+    assert(!strcmp(fl->libraries[2].name->text, "victory_en.png"));
+    assert(fl->libraries[2].cg.size == strlen("VICTORY_TEXT_PNG"));
+    assert(!memcmp(fl->libraries[2].cg.data, "VICTORY_TEXT_PNG", fl->libraries[2].cg.size));
+}
+
+int main(void) {
+    sys_silent = true;
+    struct buffer hdr = build_hdr();
+    struct buffer mtlc = build_empty_mtlc();
+    struct buffer libl = build_sample_libl();
+    struct buffer talt = build_sample_talt();
+    int err = 0;
+
+    // A. Enlarged LIBL (stale header 40 bytes smaller than actual) without TALT
+    {
+        struct buffer f = {0};
+        put_section_with_size(&f, "FLAT", &hdr, (int32_t)hdr.index);
+        put_section_with_size(&f, "MTLC", &mtlc, (int32_t)mtlc.index);
+        put_section_with_size(&f, "LIBL", &libl, (int32_t)(libl.index - 40));
+        struct flat *fl = flat_open(f.buf, f.index, &err);
+        assert_sample_libs(fl);
+        assert(fl->libl.size == libl.index);
+        assert(!fl->talt.present);
+        flat_free(fl);
+        free(f.buf);
+    }
+
+    // B. Enlarged LIBL followed by TALT
+    {
+        struct buffer f = {0};
+        put_section_with_size(&f, "FLAT", &hdr, (int32_t)hdr.index);
+        put_section_with_size(&f, "MTLC", &mtlc, (int32_t)mtlc.index);
+        put_section_with_size(&f, "LIBL", &libl, (int32_t)(libl.index - 40));
+        put_section_with_size(&f, "TALT", &talt, (int32_t)talt.index);
+        struct flat *fl = flat_open(f.buf, f.index, &err);
+        assert_sample_libs(fl);
+        assert(fl->libl.size == libl.index);
+        assert(fl->talt.present && fl->nr_talt_entries == 1);
+        assert(fl->talt_entries[0].size == strlen("TALT_PNG_0"));
+        assert(!memcmp(fl->data + fl->talt_entries[0].off, "TALT_PNG_0", fl->talt_entries[0].size));
+        flat_free(fl);
+        free(f.buf);
+    }
+
+    // C. Shrunken LIBL (stale header exceeds EOF by 500 bytes) without TALT
+    {
+        struct buffer f = {0};
+        put_section_with_size(&f, "FLAT", &hdr, (int32_t)hdr.index);
+        put_section_with_size(&f, "MTLC", &mtlc, (int32_t)mtlc.index);
+        put_section_with_size(&f, "LIBL", &libl, (int32_t)(libl.index + 500));
+        struct flat *fl = flat_open(f.buf, f.index, &err);
+        assert_sample_libs(fl);
+        assert(fl->libl.size == libl.index);
+        assert(!fl->talt.present);
+        flat_free(fl);
+        free(f.buf);
+    }
+
+    // D1. Shrunken LIBL followed by TALT (stale header exceeds EOF)
+    {
+        struct buffer f = {0};
+        put_section_with_size(&f, "FLAT", &hdr, (int32_t)hdr.index);
+        put_section_with_size(&f, "MTLC", &mtlc, (int32_t)mtlc.index);
+        put_section_with_size(&f, "LIBL", &libl, (int32_t)(libl.index + talt.index + 200));
+        put_section_with_size(&f, "TALT", &talt, (int32_t)talt.index);
+        struct flat *fl = flat_open(f.buf, f.index, &err);
+        assert_sample_libs(fl);
+        assert(fl->libl.size == libl.index);
+        assert(fl->talt.present && fl->nr_talt_entries == 1);
+        flat_free(fl);
+        free(f.buf);
+    }
+
+    // D2. Shrunken LIBL followed by TALT (stale header overshoots into TALT but <= EOF)
+    {
+        struct buffer f = {0};
+        put_section_with_size(&f, "FLAT", &hdr, (int32_t)hdr.index);
+        put_section_with_size(&f, "MTLC", &mtlc, (int32_t)mtlc.index);
+        put_section_with_size(&f, "LIBL", &libl, (int32_t)(libl.index + 12));
+        put_section_with_size(&f, "TALT", &talt, (int32_t)talt.index);
+        struct flat *fl = flat_open(f.buf, f.index, &err);
+        assert_sample_libs(fl);
+        assert(fl->libl.size == libl.index);
+        assert(fl->talt.present && fl->nr_talt_entries == 1);
+        flat_free(fl);
+        free(f.buf);
+    }
+
+    // E. Genuinely truncated LIBL (header > EOF AND entries cut off mid-payload) returns NULL
+    {
+        struct buffer f = {0};
+        put_section_with_size(&f, "FLAT", &hdr, (int32_t)hdr.index);
+        put_section_with_size(&f, "MTLC", &mtlc, (int32_t)mtlc.index);
+        put_section_with_size(&f, "LIBL", &libl, (int32_t)(libl.index + 100));
+        err = 0;
+        struct flat *fl = flat_open(f.buf, f.index - 20, &err);
+        assert(fl == NULL);
+        assert(err == FLAT_BAD_SECTION);
+        free(f.buf);
+    }
+
+    free(hdr.buf); free(mtlc.buf); free(libl.buf); free(talt.buf);
+    puts("OK");
+    return 0;
+}
+"""
+        out = compile_and_run(harness, LIBSYS4_FLAT_SRCS, ["-lz", "-lm"], sanitize=True)
+        self.assertEqual(out.strip(), "OK")
+
     def test_2_flat_seek_bypass_stop_jump_and_persist_enable_layer(self):
         harness = r"""
 #include <assert.h>

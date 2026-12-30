@@ -15,6 +15,7 @@
  */
 
 #include <assert.h>
+#include <math.h>
 
 #include "system4.h"
 #include "system4/cg.h"
@@ -37,6 +38,7 @@ struct gpx_surface {
 	int h;
 	bool has_pixel;
 	bool has_alpha;
+	bool amap_initialized;
 	bool has_amap_text;
 	int amap_text_max_x;
 	int no;
@@ -151,6 +153,7 @@ static void Gpx2Plus_Init(possibly_unused void *imainsystem, possibly_unused str
 	Texture *t = gfx_main_surface();
 	struct gpx_surface *sf = create_surface(t->w, t->h);
 	assert(sf && sf->no == 0);
+	sf->amap_initialized = true;
 
 	msgbuf.cap = 1024;
 	msgbuf.len = 0;
@@ -233,6 +236,7 @@ static int Gpx2Plus_LoadCG(int cg_num)
 	sf->h = cg->metrics.h;
 	sf->has_pixel = cg->metrics.has_pixel;
 	sf->has_alpha = cg->metrics.has_alpha;
+	sf->amap_initialized = true;
 	cg_free(cg);
 	return sf->no;
 }
@@ -282,6 +286,7 @@ static void Gpx2Plus_CopyAMap(int destSurface, int dx, int dy, int srcSurface, i
 	if (!dst || !src)
 		return;
 	clear_amap_text_extent(dst_sf);
+	dst_sf->amap_initialized = true;
 	gfx_copy_amap(dst, dx, dy, src, sx, sy, width, height);
 }
 
@@ -359,6 +364,7 @@ static void Gpx2Plus_FillAMap(int surface, int x, int y, int width, int height, 
 	if (!dst)
 		return;
 	clear_amap_text_extent(dst_sf);
+	dst_sf->amap_initialized = true;
 	gfx_fill_amap(dst, x, y, width, height, alpha);
 }
 
@@ -410,16 +416,24 @@ static void Gpx2Plus_CopyStretchReduceAMap(int destSurface, int dx, int dy, int 
 	struct gpx_surface *src_sf = get_surface(srcSurface);
 	if (!dst_sf || !src_sf)
 		return;
+	int copy_dw = dWidth;
 	if (game_daibanchou_en && src_sf->has_amap_text && sx >= 0 && sWidth > 0 && dWidth > 0) {
 		// Daibanchou EN's StructRegionalSelect::DrawMenuItem passes 2x the
 		// rendered ASCII width (full-width cell estimate), whereas building
-		// icon headers pass the true 1x width. Clamp only trailing blank
-		// width past the rendered text extent so 1x headers are not halved.
+		// icon headers pass the true 1x width. Clamp trailing blank width
+		// past the rendered text extent, copy only the painted text at 1:1
+		// (or reduced to dWidth), and clear any remaining destination tail
+		// to alpha=0 so unpainted alpha=255 pixels never become a black bar.
 		int actual_w = src_sf->amap_text_max_x - sx;
 		if (actual_w > 0 && sWidth > actual_w) {
-			int clamped_w = actual_w > dWidth ? actual_w : dWidth;
-			if (clamped_w < sWidth)
-				sWidth = clamped_w;
+			sWidth = actual_w;
+			int target_w = (sHeight > 0 && dHeight > 0)
+				? (int)lroundf((float)actual_w * (float)dHeight / (float)sHeight)
+				: actual_w;
+			if (target_w < 1)
+				target_w = 1;
+			if (target_w < dWidth)
+				copy_dw = target_w;
 		}
 	}
 	struct texture *dst = get_texture(destSurface);
@@ -427,7 +441,10 @@ static void Gpx2Plus_CopyStretchReduceAMap(int destSurface, int dx, int dy, int 
 	if (!dst || !src)
 		return;
 	clear_amap_text_extent(dst_sf);
-	gfx_copy_stretch_amap(dst, dx, dy, dWidth, dHeight, src, sx, sy, sWidth, sHeight);
+	dst_sf->amap_initialized = true;
+	gfx_copy_stretch_amap(dst, dx, dy, copy_dw, dHeight, src, sx, sy, sWidth, sHeight);
+	if (copy_dw < dWidth && dHeight > 0)
+		gfx_fill_amap(dst, dx + copy_dw, dy, dWidth - copy_dw, dHeight, 0);
 }
 
 static void Gpx2Plus_CopyReverseLR(int destSurface, int dx, int dy, int srcSurface, int sx, int sy, int width, int height)
@@ -456,6 +473,7 @@ static void Gpx2Plus_CopyReverseAMapLR(int destSurface, int dx, int dy, int srcS
 	if (!dst || !src)
 		return;
 	clear_amap_text_extent(dst_sf);
+	dst_sf->amap_initialized = true;
 	gfx_copy_reverse_amap_LR(dst, dx, dy, src, sx, sy, width, height);
 }
 
@@ -489,6 +507,14 @@ static void Gpx2Plus_DrawTextToAMap(int surface, int x, int y, struct string *te
 	struct texture *dst = get_texture(surface);
 	if (!dst || !dst_sf || !text)
 		return;
+	if (game_daibanchou_en && !dst_sf->amap_initialized) {
+		// Gpx2Plus lazily initializes new surfaces to alpha=255. When Daibanchou EN
+		// draws half-width ASCII into a full-width-sized surface without calling
+		// FillAMap(0) first, clear the uninitialized AMap so unpainted trailing
+		// pixels stay transparent instead of rendering as a solid black bar.
+		gfx_fill_amap(dst, 0, 0, dst->w, dst->h, 0);
+	}
+	dst_sf->amap_initialized = true;
 	gfx_draw_text_to_amap(dst, x, y, text->text);
 	int tw = measure_amap_text_width(text->text);
 	if (tw > 0) {

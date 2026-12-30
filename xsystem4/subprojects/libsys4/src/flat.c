@@ -706,6 +706,10 @@ static bool parse_library(struct flat *fl, struct flat_library *lib, struct buff
 {
 	lib->off = fl->libl.off + 8 + r->index;
 	if (fl->elna.present) {
+		if (buffer_remaining(r) < 4) {
+			WARNING("Truncated ELNA library header");
+			return false;
+		}
 		int32_t raw_size = buffer_read_int32(r);
 		if (raw_size < 0 || (size_t)raw_size > buffer_remaining(r)) {
 			WARNING("Invalid ELNA string size %d", raw_size);
@@ -723,9 +727,21 @@ static bool parse_library(struct flat *fl, struct flat_library *lib, struct buff
 		free(tmp);
 
 		buffer_skip(r, size);
-		buffer_align(r, 4);
+		size_t aligned = (r->index + 3) & ~(size_t)3;
+		if (aligned > r->size) {
+			WARNING("Truncated ELNA string padding");
+			return false;
+		}
+		r->index = aligned;
 	} else {
-		lib->name = buffer_read_flat_string(r);
+		if (!try_read_flat_string(r, &lib->name)) {
+			WARNING("Truncated LIBL library name");
+			return false;
+		}
+	}
+	if (buffer_remaining(r) < 8) {
+		WARNING("Truncated LIBL entry header");
+		return false;
 	}
 	lib->type = buffer_read_int32(r);
 	int32_t raw_lib_size = buffer_read_int32(r);
@@ -762,6 +778,10 @@ static bool parse_library(struct flat *fl, struct flat_library *lib, struct buff
 	switch (lib->type) {
 		case FLAT_LIB_CG:
 			if (fl->hdr.version > 0) {
+				if (buffer_remaining(&r_payload) < 4) {
+					WARNING("Truncated FLAT_LIB_CG payload");
+					return false;
+				}
 				lib->cg.generate_mipmap = buffer_read_int32(&r_payload) != 0;
 			}
 			lib->cg.data = buffer_data(&r_payload);
@@ -790,34 +810,58 @@ static bool parse_library(struct flat *fl, struct flat_library *lib, struct buff
 	}
 
 	buffer_skip(r, lib->size);
-	buffer_align(r, 4);
+	size_t aligned = (r->index + 3) & ~(size_t)3;
+	r->index = aligned <= r->size ? aligned : r->size;
 
 
 	return true;
 }
 
 
-static void read_libl(struct flat *fl)
+static bool read_libl(struct flat *fl, bool libl_clamped, size_t *out_consumed)
 {
 	if (!fl->libl.present)
-		return;
+		return true;
+
+	size_t avail = fl->data_size - (fl->libl.off + 8);
+	// Translation patchers (e.g. MangaGamer's Beat Angel Escalayer Reboot) may
+	// replace PNGs inside LIBL without updating the 4-byte LIBL section header
+	// size. When no TALT section was found at the declared offset, allow parsing
+	// the declared nr_libraries across the remaining archive bytes.
+	size_t parse_limit = (!fl->talt.present && (fl->libl.size < avail || libl_clamped))
+		? avail
+		: fl->libl.size;
 
 	struct buffer r;
-	buffer_init(&r, fl->data + fl->libl.off + 8, fl->libl.size);
+	buffer_init(&r, fl->data + fl->libl.off + 8, parse_limit);
 
-	fl->nr_libraries = buffer_read_int32(&r);
+	if (buffer_remaining(&r) < 4) {
+		WARNING("LIBL section too small for library count");
+		return false;
+	}
+	int32_t raw_nr = buffer_read_int32(&r);
+	// Every LIBL entry requires at least 12 bytes (name length + type + payload size).
+	if (raw_nr < 0 || (size_t)raw_nr > buffer_remaining(&r) / 12) {
+		WARNING("Invalid LIBL library count %d", raw_nr);
+		return false;
+	}
+
+	fl->nr_libraries = (size_t)raw_nr;
 	fl->libraries = xcalloc(fl->nr_libraries, sizeof(struct flat_library));
-	for (unsigned i = 0; i < fl->nr_libraries; i++) {
+	for (size_t i = 0; i < fl->nr_libraries; i++) {
 		if (!parse_library(fl, &fl->libraries[i], &r)) {
-			WARNING("Failed to parse LIBL library %d", i);
+			WARNING("Failed to parse LIBL library %zu", i);
 			flat_free_library(&fl->libraries[i]);
 			fl->nr_libraries = i;
-			break;
+			if (out_consumed)
+				*out_consumed = r.index;
+			return false;
 		}
 	}
 
-	if (r.index != fl->libl.size)
-		WARNING("Junk at end of LIBL section");
+	if (out_consumed)
+		*out_consumed = r.index;
+	return true;
 }
 
 
@@ -902,6 +946,37 @@ static bool read_section(const char *magic, struct buffer *r, struct flat_sectio
 }
 
 
+static bool read_libl_section(struct buffer *r, struct flat_section *dst,
+		bool *clamped, size_t *declared_size)
+{
+	*clamped = false;
+	*declared_size = 0;
+	if (buffer_remaining(r) < 8)
+		return false;
+	if (strncmp(buffer_strdata(r), "LIBL", 4) != 0)
+		return false;
+	size_t saved_index = r->index;
+	buffer_skip(r, 4);
+	int32_t raw_size = buffer_read_int32(r);
+	if (raw_size < 0) {
+		r->index = saved_index;
+		return false;
+	}
+	*declared_size = (size_t)raw_size;
+	dst->present = true;
+	dst->off = saved_index;
+	if ((size_t)raw_size > buffer_remaining(r)) {
+		// Stale LIBL header size larger than remaining file (e.g. patched smaller PNGs).
+		dst->size = buffer_remaining(r);
+		*clamped = true;
+	} else {
+		dst->size = (size_t)raw_size;
+	}
+	buffer_skip(r, dst->size);
+	return true;
+}
+
+
 struct flat *flat_open(uint8_t *data, size_t size, int *error)
 {
 	struct flat *fl = xcalloc(1, sizeof(struct flat));
@@ -914,14 +989,12 @@ struct flat *flat_open(uint8_t *data, size_t size, int *error)
 	read_section("TMNL", &r, &fl->tmnl);
 	if (!read_section("MTLC", &r, &fl->mtlc))
 		goto bad_section;
-	if (!read_section("LIBL", &r, &fl->libl))
+	bool libl_clamped = false;
+	size_t libl_declared_size = 0;
+	if (!read_libl_section(&r, &fl->libl, &libl_clamped, &libl_declared_size))
 		goto bad_section;
 	read_section("TALT", &r, &fl->talt);
-
-	if (r.index < size)
-		WARNING("Junk at end of FLAT file? %uB/%uB", (unsigned)r.index, (unsigned)size);
-	else if (r.index > size)
-		WARNING("FLAT file truncated? %uB/%uB", (unsigned)size, (unsigned)r.index);
+	size_t file_end = r.index;
 
 	fl->data_size = size;
 	fl->data = data;
@@ -937,7 +1010,41 @@ struct flat *flat_open(uint8_t *data, size_t size, int *error)
 	}
 
 	read_mtlc(fl);
-	read_libl(fl);
+
+	size_t libl_consumed = 0;
+	bool libl_ok = read_libl(fl, libl_clamped, &libl_consumed);
+	if (!libl_ok && libl_clamped) {
+		flat_free(fl);
+		*error = FLAT_BAD_SECTION;
+		return NULL;
+	}
+
+	if (libl_ok && !fl->talt.present && (libl_consumed != fl->libl.size || libl_clamped)) {
+		size_t orig_size = fl->libl.size;
+		struct buffer tail;
+		buffer_init(&tail, fl->data, fl->data_size);
+		tail.index = fl->libl.off + 8 + libl_consumed;
+		if (read_section("TALT", &tail, &fl->talt)) {
+			fl->libl.size = libl_consumed;
+			file_end = tail.index;
+			WARNING("Recovered LIBL section size %zuB -> %zuB before TALT",
+					libl_declared_size, fl->libl.size);
+		} else if (libl_consumed > orig_size || libl_clamped) {
+			fl->libl.size = libl_consumed;
+			file_end = fl->libl.off + 8 + libl_consumed;
+			WARNING("Recovered LIBL section size %zuB -> %zuB",
+					libl_declared_size, fl->libl.size);
+		}
+	}
+
+	if (libl_ok && libl_consumed != fl->libl.size)
+		WARNING("Junk at end of LIBL section");
+
+	if (file_end < size)
+		WARNING("Junk at end of FLAT file? %uB/%uB", (unsigned)file_end, (unsigned)size);
+	else if (file_end > size)
+		WARNING("FLAT file truncated? %uB/%uB", (unsigned)size, (unsigned)file_end);
+
 	read_talt(fl);
 
 	return fl;
