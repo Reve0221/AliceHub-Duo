@@ -2128,6 +2128,8 @@ final class NativeSyncTransport: RemoteSaveTransport {
         }
         guard let opened else {
             let msg = String(cString: err).trimmingCharacters(in: .whitespacesAndNewlines)
+            // A key fingerprint could contain the words looked for below.
+            if msg.hasPrefix("Server key changed") { throw WebDavError.network(msg) }
             if msg.lowercased().contains("auth") || msg.contains("530") || msg.lowercased().contains("password") {
                 throw WebDavError.authenticationFailed(401)
             }
@@ -2491,6 +2493,11 @@ enum WebDavSaveSync {
         if config.syncProtocol == .webdav {
             return try WebDavClient(config: config, timeout: timeout)
         }
+#if ALICEHUB_HAS_SYNC_TRANSPORT
+        let knownHosts = supportRoot().appendingPathComponent("sync_known_hosts")
+        try? FileManager.default.createDirectory(at: supportRoot(), withIntermediateDirectories: true)
+        alice_sync_set_known_hosts_file(knownHosts.path)
+#endif
         return try NativeSyncTransport(config: config, timeout: timeout)
     }
 
@@ -3087,8 +3094,13 @@ enum WebDavSaveSync {
                             remoteData: Data, remoteHash: String, etag: String?, lastMod: String?) throws {
             if mode == .twoWay {
                 let pair = [localHash, remoteHash]
-                if base?.conflict != pair, let conflictURL = uniqueConflictURL(root: localDir, relPath: relPath) {
-                    try install(remoteData, at: conflictURL)
+                // One copy per remote version is enough, however often the local save changes meanwhile.
+                let existing = base?.conflict?.last == remoteHash
+                    ? findConflictCopies(root: localDir, relPath: relPath, recordedConflictRel: base?.conflictFile)
+                        .first { readStableData($0).map(sha256Hex) == remoteHash }
+                    : nil
+                if base?.conflict != pair, let conflictURL = existing ?? uniqueConflictURL(root: localDir, relPath: relPath) {
+                    if existing == nil { try install(remoteData, at: conflictURL) }
                     let parentRel = (relPath as NSString).deletingLastPathComponent
                     let conflictRel = parentRel.isEmpty ? conflictURL.lastPathComponent : "\(parentRel)/\(conflictURL.lastPathComponent)"
                     records[relPath] = FileRecord(hash: base?.hash ?? "", etag: etag, lastModified: lastMod, size: Int64(remoteData.count), conflict: pair, conflictFile: conflictRel)

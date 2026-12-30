@@ -257,6 +257,76 @@ jobs:
           path: ${{ steps.build_apk.outputs.signed == 'true' && 'AliceHub-arm64-v8a.apk' || 'AliceHub-arm64-v8a-debug-signed.apk' }}
           if-no-files-found: error
 
+  # Engine, hub, sync and app-source regression tests. The platform jobs only run the few modules
+  # they need, so this is where the rest of the suite is enforced (see known_failures.txt there).
+  android-tests:
+    name: Android unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Cache Gradle and the Robolectric runtime
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.m2/repository/org/robolectric
+          key: android-unit-tests-v1-${{ runner.os }}-${{ hashFiles('project/gradle/**', 'project/**/*.gradle*', 'project/gradle.properties') }}
+          restore-keys: |
+            android-unit-tests-v1-${{ runner.os }}-
+
+      - name: Run the unit tests
+        env:
+          LC_ALL: C.UTF-8 # file names in the tests are Chinese and Japanese
+        run: bash ./gradlew testDebugUnitTest --console=plain
+        working-directory: project
+
+  native-tests:
+    name: Native regression tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js (runs the HarmonyOS sources directly)
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+
+      - name: Install libraries the test harnesses compile against
+        run: |
+          sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu.sources' -delete 2>/dev/null || true
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
+          fi
+          sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
+          for attempt in 1 2 3; do
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+              python3-yaml python3-pil bison flex pkg-config zlib1g-dev libsdl2-dev libglew-dev libegl-dev libgles-dev libgl-dev \
+              libgl1-mesa-dri libcglm-dev libfreetype-dev libarchive-dev libcurl4-openssl-dev libssl-dev \
+              libsndfile1-dev libopusfile-dev libturbojpeg0-dev libwebp-dev libpng-dev libjpeg-dev libffi-dev libcjson-dev \
+              openssh-server libssh2-1-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev && break
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 5))
+          done
+
+      - name: Run the native suite
+        run: python3 -u xsystem4/test/native/run_all.py
+
+      - name: Run the HarmonyOS storage and sync tests
+        if: ${{ !cancelled() }}
+        run: node --test ohos/tests/*.test.mjs
+
   switch:
     name: Build Switch homebrew
     runs-on: ubuntu-latest

@@ -51,7 +51,8 @@ import {
 } from '../services/ModAndPatchService';
 import { AllCgSaveService } from '../services/AllCgSaveService';
 import { SaveManagerService } from '../services/SaveManagerService';
-import { WebDavService, WebDavSyncSummary } from '../services/WebDavService';
+import { WebDavSyncSummary } from '../services/SaveSyncMerge';
+import { WebDavService } from '../services/WebDavService';
 import { OfficialStoreService } from '../services/OfficialStoreService';
 import { gameIconPadding, GameIconView } from '../components/GameIconView';
 import { DisclaimerDialog } from '../components/DisclaimerDialog';
@@ -1230,7 +1231,8 @@ struct GameDetailPage {
       }
       this.reloadState();
       promptAction.showToast({
-        message: '同步完成：上传 ' + summary.pushed.toString() + '，拉取 ' + summary.pulled.toString() + '，跳过 ' + summary.skipped.toString()
+        message: '同步完成：上传 ' + summary.pushed.toString() + '，拉取 ' + summary.pulled.toString() + '，跳过 ' + summary.skipped.toString() +
+          (summary.conflicts > 0 ? '；' + summary.conflicts.toString() + ' 个存档两端都有改动，未采用的版本保存为 .conflict- 副本' : '')
       });
     }).catch((err: Error) => {
       this.operation = 'idle';

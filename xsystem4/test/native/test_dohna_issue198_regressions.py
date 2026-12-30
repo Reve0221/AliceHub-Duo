@@ -330,6 +330,8 @@ static void parts_clear_focus(int ctrl) { (void)ctrl; }
 static void parts_update_focus(int ctrl) { (void)ctrl; }
 static void text_box_set_focus(struct parts *p) { text_box_focus = p; }
 static void text_box_update_focus(void) {}
+static void *parts_current = NULL;
+static void parts_list_ensure_sorted(void *ctx) { (void)ctx; }
 static void reset_whole_key_state(void) { memset(whole_key_down, 0, sizeof(whole_key_down)); }
 static bool text_box_can_edit(struct parts *p) { (void)p; return false; }
 static void input_parts_poll_begin(bool a) { (void)a; }
@@ -676,8 +678,14 @@ int main(void)
     def test_vm_deferred_reset_depth_and_armed_guard(self):
         vm_c = XSYS4 / "src" / "vm.c"
         fn_req = extract_function(vm_c, "void vm_request_reset(")
+        fn_cancel = extract_function(vm_c, "void vm_cancel_reset(")
         fn_chk = extract_function(vm_c, "bool vm_reset_requested(")
+        fn_service = extract_function(vm_c, "static bool vm_service_interrupts(")
+        # vm_execute() itself needs every opcode, so check its contract with the routine here:
+        # the depth is raised before the first service call and lowered on the way out.
         fn_exec = extract_function(vm_c, "static void vm_execute(")
+        self.assertLess(fn_exec.index("vm_execute_depth++;"), fn_exec.index("vm_service_interrupts();"))
+        self.assertIn("vm_execute_depth--;", fn_exec)
 
         harness = (
             r"""
@@ -689,102 +697,70 @@ int main(void)
 #include <stdio.h>
 #include <stdlib.h>
 
-#define unlikely(x) (x)
-#define VM_RETURN 0xffffffffu
-#define OPTYPE_MASK 0xc000u
-#define NR_OPCODES 4
+enum { VM_IRQ_RESET = 1u << 0, VM_IRQ_QUICKSAVE = 1u << 1, VM_IRQ_SCREENSHOT = 1u << 2 };
+static atomic_uint vm_interrupt_flags = 0;
+static void vm_irq_set(unsigned mask) { atomic_fetch_or(&vm_interrupt_flags, mask); }
+static void vm_irq_clear(unsigned mask) { atomic_fetch_and(&vm_interrupt_flags, ~mask); }
 
-struct ain { size_t code_size; };
-struct instruction { int ip_inc; };
-
-static struct ain g_ain = { .code_size = 64 };
-static struct ain *ain = &g_ain;
-static struct instruction instructions[NR_OPCODES] = { {2}, {2}, {2}, {2} };
-static uint32_t instr_ptr = 0;
 static atomic_bool vm_pending_reset = false;
 static bool vm_reset_armed = false;
 static int vm_execute_depth = 0;
 static jmp_buf test_jmp;
-static int reset_calls = 0;
-static int nested_ran = 0;
-static int top_ops = 0;
-
-static void vm_execute(void);
+static int reset_calls = 0, quicksave_calls = 0, screenshot_calls = 0;
 
 static _Noreturn void vm_reset(void)
 {
 	reset_calls++;
 	longjmp(test_jmp, 1);
 }
-
-static void stack_ensure(size_t n) { (void)n; }
-static uint16_t get_opcode(uint32_t ip) { return (uint16_t)(ip / 2); }
-static int instruction_width(uint16_t op) { (void)op; return 2; }
-#define VM_ERROR(...) abort()
-
-static uint16_t execute_instruction(uint16_t op)
+static bool quicksave_service_vm_boundary(void)
 {
-	if (op == 0) {
-		/* Top-level op 0 calls a nested vm_execute() (e.g. modifier_on_frame or destructor) */
-		top_ops++;
-		uint32_t saved = instr_ptr;
-		instr_ptr = 2; /* op 1 inside nested vm_execute */
-		vm_execute();
-		instr_ptr = saved;
-		return 0;
-	}
-	if (op == 1) {
-		/* Inside nested vm_execute (depth == 2): request reset! Must NOT longjmp yet. */
-		nested_ran++;
-		atomic_store_explicit(&vm_pending_reset, true, memory_order_release);
-		instr_ptr = VM_RETURN - 2; /* after ip_inc (+2) becomes VM_RETURN */
-		return 1;
-	}
-	if (op == 2) {
-		/* Unarmed test step */
-		top_ops++;
-		instr_ptr = VM_RETURN - 2;
-		return 2;
-	}
-	abort();
+	quicksave_calls++;
+	vm_irq_clear(VM_IRQ_QUICKSAVE);
+	return true;
 }
+static void screenshot_service_pending(void) { screenshot_calls++; vm_irq_clear(VM_IRQ_SCREENSHOT); }
 """
-            + fn_req
-            + "\n"
-            + fn_chk
-            + "\n"
-            + fn_exec
+            + "\n".join([fn_req, fn_cancel, fn_chk, fn_service])
             + r"""
 
 int main(void)
 {
-	/* Case 1: unarmed (before ain->main) -> vm_request_reset() must NOT trigger vm_reset() */
-	vm_reset_armed = false;
-	vm_execute_depth = 0;
+	/* 1. Unarmed (before ain->main): the request stays pending and nothing jumps. */
 	vm_request_reset();
-	assert(vm_reset_requested());
-	instr_ptr = 4; /* op 2 */
-	if (setjmp(test_jmp) != 0)
-		abort();
-	vm_execute();
-	assert(reset_calls == 0);
-	assert(top_ops == 1);
-	assert(vm_execute_depth == 0);
-	assert(vm_reset_requested()); /* still pending until armed main runs */
+	vm_execute_depth = 1;
+	assert(!vm_service_interrupts());
+	assert(reset_calls == 0 && vm_reset_requested());
 
-	/* Case 2: armed + nested vm_execute() requests reset -> nested unwinds cleanly,
-	   then top-level vm_execute() triggers vm_reset() on next loop iteration! */
-	atomic_store_explicit(&vm_pending_reset, false, memory_order_release);
+	/* 2. Armed, but inside a nested vm_execute() (a modifier frame or a destructor):
+	 *    must not longjmp out of the native caller. */
 	vm_reset_armed = true;
-	vm_execute_depth = 0;
-	instr_ptr = 0; /* op 0 -> nested op 1 -> requests reset */
+	vm_execute_depth = 2;
+	assert(!vm_service_interrupts());
+	assert(reset_calls == 0 && vm_reset_requested());
+
+	/* 3. Back at the top level the pending reset runs exactly once. */
+	vm_execute_depth = 1;
 	if (setjmp(test_jmp) == 0) {
-		vm_execute();
+		vm_service_interrupts();
 		abort(); /* should have jumped via vm_reset() */
 	}
-	assert(nested_ran == 1);
-	assert(reset_calls == 1);
-	assert(!vm_reset_requested());
+	assert(reset_calls == 1 && !vm_reset_requested());
+	assert(!vm_service_interrupts() && reset_calls == 1);
+
+	/* 4. A cancelled request never fires. */
+	vm_request_reset();
+	vm_cancel_reset();
+	assert(!vm_reset_requested() && !vm_service_interrupts() && reset_calls == 1);
+
+	/* 5. Quick saves share the top-level rule; screenshots are taken at any depth. */
+	vm_irq_set(VM_IRQ_QUICKSAVE | VM_IRQ_SCREENSHOT);
+	vm_execute_depth = 2;
+	assert(!vm_service_interrupts());
+	assert(quicksave_calls == 0 && screenshot_calls == 1);
+	vm_execute_depth = 1;
+	assert(vm_service_interrupts());
+	assert(quicksave_calls == 1);
 
 	puts("OK");
 	return 0;
@@ -937,7 +913,8 @@ int main(void)
         self.assertIn("s_mod_seen_ver = 0;", on_init)
         self.assertIn("s_dd_cached_timer_slot = -1;", on_init)
         self.assertIn("modifier_clear_actions_locked();", on_init)
-        self.assertIn("atomic_store(&g_quit_requested, false);", on_init)
+        # A quit requested while the VM resets must survive it: vm_execute_ain() checks it afterwards.
+        self.assertNotIn("g_quit_requested", on_init)
         self.assertIn("atomic_store(&g_quit_requested, false);", end_sess)
         self.assertIn("input_set_touch_ctrl_skip(false);", restart_fn)
         self.assertIn("modifier_clear_actions_locked();", restart_fn)

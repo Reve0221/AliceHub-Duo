@@ -1642,8 +1642,8 @@ class OhosCiReleaseWebsiteTests(unittest.TestCase):
         self.assertIn("cancelToken.onCancel(abortExtract)", m_local_mod.group(1))
         self.assertIn("copyFileStreamAsync(pickedUri, archivePath, undefined, cancelToken)", m_local_mod.group(1))
         # Live overlay publication must stay non-cancellable through metadata persistence.
-        self.assertIn("applyOverlayWithBackup(stagingDir, installed.dirPath)", m_local_mod.group(1))
-        self.assertNotIn("applyOverlayWithBackup(stagingDir, installed.dirPath, cancelToken)", mod_svc_src)
+        self.assertIn("applyOverlay(stagingDir, installed.dirPath, true)", m_local_mod.group(1))
+        self.assertNotRegex(mod_svc_src, r"applyOverlay\([^)]*cancelToken")
 
         detail_src = (ETS_DIR / "pages/GameDetailPage.ets").read_text(encoding="utf-8")
         m_back = re.search(r"onBackPress\(\): boolean \{(.*?)^  \}", detail_src, re.S | re.M)

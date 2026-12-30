@@ -2928,6 +2928,22 @@ async Task TestAppUpdaterAsync()
     Check(File.ReadAllBytes(staged.ZipPath).SequenceEqual(zip) && !File.Exists(staged.ZipPath + ".part")
         && staged.ExtractedRoot == Path.Combine(staged.StagingRoot, "extracted", "AliceHub"),
         "ZIP is published and a wrapped payload root resolved");
+
+    File.WriteAllText(Path.Combine(staged.StagingRoot, "update-error.log"), "engine file was locked");
+    File.WriteAllText(Path.Combine(staged.ExtractedRoot, "stale.dll"), "left by the failed attempt");
+    using (File.Open(Path.Combine(staged.StagingRoot, ".stage-lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+    {
+        bool busy = false;
+        try { await AppUpdater.DownloadAndStageUpdateAsync(http, release, dataRoot); }
+        catch (IOException) { busy = true; }
+        Check(busy && File.Exists(staged.ZipPath), "A stage in use by another download is left alone");
+    }
+    staged = await AppUpdater.DownloadAndStageUpdateAsync(http, release, dataRoot);
+    Check(File.ReadAllBytes(staged.ZipPath).SequenceEqual(zip)
+        && !File.Exists(Path.Combine(staged.StagingRoot, "update-error.log"))
+        && !File.Exists(Path.Combine(staged.StagingRoot, ".stage-lock"))
+        && !File.Exists(Path.Combine(staged.ExtractedRoot, "stale.dll")),
+        "The same update can be retried after an earlier attempt failed");
     byte[] flatZip = CreateUpdateZip(("AliceHub.exe", "flat launcher"));
     string flatSha = Convert.ToHexString(SHA256.HashData(flatZip));
     using var flatHttp = new HttpClient(new TestUpdateHandler(flatZip));

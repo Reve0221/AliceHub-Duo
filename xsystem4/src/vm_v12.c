@@ -265,10 +265,10 @@ static void resize_array_mode(int slot, int count, bool construct)
 		memcpy(page->values, old->values, keep * sizeof(*page->values));
 	for (int i = keep_elems; i < count; i++) {
 		if (type.data == AIN_STRUCT) {
-			if (!construct && ain->version < 14)
-				page->values[i * width].i = alloc_struct(type.struc);
-			else
-				page->values[i * width].i = -1;
+			// Either constructed below or overwritten by the caller. An
+			// allocated placeholder would have its destructor run without
+			// ever having been constructed.
+			page->values[i * width].i = -1;
 		} else {
 			variable_init_typed(&page->values[i * width], &type, false, false);
 		}
@@ -2563,19 +2563,20 @@ static struct string *trim_string_impl(const struct string *s, const struct stri
 	return make_string(s->text + start, end - start);
 }
 
+// Characters are passed as in C_REF and PushBack: the lead byte is the low byte.
+static int char_to_bytes(int c, char out[2])
+{
+	out[0] = (char)(c & 0xff);
+	out[1] = (char)((c >> 8) & 0xff);
+	return SJIS_2BYTE((unsigned char)out[0]) && out[1] ? 2 : 1;
+}
+
 static struct string *pad_string_impl(const struct string *s, int target_bytes, int pad_ch, bool pad_left)
 {
 	if (target_bytes <= s->size)
 		return string_dup(s);
 	char pad_unit[2];
-	int pad_w = 1;
-	if ((pad_ch & 0xff00) != 0) {
-		pad_unit[0] = (char)((pad_ch >> 8) & 0xff);
-		pad_unit[1] = (char)(pad_ch & 0xff);
-		pad_w = 2;
-	} else {
-		pad_unit[0] = pad_ch ? (char)(pad_ch & 0xff) : ' ';
-	}
+	int pad_w = char_to_bytes(pad_ch ? pad_ch : ' ', pad_unit);
 	int needed = target_bytes - s->size;
 	struct string *out = string_ref(&EMPTY_STRING);
 	if (!pad_left)
@@ -2922,15 +2923,7 @@ static bool int_call_hll(struct ain_hll_function *f, uint8_t fn_id)
 	}
 	case V12_INT_TO_CHARACTER: {
 		char ch[2];
-		int len = 0;
-		if ((val & 0xff00) != 0) {
-			ch[0] = (char)((val >> 8) & 0xff);
-			ch[1] = (char)(val & 0xff);
-			len = 2;
-		} else if ((val & 0xff) != 0) {
-			ch[0] = (char)(val & 0xff);
-			len = 1;
-		}
+		int len = (val & 0xff) ? char_to_bytes(val, ch) : 0;
 		stack_push(heap_alloc_string(make_string(ch, len)));
 		return true;
 	}

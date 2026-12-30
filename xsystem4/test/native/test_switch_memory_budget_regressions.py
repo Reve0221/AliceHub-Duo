@@ -209,10 +209,13 @@ struct string {
 	char text[64];
 };
 
-typedef struct {
+struct texture {
 	unsigned handle;
 	int w, h;
-} Texture;
+};
+typedef struct texture Texture;
+enum gfx_texture_backup_priority { GFX_TEX_BACKUP_REQUIRED, GFX_TEX_BACKUP_RELOADABLE, GFX_TEX_BACKUP_CACHE };
+static void gfx_texture_set_backup_priority(struct texture *t, enum gfx_texture_backup_priority p) { (void)t; (void)p; }
 
 struct cg {
 	struct { int w, h; } metrics;
@@ -515,7 +518,8 @@ int main(void)
         self.assertIn("parts_configure_switch_memory_budgets(switch_is_applet_mode())", sys4_c)
 
         kiwi_c = (XSYS4 / "src" / "hll" / "KiwiSoundEngine_v12.c").read_text(encoding="utf-8")
-        self.assertIn("ex_read_block_file(config.ex_path", kiwi_c)
+        self.assertIn("ex_read_blocks_file(config.ex_path", kiwi_c)
+        self.assertNotIn("ex_read_file(", kiwi_c)
 
         hub_app_c = (ROOT / "cmake" / "switch" / "hub" / "app.c").read_text(encoding="utf-8")
         self.assertIn("appletGetAppletType()", hub_app_c)

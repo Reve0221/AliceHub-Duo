@@ -21,6 +21,7 @@ endif()
 
 set(_sync_sources
   sync_common.c
+  sync_hostkey.c
   sync_smb.c
   sync_sftp.c
   sync_ftp.c

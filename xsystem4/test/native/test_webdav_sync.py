@@ -568,6 +568,21 @@ int main(int argc, char **argv) {
     assert(s.conflicts == 1);
     assert(count_conflict_files(savedata, NULL) == 1);
 
+    /* Playing on without resolving it must not store the same remote save again and again */
+    write_str(slot1, "local-v4");
+    assert(hub_webdav_sync_dir(root, &loaded, game.name, game_dir, &game, HUB_WEBDAV_TWO_WAY, &stop, &s));
+    assert(s.conflicts == 1 && s.pushed == 0 && s.pulled == 0);
+    assert(count_conflict_files(savedata, cpath) == 1);
+    read_str(cpath, content, sizeof(content));
+    assert(!strcmp(content, "remote-v3"));
+    /* A lost copy is written again */
+    assert(remove(cpath) == 0);
+    write_str(slot1, "local-v5");
+    assert(hub_webdav_sync_dir(root, &loaded, game.name, game_dir, &game, HUB_WEBDAV_TWO_WAY, &stop, &s));
+    assert(s.conflicts == 1 && count_conflict_files(savedata, cpath) == 1);
+    read_str(cpath, content, sizeof(content));
+    assert(!strcmp(content, "remote-v3"));
+
     /* Pull remote-only file from another platform (created by python harness) */
     char dohna_dir[512], dohna_file[600];
     snprintf(dohna_dir, sizeof(dohna_dir), "%s/xsystem4/saves/\xe5\xa4\x9a\xe5\xa8\x9c\xe5\xa4\x9a\xe5\xa8\x9c", root);
@@ -868,7 +883,7 @@ class WebDavCSyncTests(unittest.TestCase):
                     # Four initial uploads and five slots before the injected faults.
                     self.assertEqual(srv.state["puts"], 4 + 5)
                     # Existing cases, fault + retry, two valid downloads, multi-file failures, recovery.
-                    self.assertEqual(srv.state["gets"], 16 + 14 + 2 + 4 + (2 if switch else 0))
+                    self.assertEqual(srv.state["gets"], 18 + 14 + 2 + 4 + (2 if switch else 0))
         finally:
             srv.shutdown()
             srv.server_close()

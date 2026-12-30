@@ -632,6 +632,16 @@ static void unref_call_frame(struct function_call *frame)
 	heap_unref(frame->page_slot);
 }
 
+// Since Sys43VM, S_GETPART with a negative end position copies through the end of
+// the string. Earlier versions return an empty string. The .ini file names the
+// VM of older games, and only the .ain version tells the others apart.
+static bool getpart_accepts_negative_length(void)
+{
+	if (config.vm_name && !strncmp(config.vm_name, "Sys4", 4))
+		return config.vm_name[4] >= '3';
+	return AIN_VERSION_GTE(ain, 6, 1);
+}
+
 static void scenario_jump(int address)
 {
 	// flush call stack
@@ -639,6 +649,9 @@ static void scenario_jump(int address)
 		unref_call_frame(&call_stack[i]);
 	}
 	call_stack_ptr = 0;
+	// No frame remains to read the values that the abandoned frames pushed.
+	// Keeping them grew the stack, and every suspend save, with each jump.
+	stack_ptr = 0;
 	instr_ptr = address;
 	dg_callbegin_pending = false;
 	vm_delegate_reset_call_stack();
@@ -660,6 +673,7 @@ static void scenario_call(int slot)
 		.has_struct_page = true,
 	};
 	call_stack_ptr = 1;
+	stack_ptr = 0;
 	instr_ptr = ain->functions[fno].address;
 	dg_callbegin_pending = false;
 	vm_delegate_reset_call_stack();
@@ -3109,6 +3123,8 @@ static enum opcode execute_instruction(enum opcode opcode)
 	case S_GETPART: {
 		int len = stack_pop().i; // length
 		int i = stack_pop().i; // index
+		if (len < 0 && !getpart_accepts_negative_length())
+			len = 0;
 		struct string *s = string_copy(stack_peek_string(0), i, len);
 		heap_unref(stack_pop().i);
 		stack_push_string(s);
@@ -6287,8 +6303,10 @@ int vm_execute_ain(struct ain *program)
 	/* Seed Math RNG before global struct constructors run on Sys43 (AIN v12+):
 	 * Rance 10's global FixedRandomDigit (g_randomDigit) populates its 32767-entry
 	 * treasure/card RNG table via Math.RandF() before main()/initLibrary() calls
-	 * Math.SetSeedByCurrentTime(). Keep the legacy 4357 default for AIN < 12. */
-	if (ain->version >= 12)
+	 * Math.SetSeedByCurrentTime(). The original has seeded it at startup since
+	 * Oyako Rankan. With a fixed seed, Evenicle greets the player with the same
+	 * voice each time. Keep the legacy 4357 default for older games. */
+	if (ain->version >= 6)
 		math_seed_for_new_session();
 #if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	session_active = true;
@@ -6338,6 +6356,11 @@ int vm_execute_ain(struct ain *program)
 		case AIN_REF_DELEGATE:
 		case AIN_REF_ARRAY_TYPE:
 		case AIN_REF_ARRAY:
+		case AIN_REF_INT:
+		case AIN_REF_FLOAT:
+		case AIN_REF_BOOL:
+		case AIN_REF_LONG_INT:
+		case AIN_REF_FUNC_TYPE:
 			// Resolved in the second pass once target globals have valid heap slots.
 			break;
 		default: {
@@ -6384,6 +6407,20 @@ int vm_execute_ain(struct ain *program)
 				exit_unref(old_slot);
 			break;
 		}
+		case AIN_REF_INT:
+		case AIN_REF_FLOAT:
+		case AIN_REF_BOOL:
+		case AIN_REF_LONG_INT:
+		case AIN_REF_FUNC_TYPE:
+			// A reference to a scalar is a (page, variable) pair. The second
+			// half is in the void variable that follows.
+			if (v->int_value >= 0 && v->int_value < ain->nr_globals
+					&& v->global_index + 1 < ain->nr_globals) {
+				heap[0].page->values[v->global_index].i = 0;
+				heap[0].page->values[v->global_index + 1].i = v->int_value;
+				heap_ref(0);
+			}
+			break;
 		default:
 			break;
 		}
@@ -6404,7 +6441,8 @@ int vm_execute_ain(struct ain *program)
 	vm_reset_armed = true;
 	vm_call(ain->main, -1);
 	vm_reset_armed = false;
-	return stack_pop().i;
+	// A scenario jump abandons main() along with its return value.
+	return stack_ptr > 0 ? stack_pop().i : 0;
 }
 
 void vm_stack_trace(void)

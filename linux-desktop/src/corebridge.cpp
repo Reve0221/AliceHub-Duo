@@ -102,6 +102,19 @@ Core::SaveResult Core::runSave(const QString &root, int engine, const QString &n
     return r;
 }
 
+Core::SaveResult Core::importSaves(const QString &root, int engine, const QString &name,
+                                   const QString &sourceDir, const std::atomic_bool *cancelled)
+{
+    SaveResult r;
+    HubGame g{};
+    if (!makeHub(engine, name, &g)) { r.error = QStringLiteral("Invalid game"); return r; }
+    HubSaveResult hr{};
+    r.ok = hub_save_import_from_dir(b(root).constData(), &g, b(sourceDir).constData(), flag(cancelled), &hr);
+    r.copied = hr.copied; r.converted = hr.converted; r.conflicts = hr.conflicts;
+    r.error = s(hr.error);
+    return r;
+}
+
 QString Core::saveManagerDir(const QString &root, int engine, const QString &name)
 {
     HubGame g{};

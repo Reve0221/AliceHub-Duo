@@ -154,6 +154,7 @@ export interface NativeSyncUploadResult {
   mtimeSec: number;
 }
 
+export const syncSetKnownHostsFile: (path: string) => void;
 export const syncTestConnection: (
   protocol: string,
   serverUrl: string,

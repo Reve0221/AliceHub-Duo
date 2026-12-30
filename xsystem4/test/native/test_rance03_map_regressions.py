@@ -225,6 +225,9 @@ static void glm_rotate_y(mat4 m, float a, mat4 out) { mat4_rot(m, a, out, 2, 0);
 
 static struct parts *parts_try_get(int no) { (void)no; return NULL; }
 static void parts_dirty(struct parts *p) { (void)p; dirty_calls++; }
+static bool parts_subtree_has_text(struct parts *p) { (void)p; return false; }
+static void parts_text_layout_dirty(void) {}
+static void parts_mark_transform_dirty(struct parts *p) { (void)p; }
 static void parts_widget_get_size(struct parts *p, int *w, int *h) { (void)p; *w = *h = 0; }
 static void parts_scrollbar_hitbox(struct parts *p, int s, Rectangle *r) { (void)p; (void)s; (void)r; }
 static bool parts_flat_hittest(struct parts_flat *f, float x, float y) { (void)f; (void)x; (void)y; return false; }

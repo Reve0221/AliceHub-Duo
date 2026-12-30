@@ -402,6 +402,15 @@ static bool parts_hittest(struct parts *parts, int state, Point pos)
 		}
 		return true;
 	}
+	// The sprite is drawn scaled around the position of the part.
+	float scale_x = parts->global.scale.x, scale_y = parts->global.scale.y;
+	if (scale_x != 1.0f || scale_y != 1.0f) {
+		int local_x = parts->local.pos.x, local_y = parts->local.pos.y;
+		hitbox.x = local_x + lroundf((hitbox.x - local_x) * scale_x);
+		hitbox.y = local_y + lroundf((hitbox.y - local_y) * scale_y);
+		hitbox.w = lroundf(hitbox.w * scale_x);
+		hitbox.h = lroundf(hitbox.h * scale_y);
+	}
 	if (parts->parent) {
 		hitbox.x += parts->parent->global.pos.x;
 		hitbox.y += parts->parent->global.pos.y;
@@ -413,8 +422,8 @@ static bool parts_hittest(struct parts *parts, int state, Point pos)
 			|| (parts->pixel_decide && !parts->scrollbar && !checkbox_with_label)) {
 		float base_x = parts->local.pos.x + (parts->parent ? parts->parent->global.pos.x : 0.0f);
 		float base_y = parts->local.pos.y + (parts->parent ? parts->parent->global.pos.y : 0.0f);
-		int px = (int)floorf(pos.x - base_x - alpha_state->common.origin_offset.x);
-		int py = (int)floorf(pos.y - base_y - alpha_state->common.origin_offset.y);
+		int px = (int)floorf((pos.x - base_x) / scale_x - alpha_state->common.origin_offset.x);
+		int py = (int)floorf((pos.y - base_y) / scale_y - alpha_state->common.origin_offset.y);
 		parts_apply_sprite_deform_pixel(parts, alpha_state, &px, &py);
 		return parts_common_check_alpha(alpha_state, px, py);
 	}

@@ -568,8 +568,7 @@ class Wave5ShortcutsRegressionTests(unittest.TestCase):
         # Extract emit_emu_cmd_to_ui and verify under -D__ANDROID__ it sends
         # COMMAND_GAMEPAD_UI_EVENT with GAMEPAD_UI_EMU_CMD | (cmd << 8).
         start = src.index("static void emit_emu_cmd_to_ui(int cmd)")
-        end = src.index("\nstatic void apply_action_output", start)
-        fn = src[start:end]
+        fn = src[start:src.index("\n}\n", start) + 3]
         code = f"""
 #include <assert.h>
 #include <stdbool.h>
@@ -579,6 +578,9 @@ class Wave5ShortcutsRegressionTests(unittest.TestCase):
 #define GAMEPAD_UI_EMU_CMD 1
 #define max(a, b) ((a) > (b) ? (a) : (b))
 static bool gamepad_cursor_visible, has_synthetic_mouse_pos, gamepad_cursor_active;
+enum {{ TOUCH_HOVER_ACTIVE = 0 }};
+static int touch_hover_cleared, pending_touch_hover_clear, touch_hover_cleared_before_gesture;
+static bool touch_scroll_wheel_unobserved;
 static uint32_t last_cursor_move_tick;
 static int synthetic_mouse_x, synthetic_mouse_y;
 static float gamepad_cursor_norm_x, gamepad_cursor_norm_y;

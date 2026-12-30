@@ -78,6 +78,7 @@ struct parts_context *parts_current = &live_context;
 #define parts_table (parts_current->table)
 
 bool parts_v2 = true;
+static int parts_legacy_first_free = 1000001000;
 bool parts_multi_controller = true;
 bool sys4_text_is_gbk = false;
 uint64_t parts_render_gen = 0;

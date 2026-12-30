@@ -31,6 +31,8 @@ static bool text_box_composing, parts_v2 = true, parts_input_enabled = true;
 static struct { int active; } ctrl_stack;
 static int started, stopped, changed, fixed;
 static bool preview;
+static void *parts_current;
+static void parts_list_ensure_sorted(void *ctx) { (void)ctx; }
 #define PARTS_LIST_FOREACH(p) for ((p) = fields; (p) < fields + 2; (p)++)
 #define PARTS_LIST_FOREACH_REVERSE(p) PARTS_LIST_FOREACH(p)
 static struct parts *parts_try_get(int no) { return &fields[no - 1]; }

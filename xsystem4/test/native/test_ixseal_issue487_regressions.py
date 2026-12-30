@@ -18,6 +18,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from native_harness import link_stubs
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -78,6 +80,7 @@ def compile_and_run(
             str(src_path),
             *[str(p) for p in extra_sources],
             *(extra_flags or []),
+            *link_stubs(extra_flags),
             "-o",
             str(bin_path),
         ]
@@ -365,6 +368,7 @@ void parts_widget_get_size(struct parts *parts, int *w, int *h) {{ (void)parts; 
 struct parts *parts_try_get(int no) {{ (void)no; return NULL; }}
 void parts_dirty(struct parts *p) {{ (void)p; }}
 void parts_component_dirty(struct parts *p) {{ parts_mark_transform_dirty(p); }}
+void parts_list_resort(struct parts *p) {{ (void)p; }}
 struct parts_state *parts_display_state(struct parts *parts) {{
     return &parts->states[parts->state];
 }}

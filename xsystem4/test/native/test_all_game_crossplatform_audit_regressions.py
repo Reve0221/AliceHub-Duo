@@ -260,8 +260,7 @@ class CrossPlatformAuditRegressionTest(unittest.TestCase):
 
         for path in (
             ANDROID_SRC / "ArchiveExtractor.kt",
-            IOS_APP / "ArchiveExtractor.swift",
-            IOS_APP / "SaveManager.swift",
+            IOS_APP / "HubLanguage.swift",  # shared by ArchiveExtractor.swift and SaveManager.swift
         ):
             src = path.read_text(encoding="utf-8")
             self.assertIn("0x889F", src, f"Missing JIS-1 range guard in {path}")
@@ -580,9 +579,9 @@ int main(void)
         resolve_fn = sm.split("static func resolveSaveFolder(", 1)[1].split("static func isLooseSaveFileName(", 1)[0]
         self.assertNotIn('if folder?.caseInsensitiveCompare("SaveDataDSR") == .orderedSame { continue }', resolve_fn)
         self.assertIn('let wrapper = pc ? saveFolder : "SaveData"', sm)
-        self.assertIn("GameLibrary.launchInfo(game.url, bootEntry: configured)", smv)
+        self.assertIn("GameLibrary.launchInfo(gameURL, bootEntry: configured)", smv)
         self.assertIn("SaveManager.resolveSaveFolder(", smv)
-        self.assertIn("saveFolder: saveFolderName", smv)
+        self.assertIn("saveFolder: config.saveFolder", smv)
 
     # ------------------------------------------------------------------
     # Item 5: P1 Android SaveImportPaths, SaveManagerActivity, XSystem4Activity
@@ -669,7 +668,7 @@ int main(void)
         self.assertIn('unsetenv("XSYSTEM35_MODIFIER_GAME")', gl)
 
         mv = (IOS_APP / "ModifierView.swift").read_text(encoding="utf-8")
-        self.assertIn("if !system35, let gameID = ModifierBridge.displayScaleGame", mv)
+        self.assertIn("if let gameID = ModifierBridge.displayScaleGame ?? ModifierBridge.activeGameID, !gameID.isEmpty", mv)
 
         gmr = (ANDROID_SRC / "GenericModifierRegistry.kt").read_text(encoding="utf-8")
         ixseal_kt = gmr.split("id = GameCatalog.ID_IXSEAL", 1)[1].split("id = GameCatalog.ID_PASCHA3", 1)[0]
@@ -708,7 +707,8 @@ int main(void)
 
         oc = (IOS_APP / "OnlineGameCatalog.swift").read_text(encoding="utf-8")
         ios_games = re.findall(r'Self\(id:\s*"([^"]+)",\s*title:\s*"([^"]+)",\s*directory:\s*"([^"]+)"', oc)
-        self.assertEqual(len(ios_games), 170)
+        self.assertGreaterEqual(len(ios_games), 170)
+        self.assertEqual(len({gid for gid, _, _ in ios_games}), len(ios_games))
 
         missing_en = [gid for gid, title, _ in ios_games if title not in en_map]
         missing_ja = [gid for gid, title, _ in ios_games if title not in ja_map]

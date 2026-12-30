@@ -49,6 +49,7 @@ typedef enum {
     ALICE_SYNC_ERR_CANCELLED = -6,
     ALICE_SYNC_ERR_UNSUPPORTED = -7,
     ALICE_SYNC_ERR_IO = -8,
+    ALICE_SYNC_ERR_HOST_KEY = -9, /* SFTP: not the key this server had before */
 } AliceSyncResult;
 
 typedef struct {
@@ -124,6 +125,11 @@ ALICE_SYNC_API void alice_sync_endpoint_init(AliceSyncEndpoint *ep,
                                              const char *ssh_private_key,
                                              bool tls_insecure,
                                              int timeout_ms);
+
+/* File that remembers the SSH host key of each SFTP server (UTF-8 path, in an existing directory).
+   Until it is set, host keys are not checked. A changed key fails with ALICE_SYNC_ERR_HOST_KEY; the
+   user accepts it by running alice_sync_test() twice within five minutes. */
+ALICE_SYNC_API void alice_sync_set_known_hosts_file(const char *path);
 
 /* Session lifecycle & transport operations (SMB, SFTP, FTP/FTPS, NFS).
    WebDAV continues to use each platform's dedicated WebDAV client. */

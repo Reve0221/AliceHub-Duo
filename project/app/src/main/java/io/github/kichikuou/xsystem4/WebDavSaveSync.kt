@@ -799,8 +799,11 @@ object WebDavSaveSync {
             if (mode == Mode.TWO_WAY) {
                 val pair = listOf(localHash, remoteHash)
                 if (base?.conflictHashes != pair) {
-                    val conflictFile = uniqueConflictFile(localDir, relPath)
-                    if (!guardedWrite(conflictFile, remoteBytes)) return
+                    // One copy per remote version is enough, however often the local save changes meanwhile.
+                    val conflictFile = base?.takeIf { it.conflictHashes?.getOrNull(1) == remoteHash }
+                        ?.let { findConflictCopies(localDir, relPath, it.conflictFile) }
+                        ?.firstOrNull { copy -> readStableBytes(copy)?.let(::sha256Hex) == remoteHash }
+                        ?: uniqueConflictFile(localDir, relPath).also { if (!guardedWrite(it, remoteBytes)) return }
                     val parentRel = relPath.substringBeforeLast('/', "")
                     val conflictRel = if (parentRel.isEmpty()) conflictFile.name else "$parentRel/${conflictFile.name}"
                     records[relPath] = FileRecord(

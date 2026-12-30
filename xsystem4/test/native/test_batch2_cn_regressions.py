@@ -735,6 +735,7 @@ int main(int argc, char **argv) {{
             self.assertEqual(out.strip(), "OK")
 
     def test_widgets_and_scrollbar_sjis_suffix_fallback_under_gbk(self):
+        fn_w_cjk_enc = extract_function("src/parts/widgets.c", "parts_utf8_to_cjk_literal_enc")
         fn_w_cjk = extract_function("src/parts/widgets.c", "parts_utf8_to_cjk_literal")
         fn_w_enc = extract_function("src/parts/widgets.c", "load_skin_with_encoded_suffix")
         fn_w_load = extract_function("src/parts/widgets.c", "load_skin")
@@ -768,6 +769,7 @@ bool parts_cg_set(struct parts *p, struct parts_cg *cg, struct string *name) {{
     return !strcmp(name->text, "{sjis_normal}") || !strcmp(name->text, "{sjis_bar_on}");
 }}
 
+{fn_w_cjk_enc}
 {fn_w_cjk}
 {fn_w_enc}
 {fn_w_load}

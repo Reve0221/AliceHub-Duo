@@ -201,6 +201,7 @@ int main(void) {
         """Compile real parts.c transform/matrix/UpperLeftPos functions and verify both modes."""
         code = r'''
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -254,7 +255,7 @@ struct parts {
     int no;
     int component_type;
     int state;
-    struct { int z, z2; } sp;
+    struct { int z, z2; bool use_pos_z_tiebreak; int z_sort_y, z_sort_x; } sp;
     struct parts *parent;
     struct parts *first_child;
     struct { struct parts *tqh_first; } children;
@@ -362,6 +363,8 @@ static void glm_rotate_y(mat4 m, float a, mat4 out) { rotate_axis(m, a, out, 2, 
 
 void parts_world_matrix(struct parts *parts, mat4 out);
 ''' + "\n".join([
+            extract_function("src/parts/parts_internal.h", "parts_round_sort_coord"),
+            extract_function("src/parts/parts_internal.h", "parts_get_sort_pos"),
             extract_function("src/parts/parts.c", "parts_apply_local_matrix"),
             extract_function("src/parts/parts.c", "parts_apply_local_transform"),
             extract_function("src/parts/parts.c", "parts_update_global_pos_mat"),

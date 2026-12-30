@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 import unittest
 
+from native_harness import LINK_STUBS
+
 if __package__:
     from .test_flat_and_blur_perf_regressions import CC, ROOT, find_gles_env, run_gles_binary
 else:
@@ -320,7 +322,7 @@ class FlatBatchTests(unittest.TestCase):
                 str(lib / "src/system.c"), str(lib / "src/mt19937int.c"),
                 str(lib / "src/hashtable.c"), "-Wl,--gc-sections",
                 "-Wl,--wrap=glDrawElements", "-Wl,--wrap=glDrawElementsInstanced",
-                "-Wl,--wrap=glReadPixels", "-l:libSDL2-2.0.so.0", "-l:libGLESv2.so.2",
+                "-Wl,--wrap=glReadPixels", *LINK_STUBS, "-l:libSDL2-2.0.so.0", "-l:libGLESv2.so.2",
                 "-lm", "-o", str(exe),
             ], check=True)
             try:

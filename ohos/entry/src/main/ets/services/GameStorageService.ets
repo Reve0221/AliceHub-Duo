@@ -25,6 +25,7 @@ import {
   isDirectoryPath,
   isFilePath,
   joinPath,
+  moveDirectoryAsync,
   pathExists,
   readTextFileSync,
   removeRecursiveAsync,
@@ -1331,11 +1332,7 @@ export class GameStorageService {
       if (onProgress !== undefined) {
         onProgress({ message: '正在完成安装: ' + finalDirName, completedBytes: 0, totalBytes: 0, percent: 92 });
       }
-      try {
-        fs.renameSync(detectedRoot, finalDirPath);
-      } catch (_renameErr) {
-        await copyDirectoryRecursiveAsync(detectedRoot, finalDirPath, undefined, cancelToken);
-      }
+      await moveDirectoryAsync(detectedRoot, finalDirPath, cancelToken);
       this.invalidateDirSizeCache(finalDirPath);
 
       if (onProgress !== undefined) {

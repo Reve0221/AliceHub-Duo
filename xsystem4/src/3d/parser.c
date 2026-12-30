@@ -32,8 +32,14 @@
 
 static char *read_cstring(struct buffer *r)
 {
-	char *s = strdup(buffer_strdata(r));
-	buffer_skip(r, strlen(s) + 1);
+	const char *start = buffer_strdata(r);
+	const char *end = memchr(start, '\0', buffer_remaining(r));
+	if (!end)
+		ERROR("Unterminated string");
+	size_t size = (size_t)(end - start) + 1;
+	char *s = xmalloc(size);
+	memcpy(s, start, size);
+	buffer_skip(r, size);
 	return s;
 }
 
@@ -178,6 +184,16 @@ static void destroy_vertex(struct pol_vertex *v)
 		free(v->weights);
 }
 
+// Replaces indices that are out of range. The arrays have room for at least one
+// element, even if they are empty.
+static void clamp_indices(uint32_t index[3], uint32_t nr_elements)
+{
+	for (int i = 0; i < 3; i++) {
+		if (index[i] >= nr_elements)
+			index[i] = 0;
+	}
+}
+
 static void parse_triangle(struct buffer *r, struct pol_mesh *mesh, int triangle_index, const struct pol_material_group *mg)
 {
 	struct pol_triangle *t = &mesh->triangles[triangle_index];
@@ -211,6 +227,14 @@ static void parse_triangle(struct buffer *r, struct pol_mesh *mesh, int triangle
 		t->blend_weight_index[1] = buffer_read_int32(r);
 		t->blend_weight_index[2] = buffer_read_int32(r);
 	}
+
+	clamp_indices(t->vert_index, mesh->nr_vertices);
+	clamp_indices(t->uv_index, mesh->nr_uvs);
+	clamp_indices(t->light_uv_index, mesh->nr_light_uvs);
+	clamp_indices(t->blend_uv_index, mesh->nr_blend_uvs);
+	clamp_indices(t->color_index, mesh->nr_colors);
+	clamp_indices(t->alpha_index, mesh->nr_alphas);
+	clamp_indices(t->blend_weight_index, mesh->nr_blend_weights);
 
 	read_direction(r, t->normals[0]);
 	read_direction(r, t->normals[1]);
@@ -535,6 +559,10 @@ struct amt *amt_parse(uint8_t *data, size_t size)
 		return NULL;
 	}
 	int nr_materials = buffer_read_int32(&r);
+	if (nr_materials < 0 || (size_t)nr_materials > buffer_remaining(&r) / (sizeof(float) * nr_fields)) {
+		WARNING("invalid number of materials: %d", nr_materials);
+		return NULL;
+	}
 
 	struct amt *amt = xmalloc(sizeof(struct amt) + sizeof(struct amt_material *) * nr_materials);
 	amt->version = version;

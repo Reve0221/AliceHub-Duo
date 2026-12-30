@@ -1010,17 +1010,15 @@ int save_loadAll(int no) {
 		WARNING("unterminated save signature");
 		goto errexit;
 	}
-	enum save_format format = (enum save_format)-1;
-	for (size_t i = 0; i < sizeof(save_signature) / sizeof(save_signature[0]); i++) {
-		if (!strcmp(save_signature[i], save_base->ID)) {
-			format = (enum save_format)i;
-			break;
-		}
-	}
-	if (format < 0) {
+	const size_t nr_formats = sizeof(save_signature) / sizeof(save_signature[0]);
+	size_t format_no = 0;
+	while (format_no < nr_formats && strcmp(save_signature[format_no], save_base->ID))
+		format_no++;
+	if (format_no == nr_formats) {
 		WARNING("unrecognized save format");
 		goto errexit;
 	}
+	enum save_format format = (enum save_format)format_no;
 
 	if (save_base->stackinfo < (int)sizeof(asd_baseHdr) ||
 	    (size_t)save_base->stackinfo + sizeof(asd_stackHdr) > (size_t)filesize ||

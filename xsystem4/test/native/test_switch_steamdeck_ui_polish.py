@@ -326,7 +326,7 @@ ssize_t decode_utf8(u32 *out, const u8 *in);
                         draw_frame.index("draw_frame_contents(app);"))
         self.assertIn("start_page_transition(", app_c)
         self.assertIn("comp_ms >= app->screen_anim_start_ms", draw_frame)
-        self.assertIn('if (back)\n        picker_hint(p, 1094, "B", back, false);', app_c)
+        self.assertIn('if (back)\n        picker_hint(p, 1094, key_back, back, false);', app_c)
 
         launcher_c = (SWITCH_DIR / "launcher.c").read_text(encoding="utf-8")
         self.assertIn('#include "hub/ui_anim.h"', launcher_c)

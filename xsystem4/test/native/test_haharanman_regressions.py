@@ -867,6 +867,8 @@ struct parts {
 static struct parts *g_parts[4];
 static int g_nr_parts = 0;
 
+static void *parts_current;
+static void parts_list_ensure_sorted(void *ctx) { (void)ctx; }
 #define PARTS_LIST_FOREACH_REVERSE(p) \
 	for (int _i = g_nr_parts - 1; _i >= 0 && ((p) = g_parts[_i], 1); _i--)
 
@@ -1128,6 +1130,8 @@ int main(void)
 
 struct string { int size; char text[64]; };
 typedef struct { unsigned handle; int w, h; bool opaque; } Texture;
+enum gfx_texture_backup_priority { GFX_TEX_BACKUP_REQUIRED, GFX_TEX_BACKUP_RELOADABLE, GFX_TEX_BACKUP_CACHE };
+static void gfx_texture_set_backup_priority(Texture *t, enum gfx_texture_backup_priority p) { (void)t; (void)p; }
 struct cg { struct { int w, h; bool has_alpha; } metrics; };
 struct parts { int dummy; };
 struct parts_common { Texture texture; int w, h; };

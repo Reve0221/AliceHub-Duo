@@ -102,6 +102,34 @@ private slots:
         QVERIFY(!sc.saveFiles(Core::describe(Paths::dataRoot(), 0, "SaveGame").savePath).isEmpty());
     }
 
+    void importingASaveDoesNotBringBackEarlierImports()
+    {
+        const QString name = QStringLiteral("ImportGame");
+        QVERIFY(TestUtil::makeSystem4(TestUtil::gameDir(2, name)));
+        const CoreGame g = Core::describe(Paths::dataRoot(), 2, name);
+        const QTemporaryDir picked;
+        const QString first = picked.filePath("slot1.asd"), second = picked.filePath("slot2.asd");
+        QVERIFY(TestUtil::put(first, QByteArray("imported 1")));
+        QVERIFY(TestUtil::put(second, QByteArray("imported 2")));
+        SaveController sc;
+        QSignalSpy done(&sc, &SaveController::finished);
+        QVERIFY(sc.importFiles(2, name, {QUrl::fromLocalFile(first).toString()}));
+        QVERIFY(done.wait(10000));
+        QVERIFY2(done.at(0).at(1).toBool(), qPrintable(done.at(0).at(2).toString()));
+        QCOMPARE(TestUtil::slurp(g.savePath + "/slot1.asd"), QByteArray("imported 1"));
+
+        QVERIFY(TestUtil::put(g.savePath + "/slot1.asd", QByteArray("played on")));
+        QVERIFY(sc.importFiles(2, name, {second}));
+        QVERIFY(done.wait(10000));
+        QVERIFY(done.at(1).at(1).toBool());
+        QCOMPARE(TestUtil::slurp(g.savePath + "/slot2.asd"), QByteArray("imported 2"));
+        QCOMPARE(TestUtil::slurp(g.savePath + "/slot1.asd"), QByteArray("played on"));
+
+        QVERIFY(sc.importFiles(2, name, {picked.filePath("missing.asd")}));
+        QVERIFY(done.wait(10000));
+        QVERIFY(!done.at(2).at(1).toBool());
+    }
+
     void saveBackupHistoryPruneAndQuicksave()
     {
         const QString name = QStringLiteral("BackupHistoryGame");

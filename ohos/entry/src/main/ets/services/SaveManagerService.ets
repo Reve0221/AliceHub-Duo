@@ -11,6 +11,8 @@ import {
   joinPath,
   removeRecursiveAsync,
   removeRecursiveSync,
+  replaceFileAsync,
+  shouldSkipImportedEntry,
   uriToLocalPath
 } from './FileUtil';
 import { GameStorageService } from './GameStorageService';
@@ -107,21 +109,49 @@ export class SaveManagerService {
         ensureDirSync(tempDir);
         try {
           await copyFileStreamAsync(uri, tempArchive);
-          const res: ExtractResult = await alicehub.extractArchive(tempArchive, saveDir);
+          // Unpacked elsewhere first: a damaged archive must not overwrite half of the saves.
+          const unpacked: string = joinPath(tempDir, 'unpacked');
+          ensureDirSync(unpacked);
+          const res: ExtractResult = await alicehub.extractArchive(tempArchive, unpacked);
           if (!res.ok) {
             throw new Error(res.error !== undefined && res.error.length > 0 ? res.error : '存档压缩包解压失败');
           }
-          importedCount += res.filesExtracted > 0 ? res.filesExtracted : 1;
+          const count: number = await this.installUnpackedSaves(unpacked, saveDir);
+          if (count === 0) {
+            throw new Error('压缩包中没有存档文件');
+          }
+          importedCount += count;
         } finally {
           await removeRecursiveAsync(tempDir);
         }
       } else {
         const targetName: string = cleanName.length > 0 ? cleanName : ('save_' + Date.now().toString());
-        await copyFileStreamAsync(uri, joinPath(saveDir, targetName));
+        await replaceFileAsync(uri, joinPath(saveDir, targetName));
         importedCount++;
       }
     }
     return importedCount;
+  }
+
+  private async installUnpackedSaves(srcDir: string, destDir: string): Promise<number> {
+    ensureDirSync(destDir);
+    let count: number = 0;
+    const names: string[] = await fs.listFile(srcDir);
+    for (let i = 0; i < names.length; i++) {
+      if (shouldSkipImportedEntry(names[i])) {
+        continue;
+      }
+      const src: string = joinPath(srcDir, names[i]);
+      const dest: string = joinPath(destDir, names[i]);
+      const st: fs.Stat = await fs.lstat(src);
+      if (st.isDirectory()) {
+        count += await this.installUnpackedSaves(src, dest);
+      } else if (st.isFile()) {
+        await replaceFileAsync(src, dest);
+        count++;
+      }
+    }
+    return count;
   }
 
   public async exportSave(entry: SaveFileEntry): Promise<boolean> {

@@ -212,6 +212,15 @@ napi_status napi_get_value_uint32(napi_env, napi_value, uint32_t *);
 napi_status napi_get_value_double(napi_env, napi_value, double *);
 napi_status napi_get_boolean(napi_env, bool, napi_value *);
 napi_status napi_create_int32(napi_env, int32_t, napi_value *);
+napi_status napi_create_uint32(napi_env env, uint32_t value, napi_value *result);
+napi_status napi_get_null(napi_env env, napi_value *result);
+napi_status napi_create_arraybuffer(napi_env env, size_t length, void **data, napi_value *result);
+napi_status napi_is_arraybuffer(napi_env env, napi_value value, bool *result);
+napi_status napi_get_arraybuffer_info(napi_env env, napi_value value, void **data, size_t *length);
+typedef enum { napi_int8_array, napi_uint8_array } napi_typedarray_type;
+napi_status napi_is_typedarray(napi_env env, napi_value value, bool *result);
+napi_status napi_get_typedarray_info(napi_env env, napi_value value, napi_typedarray_type *type, size_t *length,
+                                     void **data, napi_value *arraybuffer, size_t *byte_offset);
 napi_status napi_create_int64(napi_env, int64_t, napi_value *);
 napi_status napi_create_string_utf8(napi_env, const char *, size_t, napi_value *);
 napi_status napi_get_undefined(napi_env, napi_value *);
@@ -571,6 +580,7 @@ class OhosP1PerfTests(unittest.TestCase):
                 "-c",
                 f"-I{inc}",
                 f"-I{OHOS_DIR / 'cpp'}",
+                f"-I{REPO_ROOT / 'cmake/sync'}",
                 str(napi_cpp),
                 "-o",
                 str(obj_path),

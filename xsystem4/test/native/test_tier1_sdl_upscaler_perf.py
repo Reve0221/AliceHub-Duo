@@ -999,7 +999,7 @@ int main(void) {
             self.assertIsNotNone(m_ren)
             sys3_cpp = tmp / "sys3_ags_check.cpp"
             sys3_cpp.write_text(
-                '#include <SDL.h>\n#include <vector>\n#include <cstdint>\n#include "sdl_upscaler.h"\n'
+                '#include <SDL.h>\n#include <atomic>\n#include <vector>\n#include <cstdint>\n#include "sdl_upscaler.h"\n'
                 'SDL_Window* g_window = nullptr;\nSDL_Renderer* g_renderer = nullptr;\n'
                 'SDL_Texture* create_scanline_texture(SDL_Renderer*, int, int) { return nullptr; }\n'
                 + m_ns.group(1) + '\n'

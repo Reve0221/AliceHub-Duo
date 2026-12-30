@@ -33,6 +33,7 @@ struct AliceSyncSession {
     AliceSyncEndpoint endpoint;
     AliceSyncParsedUrl parsed;
     int timeout_ms;
+    bool user_test; /* opened by alice_sync_test() */
     const AliceSyncVtable *vt;
     void *impl;
 };
@@ -105,6 +106,13 @@ bool alice_sync_join_rel(const char *base, const char *rel, bool leading_slash, 
 bool alice_sync_has_crlf(const char *s);
 int alice_sync_strcasecmp(const char *a, const char *b);
 int alice_sync_strncasecmp(const char *a, const char *b, size_t n);
+
+/* SSH host keys in sync_hostkey.c */
+#define ALICE_SYNC_HOSTKEY_TYPE_SIZE 48
+#define ALICE_SYNC_FINGERPRINT_SIZE 64
+bool alice_sync_known_host_type(const char *host, int port, char out[ALICE_SYNC_HOSTKEY_TYPE_SIZE]);
+AliceSyncResult alice_sync_check_host_key(const char *host, int port, const char *type, const char *fingerprint,
+                                          bool user_test, char *err, size_t err_cap);
 
 /* Cross-platform TCP helpers */
 bool alice_sync_net_init(void);

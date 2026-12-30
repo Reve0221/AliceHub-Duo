@@ -422,20 +422,13 @@ static AliceSyncResult sftp_rename_file(AliceSyncSession *sess,
         return ALICE_SYNC_ERR_INVALID;
     }
 
+    /* SFTP v3 (including OpenSSH sftp-server) refuses to rename onto an existing
+       file; alice_sync_upload() handles that without dropping the old save. */
     int rc = libssh2_sftp_rename_ex(
         impl->sftp,
         oldp, (unsigned int)strlen(oldp),
         newp, (unsigned int)strlen(newp),
         LIBSSH2_SFTP_RENAME_OVERWRITE | LIBSSH2_SFTP_RENAME_ATOMIC | LIBSSH2_SFTP_RENAME_NATIVE);
-    if (rc != 0) {
-        /* SFTP v3 (including OpenSSH sftp-server) fails rename if destination exists. */
-        (void)libssh2_sftp_unlink(impl->sftp, newp);
-        rc = libssh2_sftp_rename_ex(
-            impl->sftp,
-            oldp, (unsigned int)strlen(oldp),
-            newp, (unsigned int)strlen(newp),
-            LIBSSH2_SFTP_RENAME_OVERWRITE | LIBSSH2_SFTP_RENAME_ATOMIC | LIBSSH2_SFTP_RENAME_NATIVE);
-    }
     if (rc != 0)
         return sftp_map_err(impl, "rename", err, err_cap);
     return ALICE_SYNC_OK;
@@ -475,6 +468,51 @@ static const AliceSyncVtable SFTP_VT = {
     .delete_file = sftp_delete_file,
 };
 
+/* Ask for the kind of key seen last time: a server has one of each kind, with different fingerprints. */
+static void prefer_known_key_type(AliceSyncSession *sess, LIBSSH2_SESSION *session)
+{
+    char type[ALICE_SYNC_HOSTKEY_TYPE_SIZE];
+    const char **supported = NULL;
+    if (!alice_sync_known_host_type(sess->parsed.host, sess->parsed.port, type))
+        return;
+    int count = libssh2_session_supported_algs(session, LIBSSH2_METHOD_HOSTKEY, &supported);
+    if (count <= 0)
+        return;
+    char prefs[512];
+    size_t used = 0;
+    bool known = false;
+    for (int i = 0; i < count; ++i)
+        known = known || !strcmp(supported[i], type);
+    if (known)
+        used = (size_t)snprintf(prefs, sizeof(prefs), "%s", type);
+    for (int i = 0; known && i < count && used < sizeof(prefs); ++i)
+        if (strcmp(supported[i], type) != 0)
+            used += (size_t)snprintf(prefs + used, sizeof(prefs) - used, ",%s", supported[i]);
+    if (known && used < sizeof(prefs))
+        (void)libssh2_session_method_pref(session, LIBSSH2_METHOD_HOSTKEY, prefs);
+    libssh2_free(session, (void *)supported);
+}
+
+/* SHA-256 of the host key in the notation of OpenSSH. */
+static bool host_key_fingerprint(LIBSSH2_SESSION *session, char out[ALICE_SYNC_FINGERPRINT_SIZE])
+{
+    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const unsigned char *hash = (const unsigned char *)libssh2_hostkey_hash(session, LIBSSH2_HOSTKEY_HASH_SHA256);
+    if (!hash)
+        return false;
+    size_t n = (size_t)snprintf(out, ALICE_SYNC_FINGERPRINT_SIZE, "SHA256:");
+    unsigned bits = 0;
+    int count = 0;
+    for (int i = 0; i < 32; ++i) {
+        bits = bits << 8 | hash[i];
+        for (count += 8; count >= 6; count -= 6)
+            out[n++] = digits[bits >> (count - 6) & 63];
+    }
+    out[n++] = digits[bits << (6 - count) & 63];
+    out[n] = '\0';
+    return true;
+}
+
 AliceSyncResult alice_sync_sftp_open(AliceSyncSession *sess,
                                      AliceSyncCancelFn cancel_fn,
                                      void *cancel_ctx,
@@ -513,6 +551,7 @@ AliceSyncResult alice_sync_sftp_open(AliceSyncSession *sess,
     }
     libssh2_session_set_blocking(impl->session, 1);
     libssh2_session_set_timeout(impl->session, sess->timeout_ms);
+    prefer_known_key_type(sess, impl->session);
 
     if (libssh2_session_handshake(impl->session, (libssh2_socket_t)impl->sock) != 0) {
         char *msg = NULL;
@@ -525,6 +564,16 @@ AliceSyncResult alice_sync_sftp_open(AliceSyncSession *sess,
         alice_sync_set_err(err, err_cap, "Sync cancelled");
         goto fail_cancel;
     }
+
+    char fingerprint[ALICE_SYNC_FINGERPRINT_SIZE];
+    const char *key_type = libssh2_session_methods(impl->session, LIBSSH2_METHOD_HOSTKEY);
+    if (!key_type || !host_key_fingerprint(impl->session, fingerprint)) {
+        alice_sync_set_err(err, err_cap, "SSH server sent no usable host key");
+        goto fail;
+    }
+    if (alice_sync_check_host_key(sess->parsed.host, sess->parsed.port, key_type, fingerprint,
+                                  sess->user_test, err, err_cap) != ALICE_SYNC_OK)
+        goto fail_host_key;
 
     const char *user = sess->endpoint.username;
     size_t ulen = strlen(user);
@@ -595,6 +644,10 @@ fail_cancel:
     sess->impl = impl;
     sftp_close(sess);
     return ALICE_SYNC_ERR_CANCELLED;
+fail_host_key:
+    sess->impl = impl;
+    sftp_close(sess);
+    return ALICE_SYNC_ERR_HOST_KEY;
 fail_auth:
     sess->impl = impl;
     sftp_close(sess);

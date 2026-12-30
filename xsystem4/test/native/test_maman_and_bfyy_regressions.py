@@ -779,6 +779,9 @@ int main(void) {{
 
 struct ain *ain = NULL;
 bool parts_v2 = true;
+static struct parts_context ctx;
+struct parts_context *parts_current = &ctx;
+void parts_engine_dirty(void) {}
 
 static struct parts g_parts[16];
 static bool g_exists[16];
@@ -820,6 +823,7 @@ bool parts_flat_load(struct parts *parts, struct parts_flat *flat, struct string
     (void)parts; (void)flat; (void)name; return false;
 }
 const char *parts_utf8_to_cjk_literal(const char *utf8) { return utf8; }
+const char *parts_utf8_to_cjk_literal_enc(const char *utf8, bool gbk) { (void)gbk; return utf8; }
 void parts_msg_push(struct parts *parts, int type, const char *fmt, ...) {
     (void)parts; (void)type; (void)fmt;
 }
@@ -1754,6 +1758,10 @@ void static_library_replace(struct static_library *lib, const char *name, void *
     (void)lib; (void)name; (void)fun;
 }
 
+Texture *gfx_main_surface(void) { static Texture t; return &t; }
+void gfx_begin_draw_target(Texture *t) { (void)t; }
+void gfx_end_draw_target(void) {}
+
 static struct font_size stub_sizes[64];
 static unsigned stub_nr_sizes = 0;
 
@@ -1777,7 +1785,7 @@ static float stub_size_char(struct font_size *size, uint32_t code) {
 }
 static bool stub_get_glyph(struct font_size *size, struct glyph *dst, uint32_t code, enum font_weight weight) {
     float adv = stub_size_char(size, code);
-    dst->rect = (Rectangle){ .x = 0, .y = 0, .w = (int)adv, .h = (int)size->size };
+    dst->rect[weight] = (Rectangle){ .x = 0, .y = 0, .w = (int)adv, .h = (int)size->size };
     dst->advance = adv;
     dst->t[weight] = (Texture){ .handle = 1, .w = (int)adv, .h = (int)size->size };
     return true;

@@ -90,7 +90,7 @@ export function removeRecursiveSync(targetPath: string): void {
     return;
   }
   try {
-    const st: fs.Stat = fs.statSync(targetPath);
+    const st: fs.Stat = fs.lstatSync(targetPath); // a link goes, not what it points to
     if (st.isDirectory()) {
       const entries: string[] = fs.listFileSync(targetPath);
       for (let i = 0; i < entries.length; i++) {
@@ -116,7 +116,7 @@ export async function removeRecursiveAsync(targetPath: string): Promise<void> {
     return;
   }
   try {
-    const st: fs.Stat = await fs.stat(targetPath);
+    const st: fs.Stat = await fs.lstat(targetPath); // a link goes, not what it points to
     if (st.isDirectory()) {
       const entries: string[] = await fs.listFile(targetPath);
       for (let i = 0; i < entries.length; i++) {
@@ -169,18 +169,47 @@ export function readTextFileSync(filePath: string): string | null {
   }
 }
 
+/** A full disk shows as a write that takes only a part of the data. */
+function writeFullySync(fd: number, data: ArrayBuffer): void {
+  let rest: ArrayBuffer = data;
+  while (rest.byteLength > 0) {
+    const written: number = fs.writeSync(fd, rest);
+    if (written <= 0) {
+      throw new Error('写入文件失败，请检查剩余存储空间');
+    }
+    rest = written >= rest.byteLength ? new ArrayBuffer(0) : rest.slice(written);
+  }
+}
+
+async function writeFully(fd: number, data: ArrayBuffer): Promise<void> {
+  let rest: ArrayBuffer = data;
+  while (rest.byteLength > 0) {
+    const written: number = await fs.write(fd, rest);
+    if (written <= 0) {
+      throw new Error('写入文件失败，请检查剩余存储空间');
+    }
+    rest = written >= rest.byteLength ? new ArrayBuffer(0) : rest.slice(written);
+  }
+}
+
+/** Replaces the file as a whole: after a crash it holds the old text or the new one. */
 export function writeTextFileSync(filePath: string, content: string): void {
   ensureDirSync(parentDir(filePath));
   const bytes: Uint8Array = encodeUtf8(content);
+  const staged: string = filePath + '.tmp';
   let file: fs.File | null = null;
   try {
     file = fs.openSync(
-      filePath,
+      staged,
       fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC
     );
     const buf: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    fs.writeSync(file.fd, buf);
-  } finally {
+    writeFullySync(file.fd, buf);
+    fs.fsyncSync(file.fd);
+    fs.closeSync(file.fd);
+    file = null;
+    fs.renameSync(staged, filePath);
+  } catch (err) {
     if (file !== null) {
       try {
         fs.closeSync(file.fd);
@@ -188,6 +217,20 @@ export function writeTextFileSync(filePath: string, content: string): void {
         // Ignore
       }
     }
+    removeRecursiveSync(staged);
+    throw err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+/** Copies next to the destination first, so that a failed copy leaves the old file alone. */
+export async function replaceFileAsync(srcPathOrUri: string, destPath: string): Promise<void> {
+  const staged: string = joinPath(parentDir(destPath), '.' + baseName(destPath) + '.tmp');
+  try {
+    await copyFileStreamAsync(srcPathOrUri, staged);
+    await fs.rename(staged, destPath);
+  } catch (err) {
+    await removeRecursiveAsync(staged);
+    throw err instanceof Error ? err : new Error(String(err));
   }
 }
 
@@ -210,9 +253,9 @@ export function copyFileStreamSync(srcPathOrUri: string, destPath: string): numb
         break;
       }
       if (readLen === chunkSize) {
-        fs.writeSync(dstFile.fd, buf);
+        writeFullySync(dstFile.fd, buf);
       } else {
-        fs.writeSync(dstFile.fd, buf.slice(0, readLen));
+        writeFullySync(dstFile.fd, buf.slice(0, readLen));
       }
       totalBytes += readLen;
     }
@@ -266,9 +309,9 @@ export async function copyFileStreamAsync(
         break;
       }
       if (readLen === chunkSize) {
-        await fs.write(dstFile.fd, buf);
+        await writeFully(dstFile.fd, buf);
       } else {
-        await fs.write(dstFile.fd, buf.slice(0, readLen));
+        await writeFully(dstFile.fd, buf.slice(0, readLen));
       }
       totalBytes += readLen;
       if (onProgress !== undefined) {
@@ -316,9 +359,9 @@ export function copyFileToUriSync(srcPath: string, destUri: string): number {
         break;
       }
       if (readLen === chunkSize) {
-        fs.writeSync(dstFile.fd, buf);
+        writeFullySync(dstFile.fd, buf);
       } else {
-        fs.writeSync(dstFile.fd, buf.slice(0, readLen));
+        writeFullySync(dstFile.fd, buf.slice(0, readLen));
       }
       totalBytes += readLen;
     }
@@ -366,9 +409,9 @@ export async function copyFileToUriAsync(
         break;
       }
       if (readLen === chunkSize) {
-        await fs.write(dstFile.fd, buf);
+        await writeFully(dstFile.fd, buf);
       } else {
-        await fs.write(dstFile.fd, buf.slice(0, readLen));
+        await writeFully(dstFile.fd, buf.slice(0, readLen));
       }
       totalBytes += readLen;
     }
@@ -501,6 +544,22 @@ export async function copyDirectoryRecursiveAsync(
   };
   await walk(srcDir, destDir, '');
   return totalBytes;
+}
+
+/** Moves a finished folder to a new path. A failed or cancelled copy must not look like an installed game. */
+export async function moveDirectoryAsync(srcDir: string, destDir: string, cancelToken?: CancelToken): Promise<void> {
+  try {
+    fs.renameSync(srcDir, destDir);
+    return;
+  } catch (_err) {
+    // Another file system: copy instead
+  }
+  try {
+    await copyDirectoryRecursiveAsync(srcDir, destDir, undefined, cancelToken);
+  } catch (err) {
+    await removeRecursiveAsync(destDir);
+    throw err instanceof Error ? err : new Error(String(err));
+  }
 }
 
 export function calculateDirSizeSync(dirPath: string): number {

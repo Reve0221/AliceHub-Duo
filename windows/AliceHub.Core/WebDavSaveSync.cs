@@ -60,6 +60,15 @@ public sealed class WebDavSaveSync(string dataRoot)
 
     private string StateDir => Path.Combine(dataRoot, "webdav_sync_state");
 
+    private IRemoteSaveTransport OpenTransport(WebDavEndpoint endpoint)
+    {
+        UseKnownHosts();
+        return RemoteSaveTransportFactory.Create(endpoint);
+    }
+
+    private void UseKnownHosts() =>
+        NativeSyncTransport.KnownHostsFile = Path.Combine(dataRoot, "sync_known_hosts");
+
     private string StateFilePath(string stateScope, string instance, string identity, string remoteAlias) =>
         Path.Combine(StateDir,
             Hash(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new[] { stateScope, instance, identity, remoteAlias }))) + ".json");
@@ -72,10 +81,11 @@ public sealed class WebDavSaveSync(string dataRoot)
     {
         if (endpoint.Protocol != SyncProtocol.WebDav)
         {
+            UseKnownHosts();
             await NativeSyncTransport.TestConnectionAsync(endpoint, ct);
             return;
         }
-        using var client = RemoteSaveTransportFactory.Create(endpoint);
+        using var client = OpenTransport(endpoint);
         await client.EnsureAsync(client.Root, ct);
         if (await client.ListAsync(client.Root, ct) is null)
             throw new IOException("The WebDAV collection is not accessible.");
@@ -111,7 +121,7 @@ public sealed class WebDavSaveSync(string dataRoot)
         var results = new List<WebDavGameSyncResult>();
         var ambiguous = new List<WebDavRemoteCollection>();
         var claimed = new HashSet<string>(StringComparer.Ordinal);
-        using var client = selected is null ? RemoteSaveTransportFactory.Create(endpoint) : null;
+        using var client = selected is null ? OpenTransport(endpoint) : null;
         IReadOnlyList<WebDavEntry> entries = [];
         if (client is not null)
         {
@@ -210,7 +220,7 @@ public sealed class WebDavSaveSync(string dataRoot)
     public async Task<(WebDavSyncResult Summary, string Directory)> RetrieveAsync(
         WebDavEndpoint endpoint, WebDavRemoteCollection collection, IRunningGameTracker tracker, CancellationToken ct = default)
     {
-        using var client = RemoteSaveTransportFactory.Create(endpoint);
+        using var client = OpenTransport(endpoint);
         if (collection.Scope != client.StateScope || !WebDavClient.SafeSegment(collection.Name) || Ignore(collection.Name))
             throw new IOException("The WebDAV collection is no longer available.");
         var matches = (await client.ListAsync(client.Root, ct) ?? [])
@@ -236,7 +246,7 @@ public sealed class WebDavSaveSync(string dataRoot)
         bool uploadOnly, bool downloadOnly, CancellationToken stop, CancellationToken preflight, CancellationToken ct,
         string? resolvedAlias, bool missingOnly)
     {
-        using var client = RemoteSaveTransportFactory.Create(endpoint);
+        using var client = OpenTransport(endpoint);
         if (!WebDavClient.SafeSegment(target.RemoteAlias) || Ignore(target.RemoteAlias))
             throw new IOException("Invalid WebDAV game folder name.");
         string remoteAlias = resolvedAlias ??
@@ -513,7 +523,7 @@ public sealed class WebDavSaveSync(string dataRoot)
             if (!Allowed(target, normalizedPath))
                 throw new IOException($"Not an allowed WebDAV save path: {relativePath}");
 
-            using var client = RemoteSaveTransportFactory.Create(endpoint);
+            using var client = OpenTransport(endpoint);
             if (!WebDavClient.SafeSegment(target.RemoteAlias) || Ignore(target.RemoteAlias))
                 throw new IOException("Invalid WebDAV game folder name.");
             string remoteAlias = MatchAlias(target, await client.ListAsync(client.Root, ct) ?? [], client.StateScope)
@@ -578,7 +588,7 @@ public sealed class WebDavSaveSync(string dataRoot)
             if (!Allowed(target, normalizedPath))
                 throw new IOException($"Not an allowed WebDAV save path: {relativePath}");
 
-            using var client = RemoteSaveTransportFactory.Create(endpoint);
+            using var client = OpenTransport(endpoint);
             if (!WebDavClient.SafeSegment(target.RemoteAlias) || Ignore(target.RemoteAlias))
                 throw new IOException("Invalid WebDAV game folder name.");
             string remoteAlias = MatchAlias(target, await client.ListAsync(client.Root, ct) ?? [], client.StateScope)

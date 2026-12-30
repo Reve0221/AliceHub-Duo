@@ -17,10 +17,13 @@ Run: PYTHONPATH=xsystem4/test/native python3 -B -m unittest test_sync_transport 
 from __future__ import annotations
 
 import datetime
+import io
 import os
 from pathlib import Path
+import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import tempfile
 import threading
@@ -44,6 +47,11 @@ class _MiniFtpServer:
         enable_mlsd: bool = True,
         tls_mode: str = "none",  # "none", "explicit", "implicit"
         ssl_context: ssl.SSLContext | None = None,
+        rename_overwrites: bool = True,
+        reject_rnto: str | None = None,
+        drop_at_command: int = 0,
+        extra_listing: bytes = b"",
+        missing_message: bytes = b"550 File not found",
     ) -> None:
         self.root = root.resolve()
         self.user = user
@@ -51,6 +59,15 @@ class _MiniFtpServer:
         self.enable_mlsd = enable_mlsd
         self.tls_mode = tls_mode
         self.ssl_context = ssl_context
+        # IIS and other servers refuse RNTO when the destination exists.
+        self.rename_overwrites = rename_overwrites
+        # Refuse every RNTO onto this file name.
+        self.reject_rnto = reject_rnto
+        # Close the control connection instead of answering the Nth command.
+        self.drop_at_command = drop_at_command
+        self.commands_seen = 0
+        self.extra_listing = extra_listing
+        self.missing_message = missing_message
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -105,6 +122,7 @@ class _MiniFtpServer:
         conn: socket.socket = raw_conn
         conn.settimeout(5.0)
         pasv_listen: socket.socket | None = None
+        rfile = wfile = io.BytesIO()
         try:
             if self.tls_mode == "implicit" and self.ssl_context is not None:
                 conn = self.ssl_context.wrap_socket(conn, server_side=True)
@@ -134,6 +152,11 @@ class _MiniFtpServer:
                 else:
                     cmd, arg = line, ""
                 cmd_u = cmd.upper()
+                self.commands_seen += 1
+                if self.commands_seen == self.drop_at_command:
+                    # RST, as after an idle timeout or a server crash.
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    break
 
                 if cmd_u == "QUIT":
                     send("221 Goodbye")
@@ -235,6 +258,10 @@ class _MiniFtpServer:
                             send("503 Bad sequence")
                             continue
                         dst = self._resolve(cwd, arg)
+                        if dst.name == self.reject_rnto or (dst.exists() and not self.rename_overwrites):
+                            rnfr_path = None
+                            send("550 Cannot create a file when that file already exists")
+                            continue
                         rnfr_path.replace(dst)
                         rnfr_path = None
                         send("250 Renamed")
@@ -298,7 +325,8 @@ class _MiniFtpServer:
                         send("550 Invalid path")
                         continue
                     if cmd_u == "RETR" and not target.is_file():
-                        send("550 File not found")
+                        wfile.write(self.missing_message + b"\r\n")
+                        wfile.flush()
                         continue
                     if cmd_u in ("MLSD", "LIST") and not target.is_dir():
                         send("550 Not a directory")
@@ -323,7 +351,7 @@ class _MiniFtpServer:
                                     lines.append(f"type=dir;modify={mt}; {child.name}\r\n")
                                 elif child.is_file():
                                     lines.append(f"type=file;size={st.st_size};modify={mt}; {child.name}\r\n")
-                            data_conn.sendall("".join(lines).encode("utf-8"))
+                            data_conn.sendall(self.extra_listing + "".join(lines).encode("utf-8"))
                         elif cmd_u == "LIST":
                             lines = []
                             for child in sorted(target.iterdir(), key=lambda p: p.name):
@@ -355,6 +383,11 @@ class _MiniFtpServer:
                 try:
                     pasv_listen.close()
                 except OSError:
+                    pass
+            for stream in (rfile, wfile):
+                try:
+                    stream.close()
+                except (OSError, ValueError):
                     pass
             try:
                 conn.close()
@@ -495,7 +528,32 @@ static void read_file_str(const char *path, char *out, size_t cap) {
     fclose(fp);
 }
 
+struct cancel_after { int polls, limit; };
+
+static bool cancel_after_limit(void *ctx) {
+    struct cancel_after *c = ctx;
+    return c->limit > 0 && ++c->polls >= c->limit;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 6 && strcmp(argv[1], "ftp_upload") == 0) {
+        /* argv: ftp_upload <url> <rel_path> <content> <cancel at the Nth poll, 0 = never> */
+        char err[ALICE_SYNC_ERR_SIZE] = {0};
+        struct cancel_after cancel = { 0, atoi(argv[5]) };
+        int rc = 0;
+        AliceSyncSession *sess = alice_sync_session_open_params(
+            ALICE_SYNC_PROTO_FTP, argv[2], "alice", "s3cr3t", "", "", "", false, 3000,
+            NULL, NULL, &rc, err, sizeof(err));
+        if (!sess) {
+            fprintf(stderr, "OPEN_FAIL %d: %s\n", rc, err);
+            return 2;
+        }
+        rc = alice_sync_upload(sess, argv[3], (const unsigned char *)argv[4], strlen(argv[4]),
+                               NULL, false, NULL, cancel_after_limit, &cancel, err, sizeof(err));
+        alice_sync_session_close(sess);
+        printf("UPLOAD rc=%d polls=%d %s\n", rc, cancel.polls, err);
+        return rc == ALICE_SYNC_OK ? 0 : 3;
+    }
     if (argc >= 2 && strcmp(argv[1], "urls") == 0) {
         test_url_parsing();
         printf("URLS_OK\n");
@@ -614,6 +672,7 @@ int main(int argc, char **argv) {
             f"-I{SYNC_DIR}", f"-I{HUB_DIR}", f"-I{XS4_DIR}/include", f"-I{XS4_DIR}/src",
             str(harness_src),
             str(SYNC_DIR / "sync_common.c"),
+            str(SYNC_DIR / "sync_hostkey.c"),
             str(SYNC_DIR / "sync_ftp.c"),
             str(HUB_DIR / "webdav_sync.c"),
             str(XS4_DIR / "src/cJSON.c"),
@@ -741,6 +800,163 @@ int main(int argc, char **argv) {
                 self.assertIn("authentication failed", bad.stderr.lower())
             finally:
                 srv.close()
+
+    def _replace_save(self, srv: _MiniFtpServer, cancel_at: int = 0) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(self.harness_bin), "ftp_upload", f"ftp://127.0.0.1:{srv.port}", "saves/slot01.asd", "NEW", str(cancel_at)],
+            capture_output=True, text=True, timeout=30,
+        )
+
+    @staticmethod
+    def _seed_old_save(root: Path) -> Path:
+        save = root / "saves/slot01.asd"
+        save.parent.mkdir(parents=True)
+        save.write_bytes(b"OLD")
+        return save
+
+    def test_replace_on_server_that_refuses_to_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            save = self._seed_old_save(Path(td))
+            srv = _MiniFtpServer(Path(td), rename_overwrites=False)
+            try:
+                res = self._replace_save(srv)
+            finally:
+                srv.close()
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(save.read_bytes(), b"NEW")
+            self.assertEqual([p.name for p in save.parent.iterdir()], ["slot01.asd"])
+
+    def test_rejected_rename_keeps_the_remote_save(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            save = self._seed_old_save(Path(td))
+            srv = _MiniFtpServer(Path(td), reject_rnto="slot01.asd")
+            try:
+                res = self._replace_save(srv)
+            finally:
+                srv.close()
+            self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+            # The save cannot be moved back either, so it must survive under the name in the error.
+            kept = [p for p in save.parent.iterdir() if p.read_bytes() == b"OLD"]
+            self.assertEqual(len(kept), 1, list(save.parent.iterdir()))
+            self.assertIn(kept[0].name, res.stdout)
+
+    def test_cancel_at_any_point_keeps_a_remote_save(self) -> None:
+        # The launch-time sync cancels itself after 15 seconds, wherever it happens to be.
+        for cancel_at in range(1, 200):
+            with self.subTest(cancel_at=cancel_at), tempfile.TemporaryDirectory() as td:
+                save = self._seed_old_save(Path(td))
+                srv = _MiniFtpServer(Path(td), rename_overwrites=False)
+                try:
+                    res = self._replace_save(srv, cancel_at)
+                finally:
+                    srv.close()
+                self.assertTrue(save.is_file(), res.stdout + res.stderr)
+                self.assertEqual(save.read_bytes(), b"NEW" if res.returncode == 0 else b"OLD")
+                if res.returncode == 0:
+                    break
+        else:
+            self.fail("upload never completed")
+
+    def test_dropped_connection_keeps_a_remote_save_and_does_not_kill_the_process(self) -> None:
+        for drop_at in range(1, 200):
+            with self.subTest(drop_at=drop_at), tempfile.TemporaryDirectory() as td:
+                save = self._seed_old_save(Path(td))
+                srv = _MiniFtpServer(Path(td), rename_overwrites=False, drop_at_command=drop_at)
+                try:
+                    res = self._replace_save(srv)
+                    dropped = srv.commands_seen >= drop_at
+                finally:
+                    srv.close()
+                self.assertGreaterEqual(res.returncode, 0, f"killed by signal {-res.returncode}")
+                contents = {p.read_bytes() for p in save.parent.iterdir()}
+                self.assertTrue(contents & {b"OLD", b"NEW"}, contents)
+                if not dropped:
+                    break
+        else:
+            self.fail("connection was always dropped")
+
+
+JNI_CLIENT = r"""
+package io.github.kichikuou.xsystem4;
+
+import java.nio.charset.StandardCharsets;
+
+public class NativeSyncClient {
+    static native long nativeOpenSession(int protocol, String url, String user, String password, String remotePath,
+        String smbDomain, String sshKey, boolean tlsInsecure, int timeoutMs, String[] error);
+    static native void nativeCloseSession(long handle);
+    static native String[] nativeListDir(long handle, String dir, String parent, String[] error);
+    static native int nativeUpload(long handle, String path, byte[] data, String expected, boolean createOnly,
+        String[] meta, String[] error);
+    static native byte[] nativeDownload(long handle, String path, String[] error);
+
+    static void print(String label, String text) {
+        StringBuilder out = new StringBuilder(label).append(' ');
+        for (char c : text.toCharArray())
+            out.append(c < 0x7f ? String.valueOf(c) : String.format("\\u%04x", (int) c));
+        System.out.println(out);
+    }
+
+    public static void main(String[] args) {
+        System.load(args[0]);
+        String[] error = {null};
+        long session = nativeOpenSession(3, args[1], "alice", "s3cr3t", "", "", "", false, 3000, error);
+        if (session == 0)
+            throw new IllegalStateException(error[0]);
+        String name = "save \u5170\u65af \uD83D\uDE00.asd";
+        byte[] data = "DATA".getBytes(StandardCharsets.US_ASCII);
+        System.out.println("upload " + nativeUpload(session, name, data, null, true, new String[2], error));
+        String[] list = nativeListDir(session, "", "", error);
+        for (int i = 0; i < list.length; i += 6)
+            print("entry", list[i]);
+        System.out.println("roundtrip " + name.equals(list[list.length - 6]));
+        nativeDownload(session, "missing", error);
+        print("error", error[0]);
+        nativeCloseSession(session);
+    }
+}
+"""
+
+
+@unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "JDK not available")
+class SyncJniTests(unittest.TestCase):
+    def test_file_names_and_server_messages_survive_the_jni_boundary(self) -> None:
+        java_home = Path(shutil.which("javac")).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            root = tmp / "srv"
+            root.mkdir()
+            source = tmp / "NativeSyncClient.java"
+            source.write_text(JNI_CLIENT, encoding="utf-8")
+            library = tmp / "libsync_jni.so"
+            subprocess.run(["javac", "-d", str(tmp), str(source)], check=True)
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-DALICEHUB_SYNC_HAS_FTP=1",
+                 f"-I{SYNC_DIR}", f"-I{java_home / 'include'}", f"-I{java_home / 'include/linux'}",
+                 str(REPO_ROOT / "sync_jni/sync_jni.c"), str(SYNC_DIR / "sync_common.c"),
+                 str(SYNC_DIR / "sync_hostkey.c"), str(SYNC_DIR / "sync_ftp.c"),
+                 "-lpthread", "-o", str(library)],
+                check=True,
+            )
+            # A GBK listing entry, and an error message that ends in the middle of a character.
+            srv = _MiniFtpServer(
+                root,
+                extra_listing=b"type=file;size=1;modify=20260101000000; \xc0\xbc\xcb\xb9.asd\r\n",
+                missing_message=b"450 \xe6\x89\xbe\xe4\xb8\x8d\xe5",
+            )
+            try:
+                run = subprocess.run(
+                    ["java", "-Xcheck:jni", "-cp", str(tmp), "io.github.kichikuou.xsystem4.NativeSyncClient",
+                     str(library), f"ftp://127.0.0.1:{srv.port}"],
+                    capture_output=True, text=True, timeout=60,
+                )
+            finally:
+                srv.close()
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual([p.name for p in root.iterdir()], ["save 兰斯 😀.asd"], run.stdout)
+            self.assertIn("roundtrip true", run.stdout)
+            self.assertIn("entry \\ufffd\\ufffd\\u02f9.asd", run.stdout)
+            self.assertIn("error -8:FTP RETR failed (450): 450 \\u627e\\u4e0d\\ufffd", run.stdout)
 
 
 if __name__ == "__main__":

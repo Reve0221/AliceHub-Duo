@@ -938,6 +938,8 @@ void quicksave_cancel_pending(void) {}
 bool quicksave_has_pending_request(void) { return false; }
 bool quicksave_service_vm_boundary(void) { return false; }
 void screenshot_cancel_pending(void) {}
+bool input_is_force_quit_requested(void) { return false; }
+void math_seed_for_new_session(void) {}
 bool screenshot_has_pending_request(void) { return false; }
 void screenshot_service_pending(void)
 {

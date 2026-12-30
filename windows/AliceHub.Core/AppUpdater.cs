@@ -73,22 +73,51 @@ public static class AppUpdater
 
         RejectReparsePath(staging);
         Directory.CreateDirectory(staging);
-        if (Directory.EnumerateFileSystemEntries(staging).Any())
-            throw new IOException($"An update is already staged at {staging}.");
-
-        using (File.Open(Path.Combine(staging, ".stage-lock"), FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+        FileStream stageLock = LockStage(staging);
         try
         {
-            long received = await DownloadAsync(http, release, zip, progress, ct).ConfigureAwait(false);
-            progress?.Report(new("extract", received, received, null));
-            await ExtractAsync(zip, extracted, ct).ConfigureAwait(false);
-            string payload = ResolvePayloadRoot(extracted);
-            return new StagedAppUpdate(release.TagName, zip, payload, staging);
+            using (stageLock)
+            {
+                // A killed download, or an update script that failed and left its log here, must not
+                // block the next attempt. Nobody else is staging while we hold the lock.
+                ClearStage(staging, stageLock.Name);
+                long received = await DownloadAsync(http, release, zip, progress, ct).ConfigureAwait(false);
+                progress?.Report(new("extract", received, received, null));
+                await ExtractAsync(zip, extracted, ct).ConfigureAwait(false);
+                string payload = ResolvePayloadRoot(extracted);
+                return new StagedAppUpdate(release.TagName, zip, payload, staging);
+            }
         }
         catch
         {
             TryDeleteDirectory(staging);
             throw;
+        }
+    }
+
+    private static FileStream LockStage(string staging)
+    {
+        try
+        {
+            return new FileStream(Path.Combine(staging, ".stage-lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                FileShare.None, bufferSize: 1, FileOptions.DeleteOnClose);
+        }
+        catch (IOException ex)
+        {
+            throw new IOException($"An update is already being staged at {staging}.", ex);
+        }
+    }
+
+    private static void ClearStage(string staging, string lockPath)
+    {
+        foreach (string entry in Directory.GetFileSystemEntries(staging))
+        {
+            if (string.Equals(Path.GetFileName(entry), Path.GetFileName(lockPath), StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (Directory.Exists(entry))
+                Directory.Delete(entry, recursive: true);
+            else
+                File.Delete(entry);
         }
     }
 

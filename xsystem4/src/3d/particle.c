@@ -89,10 +89,11 @@ static char *parse_quoted_string(char **ptext)
 {
 	char *text = *ptext;
 
-	if (*text++ != '"') {
+	if (*text != '"') {
 		parse_error("quoted string expected.", text);
 		return NULL;
 	}
+	text++;
 	char *p = strchr(text, '"');
 	if (!p) {
 		parse_error("unfinished string.", text);

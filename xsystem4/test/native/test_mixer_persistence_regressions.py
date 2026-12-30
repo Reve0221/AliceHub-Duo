@@ -12,6 +12,8 @@ import sys
 import tempfile
 import unittest
 
+from native_harness import LINK_STUBS
+
 XS4 = Path(__file__).resolve().parents[2]
 LIBSYS4_SRC = XS4 / "subprojects/libsys4/src"
 LIBSYS4_UNITS = [
@@ -261,7 +263,7 @@ int main(int argc, char **argv) {
                 str(c_file),
                 *[str(p) for p in LIBSYS4_UNITS],
                 *(["-framework", "CoreFoundation"] if sys.platform == "darwin" else []),
-                "-o", str(exe),
+                *LINK_STUBS, "-o", str(exe),
                 "-lm", "-lz",
             ]
 

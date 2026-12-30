@@ -16,6 +16,7 @@ NATIVE_TEST_DIR = Path(__file__).resolve().parent
 if str(NATIVE_TEST_DIR) not in sys.path:
     sys.path.insert(0, str(NATIVE_TEST_DIR))
 
+from native_harness import DEV_ROOT
 from test_evenicle2_regressions import (
     LIBSYS4_CORE,
     _ex_block,
@@ -27,10 +28,10 @@ from test_evenicle2_regressions import (
     compile_and_run,
 )
 
-DOHNA_DIR = Path("/root/Rance10_CN/DohnaDohna/多娜多娜 一起干坏事吧")
+DOHNA_DIR = DEV_ROOT / "DohnaDohna/多娜多娜 一起干坏事吧"
 DOHNA_CG_AFA = DOHNA_DIR / "dohnadohnaCG.afa"
 DOHNA_EX = DOHNA_DIR / "dohnadohnaEx.ex"
-RANCE10_EX = Path("/root/Rance10_CN/Rance10EX.ex")
+RANCE10_EX = DEV_ROOT / "Rance10EX.ex"
 
 
 def pkg_libs(*pkgs: str) -> list[str]:

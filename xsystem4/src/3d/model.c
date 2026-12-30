@@ -755,45 +755,91 @@ static void init_sphere_material_gl(struct material *material, const uint8_t col
 	material->blend_texture_opaque = false;
 }
 
-static void load_model_materials_from_pol(struct model *model, struct pol *pol, struct amt *amt, struct archive *aar, const char *path, enum RE_plugin_version version, const int *material_offsets, bool reset_only)
+// Gets the base and blend materials for the triangles of mesh m whose material
+// group index is index. *blend is NULL if there is no texture blending.
+static void resolve_mesh_material(struct pol *pol, struct pol_mesh *m, uint32_t index,
+		struct pol_material_group **base, struct pol_material_group **blend)
 {
-	for (uint32_t i = 0; i < pol->nr_materials; i++) {
-		if (pol->materials[i].nr_children == 0) {
-			int idx = material_offsets[i];
-			if (idx >= model->nr_materials)
-				continue;
-			if (reset_only)
-				reload_material_textures(&model->materials[idx], &pol->materials[i].m, aar, path, NULL);
-			else
-				init_material(&model->materials[idx], &pol->materials[i].m, amt, aar, path, version);
+	struct pol_material_group *top = &pol->materials[m->material];
+	struct pol_material_group *mg = top;
+	if (top->nr_children)
+		mg = &top->children[index < top->nr_children ? index : 0];
+	*blend = NULL;
+
+	// SealEngine blends textures only for a mesh that has both blend UVs and
+	// blend weights. A leaf sub-material does not supply the pair of materials
+	// for it. The children of the top-level material do.
+	if (m->blend_uvs && m->blend_weights) {
+		struct pol_material_group *pair = mg->nr_children ? mg : top;
+		if (pair->nr_children) {
+			*base = &pair->children[0];
+			if (pair->nr_children >= 2)
+				*blend = &pair->children[1];
+			return;
+		}
+	}
+	*base = mg->nr_children ? &mg->children[0] : mg;
+}
+
+// The materials of a model: one for each pair of base and blend materials that
+// its meshes use.
+struct material_map {
+	struct material_pair { struct pol_material_group *base, *blend; } *pairs;
+	int nr_pairs;
+};
+
+static int material_map_get(struct material_map *map, struct pol *pol, struct pol_mesh *m, uint32_t index)
+{
+	struct material_pair p;
+	resolve_mesh_material(pol, m, index, &p.base, &p.blend);
+	for (int i = 0; i < map->nr_pairs; i++) {
+		if (map->pairs[i].base == p.base && map->pairs[i].blend == p.blend)
+			return i;
+	}
+	map->pairs = xrealloc_array(map->pairs, map->nr_pairs, map->nr_pairs + 1, sizeof(*map->pairs));
+	map->pairs[map->nr_pairs] = p;
+	return map->nr_pairs++;
+}
+
+static bool mesh_is_drawn(struct pol *pol, struct pol_mesh *m)
+{
+	return m && strcmp(m->name, "collision") && m->material < pol->nr_materials;
+}
+
+static uint32_t mesh_nr_material_groups(struct pol *pol, struct pol_mesh *m)
+{
+	uint32_t n = pol->materials[m->material].nr_children;
+	return n ? n : 1;
+}
+
+static void material_map_init(struct material_map *map, struct pol *pol)
+{
+	*map = (struct material_map){0};
+	for (uint32_t i = 0; i < pol->nr_meshes; i++) {
+		struct pol_mesh *m = pol->meshes[i];
+		if (!mesh_is_drawn(pol, m))
 			continue;
-		}
-		for (uint32_t j = 0; j < pol->materials[i].nr_children; j++) {
-			int idx = material_offsets[i] + j;
-			if (idx >= model->nr_materials)
-				continue;
-			struct pol_material_group *child = &pol->materials[i].children[j];
-			if (child->nr_children >= 2) {
-				bool ok = reset_only
-					? reload_material_textures(&model->materials[idx], &child->children[0].m, aar, path, NULL)
-					: init_material(&model->materials[idx], &child->children[0].m, amt, aar, path, version);
-				if (ok && child->children[1].m.textures[COLOR_MAP]) {
-					bool blend_opaque = false;
-					model->materials[idx].blend_texture =
-						load_texture_ex(aar, path, child->children[1].m.textures[COLOR_MAP], NULL, &blend_opaque);
-					model->materials[idx].blend_texture_opaque = blend_opaque;
-					if (!reset_only) {
-						glm_vec2_copy(child->children[1].m.uv_tiling,
-							model->materials[idx].blend_uv_tiling);
-					}
-				}
-			} else {
-				if (reset_only)
-					reload_material_textures(&model->materials[idx], &child->m, aar, path, NULL);
-				else
-					init_material(&model->materials[idx], &child->m, amt, aar, path, version);
-			}
-		}
+		for (uint32_t j = 0; j < mesh_nr_material_groups(pol, m); j++)
+			material_map_get(map, pol, m, j);
+	}
+}
+
+static void load_model_materials_from_pol(struct model *model, struct material_map *map, struct amt *amt, struct archive *aar, const char *path, enum RE_plugin_version version, bool reset_only)
+{
+	for (int i = 0; i < map->nr_pairs && i < model->nr_materials; i++) {
+		struct material *material = &model->materials[i];
+		struct pol_material *base = &map->pairs[i].base->m;
+		struct pol_material *blend = map->pairs[i].blend ? &map->pairs[i].blend->m : NULL;
+		bool ok = reset_only
+			? reload_material_textures(material, base, aar, path, NULL)
+			: init_material(material, base, amt, aar, path, version);
+		if (!ok || !blend || !blend->textures[COLOR_MAP])
+			continue;
+		bool blend_opaque = false;
+		material->blend_texture = load_texture_ex(aar, path, blend->textures[COLOR_MAP], NULL, &blend_opaque);
+		material->blend_texture_opaque = blend_opaque;
+		if (!reset_only)
+			glm_vec2_copy(blend->uv_tiling, material->blend_uv_tiling);
 	}
 }
 
@@ -838,16 +884,11 @@ struct model *model_load(struct archive *aar, const char *path, enum RE_plugin_v
 	}
 
 	// Materials
-	int *material_offsets = xmalloc(pol->nr_materials * sizeof(int));
-	for (uint32_t i = 0; i < pol->nr_materials; i++) {
-		material_offsets[i] = model->nr_materials;
-		if (pol->materials[i].nr_children)
-			model->nr_materials += pol->materials[i].nr_children;
-		else
-			model->nr_materials++;
-	}
+	struct material_map material_map;
+	material_map_init(&material_map, pol);
+	model->nr_materials = material_map.nr_pairs;
 	model->materials = xcalloc(model->nr_materials, sizeof(struct material));
-	load_model_materials_from_pol(model, pol, amt, aar, path, version, material_offsets, false);
+	load_model_materials_from_pol(model, &material_map, amt, aar, path, version, false);
 
 	// Meshes
 	struct pol_mesh **hd_meshes = xmalloc(pol->nr_meshes * sizeof(*hd_meshes));
@@ -868,14 +909,9 @@ struct model *model_load(struct archive *aar, const char *path, enum RE_plugin_v
 			WARNING("%s: mesh \"%s\" has out-of-range material %u", model->path, pol->meshes[i]->name, pol->meshes[i]->material);
 			continue;
 		}
-		struct pol_material_group *mg = &pol->materials[pol->meshes[i]->material];
-		int m_off = material_offsets[pol->meshes[i]->material];
-		if (mg->nr_children == 0) {
-			add_mesh(model, pol->meshes[i], 0, m_off, version);
-			continue;
-		}
-		for (uint32_t j = 0; j < mg->nr_children; j++) {
-			add_mesh(model, pol->meshes[i], j, m_off + j, version);
+		for (uint32_t j = 0; j < mesh_nr_material_groups(pol, pol->meshes[i]); j++) {
+			int material = material_map_get(&material_map, pol, pol->meshes[i], j);
+			add_mesh(model, pol->meshes[i], j, material, version);
 		}
 	}
 
@@ -885,7 +921,7 @@ struct model *model_load(struct archive *aar, const char *path, enum RE_plugin_v
 
 	pol_compute_aabb(pol, model->aabb);
 
-	free(material_offsets);
+	free(material_map.pairs);
 	if (amt)
 		amt_free(amt);
 	pol_free(pol);
@@ -1070,34 +1106,21 @@ void model_reset_gl(struct model *model, struct archive *aar, enum RE_plugin_ver
 	if (!pol)
 		return;
 
-	int *material_offsets = xmalloc(pol->nr_materials * sizeof(int));
-	int total_materials = 0;
-	for (uint32_t i = 0; i < pol->nr_materials; i++) {
-		material_offsets[i] = total_materials;
-		if (pol->materials[i].nr_children)
-			total_materials += pol->materials[i].nr_children;
-		else
-			total_materials++;
-	}
-	load_model_materials_from_pol(model, pol, NULL, aar, model->path, version, material_offsets, true);
+	struct material_map material_map;
+	material_map_init(&material_map, pol);
+	load_model_materials_from_pol(model, &material_map, NULL, aar, model->path, version, true);
 
 	int mesh_idx = 0;
 	for (uint32_t i = 0; i < pol->nr_meshes; i++) {
-		if (!pol->meshes[i] || !strcmp(pol->meshes[i]->name, "collision"))
+		if (!mesh_is_drawn(pol, pol->meshes[i]))
 			continue;
-		if (pol->meshes[i]->material >= pol->nr_materials)
-			continue;
-		struct pol_material_group *mg = &pol->materials[pol->meshes[i]->material];
-		int m_off = material_offsets[pol->meshes[i]->material];
-		if (mg->nr_children == 0) {
-			reset_pol_mesh_gl(model, pol->meshes[i], 0, m_off, &mesh_idx);
-			continue;
+		for (uint32_t j = 0; j < mesh_nr_material_groups(pol, pol->meshes[i]); j++) {
+			int material = material_map_get(&material_map, pol, pol->meshes[i], j);
+			reset_pol_mesh_gl(model, pol->meshes[i], j, material, &mesh_idx);
 		}
-		for (uint32_t j = 0; j < mg->nr_children; j++)
-			reset_pol_mesh_gl(model, pol->meshes[i], j, m_off + j, &mesh_idx);
 	}
 
-	free(material_offsets);
+	free(material_map.pairs);
 	pol_free(pol);
 }
 

@@ -1708,11 +1708,20 @@ struct pol *pol_parse(uint8_t *data, size_t size) {
         p->materials[2].children[k].children[1].m.textures[COLOR_MAP] = xstrdup(k == 0 ? "blend_solid.png" : "blend_cut.png");
     }
 
-    p->nr_meshes = 3;
-    p->meshes = xcalloc(3, sizeof(struct pol_mesh *));
+    p->nr_meshes = 4;
+    p->meshes = xcalloc(4, sizeof(struct pol_mesh *));
     p->meshes[0] = make_tri_mesh("rgb_only", 0, true, false, 1.0f);     // vertex_alpha_opaque == true
     p->meshes[1] = make_tri_mesh("vtx_alpha_low", 0, true, true, 0.4f); // vertex_alpha_opaque == false
     p->meshes[2] = make_tri_mesh("vtx_alpha_one", 1, false, true, 1.0f);// vertex_alpha_opaque == true
+    // Only the materials that a mesh uses are loaded: one triangle for each blend pair of Mat 2.
+    struct pol_mesh *b = p->meshes[3] = make_tri_mesh("blended", 2, true, false, 1.0f);
+    b->nr_blend_uvs = b->nr_blend_weights = 3;
+    b->blend_uvs = xcalloc(3, sizeof(vec2));
+    b->blend_weights = xcalloc(3, sizeof(float));
+    b->nr_triangles = 2;
+    b->triangles = xrealloc(b->triangles, 2 * sizeof(struct pol_triangle));
+    b->triangles[1] = b->triangles[0];
+    b->triangles[1].material_group_index = 1;
     return p;
 }
 
@@ -1737,6 +1746,8 @@ void pol_free(struct pol *p) {
         free(p->meshes[i]->uvs);
         free(p->meshes[i]->colors);
         free(p->meshes[i]->alphas);
+        free(p->meshes[i]->blend_uvs);
+        free(p->meshes[i]->blend_weights);
         free(p->meshes[i]->triangles);
         free(p->meshes[i]);
     }
@@ -1754,7 +1765,8 @@ int main(void) {
     assert(m->materials[2].color_maps_opaque == true && m->materials[2].blend_texture_opaque == true);
     assert(m->materials[3].color_maps_opaque == true && m->materials[3].blend_texture_opaque == false);
 
-    assert(m->nr_meshes == 3);
+    assert(m->nr_meshes == 5);
+    assert(m->meshes[3].material == 2 && m->meshes[4].material == 3);
     assert(m->meshes[0].has_vertex_colors == true && m->meshes[0].vertex_alpha_opaque == true);
     assert(m->meshes[1].has_vertex_colors == true && m->meshes[1].vertex_alpha_opaque == false);
     assert(m->meshes[2].has_vertex_colors == true && m->meshes[2].vertex_alpha_opaque == true);

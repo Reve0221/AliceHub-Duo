@@ -37,6 +37,7 @@ class FontSessionTests(unittest.TestCase):
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #define ALICEHUB_IOS
@@ -47,10 +48,16 @@ class FontSessionTests(unittest.TestCase):
 #define ERROR(...) abort()
 #define GFX_HAS_OPTIONAL_FN(fn) ((fn) != NULL)
 static void gfx_glyph_atlas_fini(void) {}
-static int s_modifier_font_scale_pct = 100;
+static atomic_int s_modifier_font_scale_pct = 100;
 static int s_modifier_letter_spacing_pct = 100;
 static int s_overflow_guard_enabled = 1;
 static int s_modifier_line_spacing_pct = 100;
+static bool s_ai_inject_fonts_env;
+static int ai_session_resets;
+static void ohos_ai_reset_session(void) { ai_session_resets++; }
+static void gfx_set_letter_spacing_pct(int pct) { s_modifier_letter_spacing_pct = pct; }
+static void gfx_set_line_spacing_pct(int pct) { s_modifier_line_spacing_pct = pct; }
+static void gfx_set_overflow_guard_enabled(bool on) { s_overflow_guard_enabled = on; }
 static int draw_text_track[4];
 static int draw_text_track_next;
 static uint32_t s_draw_text_track_gen;
@@ -65,7 +72,8 @@ static struct { int version; } *ain;
 static bool font_initialized, gfx_text_advance_edges, game_rance7_mg;
 static bool user_font_loaded[2], user_font_failed;
 static uint64_t glyph_lru_clock;
-static struct font *font_ttf[2], *font_fnl[MAX_FNL_FONTS];
+static struct font *font_ttf[2], *font_ttf_prop[2], *font_fnl[MAX_FNL_FONTS];
+static bool font_ttf_prop_attempted[2];
 static struct fnl *session_fnl;
 static float fnl_substitute_scales[MAX_FNL_FONTS];
 static unsigned fnl_substitute_count;
@@ -879,6 +887,8 @@ static Uint32 fake_ticks = 0;
 static int bg_calls = 0, fg_calls = 0, restore_calls = 0;
 static int focus_resets;
 static bool s_android_in_background = false;
+static int focus_changes;
+static void mixer_set_window_focus(bool focused) { (void)focused; focus_changes++; }
 static int s_delay_will_bg_handled = 0, s_delay_did_fg_handled = 0;
 static int64_t s_frame_sleep_ns = 0;
 static int on_iter_hook = 0;
@@ -1264,8 +1274,13 @@ static struct pol_mesh *fake_pol_meshes[1] = { &fake_pol_mesh };
 static struct pol fake_pol = { .nr_materials = 1, .materials = &fake_pol_mat_group, .nr_meshes = 1, .meshes = fake_pol_meshes };
 static struct pol *load_pol_with_opr(struct archive *a, const char *p) { (void)a; return strcmp(p, "HERO") == 0 ? &fake_pol : NULL; }
 static void pol_free(struct pol *p) { (void)p; }
-static void load_model_materials_from_pol(struct model *m, struct pol *p, void *amt, struct archive *a, const char *path, enum RE_plugin_version v, const int *o, bool r) {
-    (void)p; (void)amt; (void)a; (void)path; (void)v; (void)o; (void)r;
+struct material_map { void *pairs; int nr_pairs; };
+static void material_map_init(struct material_map *map, struct pol *p) { (void)p; map->pairs = NULL; map->nr_pairs = 1; }
+static int material_map_get(struct material_map *map, struct pol *p, struct pol_mesh *m, uint32_t j) { (void)map; (void)p; (void)m; (void)j; return 0; }
+static bool mesh_is_drawn(struct pol *p, struct pol_mesh *m) { return m && m->material < p->nr_materials; }
+static uint32_t mesh_nr_material_groups(struct pol *p, struct pol_mesh *m) { (void)p; (void)m; return 1; }
+static void load_model_materials_from_pol(struct model *m, struct material_map *map, void *amt, struct archive *a, const char *path, enum RE_plugin_version v, bool r) {
+    (void)map; (void)amt; (void)a; (void)path; (void)v; (void)r;
     pol_mat_reloads++;
     m->materials[0].color_maps = xmalloc(sizeof(GLuint));
     m->materials[0].nr_color_maps = 1;

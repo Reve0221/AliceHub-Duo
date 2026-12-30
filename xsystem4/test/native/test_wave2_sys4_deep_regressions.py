@@ -888,7 +888,8 @@ int main(void) {
         self.assertIn("ry > 0 ? (int)((rand() % ry", eff_src)
 
         draw_src = (ROOT / "src/draw.c").read_text(encoding="utf-8")
-        self.assertGreaterEqual(draw_src.count("if (!dst || !src || w <= 0 || h <= 0)"), 7)
+        guarded = re.findall(r"if \(!dst \|\| !src \|\|[^\n]* w <= 0 \|\| h <= 0\)", draw_src)
+        self.assertGreaterEqual(len(guarded), 7)
         self.assertIn("if (!dst || !src || dst->w <= 0 || dst->h <= 0)", draw_src)
         self.assertIn("if (!dst || dst->w <= 0 || dst->h <= 0)", draw_src)
 

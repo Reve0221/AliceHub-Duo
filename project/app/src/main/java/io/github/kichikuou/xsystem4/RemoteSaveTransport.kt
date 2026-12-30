@@ -1,6 +1,7 @@
 package io.github.kichikuou.xsystem4
 
 import java.io.Closeable
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -51,6 +52,10 @@ internal object NativeSyncClient {
     @Volatile
     private var loadError: Throwable? = null
 
+    /** Remembers the SSH host keys of SFTP servers. Set before the library is first used. */
+    @Volatile
+    var knownHostsFile: File? = null
+
     fun isAvailable(): Boolean {
         ensureLoaded()
         return loaded
@@ -63,6 +68,7 @@ internal object NativeSyncClient {
             loadAttempted = true
             try {
                 System.loadLibrary("sync_jni")
+                knownHostsFile?.let { nativeSetKnownHostsFile(it.path) }
                 loaded = true
             } catch (t: Throwable) {
                 loaded = false
@@ -199,6 +205,7 @@ internal object NativeSyncClient {
         return Pair(metaTag, mtime)
     }
 
+    @JvmStatic private external fun nativeSetKnownHostsFile(path: String)
     @JvmStatic private external fun nativeIsProtocolSupported(protocol: Int): Boolean
     @JvmStatic private external fun nativeNormalizeUrl(protocol: Int, rawUrl: String): String?
     @JvmStatic private external fun nativeTestConnection(
@@ -257,6 +264,10 @@ internal class NativeSyncTransport(
     private val handleRef = AtomicLong(0L)
     private val cancelled = AtomicBoolean(false)
 
+    // cancel() runs on another thread and must not reach a handle that close() has freed.
+    // Not `this`: requireSession() holds that monitor while it connects.
+    private val handleLock = Any()
+
     private fun requireSession(): Long {
         if (cancelled.get()) throw IOException("Sync cancelled")
         val existing = handleRef.get()
@@ -312,14 +323,16 @@ internal class NativeSyncTransport(
 
     override fun cancel() {
         cancelled.set(true)
-        val h = handleRef.get()
-        if (h != 0L) {
-            NativeSyncClient.cancelSession(h)
+        synchronized(handleLock) {
+            val h = handleRef.get()
+            if (h != 0L) {
+                NativeSyncClient.cancelSession(h)
+            }
         }
     }
 
     override fun close() {
-        val h = handleRef.getAndSet(0L)
+        val h = synchronized(handleLock) { handleRef.getAndSet(0L) }
         if (h != 0L) {
             NativeSyncClient.closeSession(h)
         }

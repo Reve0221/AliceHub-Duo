@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 import unittest
 
+from native_harness import LINK_STUBS
+
 ROOT = Path(__file__).resolve().parents[2]
 REPO = ROOT.parent
 LIBSYS4_INC = ROOT / "subprojects/libsys4/include"
@@ -85,7 +87,7 @@ def compile_and_run(c_source: str, extra_sources=None, extra_flags=None, extra_l
             str(src),
             *[str(p) for p in (extra_sources or [])],
             *(extra_libs or []),
-            "-lz", "-lm", "-o", str(exe),
+            "-lz", "-lm", *LINK_STUBS, "-o", str(exe),
         ]
         res_c = subprocess.run(cmd, capture_output=True, text=True)
         if res_c.returncode != 0:
@@ -373,6 +375,13 @@ void parts_checkbox_create(struct parts *p) { (void)p; }
 void parts_scrollbar_create(struct parts *p, bool h) { (void)p;(void)h; }
 void parts_scrollbar_free(struct parts *p) { (void)p; }
 int parts_scrollbar_range(struct parts_scrollbar *s) { (void)s; return 1; }
+bool parts_uses_mixed_display_text(void) { return false; }
+char *parts_prepare_display_text(const char *text) { (void)text; return NULL; }
+bool parts_text_set_display_override(struct parts *p, struct parts_text *t, const char *d) { (void)p;(void)t;(void)d; return false; }
+bool parts_cproc_set_single_char_display(struct parts *p, struct parts_construction_process *c, const char *d) { (void)p;(void)c;(void)d; return false; }
+void parts_register_mixed_display_ops(const struct parts_mixed_display_ops *ops) { (void)ops; }
+void parts_cproc_invalidate_build_cache(struct parts_construction_process *c) { (void)c; }
+void parts_text_append_translated(struct parts *p, struct parts_text *t, struct string *s) { parts_text_append(p, t, s); }
 void parts_scrollbar_rebuild(struct parts *p) { (void)p; }
 void parts_sliderbar_create(struct parts *p, bool h) { (void)p;(void)h; }
 void parts_widget_create_deferred(struct parts *p, int t) { (void)p;(void)t; }

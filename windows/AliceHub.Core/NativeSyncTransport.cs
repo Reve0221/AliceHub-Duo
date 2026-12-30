@@ -72,6 +72,10 @@ internal sealed class NativeSyncTransport : IRemoteSaveTransport
         return true;
     }
 
+    /// <summary>Remembers the SSH host keys of SFTP servers. A changed key is refused until the user runs
+    /// the connection test twice.</summary>
+    internal static string? KnownHostsFile { get; set; }
+
     internal static Task TestConnectionAsync(WebDavEndpoint config, CancellationToken ct)
     {
         if (!SyncProtocolInfo.TryNormalizeEndpoint(config, out string normalizedServer, out string root, out _))
@@ -84,6 +88,7 @@ internal sealed class NativeSyncTransport : IRemoteSaveTransport
             int rc;
             try
             {
+                Native.alice_sync_set_known_hosts_file(KnownHostsFile);
                 rc = Native.alice_sync_test_params(
                     (int)config!.Protocol,
                     normalizedServer,
@@ -311,6 +316,7 @@ internal sealed class NativeSyncTransport : IRemoteSaveTransport
         IntPtr opened;
         try
         {
+            Native.alice_sync_set_known_hosts_file(KnownHostsFile);
             opened = Native.alice_sync_session_open_params(
                 (int)protocol,
                 serverUrl,
@@ -392,6 +398,10 @@ internal sealed class NativeSyncTransport : IRemoteSaveTransport
             [MarshalAs(UnmanagedType.LPUTF8Str)] string raw,
             [Out] byte[] outBuf,
             nuint outCap);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void alice_sync_set_known_hosts_file(
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string? path);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         internal static extern int alice_sync_test_params(

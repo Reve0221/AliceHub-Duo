@@ -1631,9 +1631,10 @@ static void PastelChime2_Field_UpdateEnemyPos(int delta_time, struct page **dung
 		// Calculate the new position with collision detection.
 		float hit_range = struct_get_var(object, "fHitRange")->f;
 		float new_x, new_y;
-		PastelChime2_Field_CalcMove(
+		if (!PastelChime2_Field_CalcMove(
 			&new_x, &new_y, enemy_pos[0], enemy_pos[1], move_vec[0], move_vec[1],
-			hit_range, delta_time, walk_step, floor, block_size, true);
+			hit_range, delta_time, walk_step, floor, block_size, true))
+			continue; // no dungeon loaded, nothing was calculated
 
 		// Update the enemy's position in the game state.
 		struct_get_var(fpos, "x")->f = new_x;

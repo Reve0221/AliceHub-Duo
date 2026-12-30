@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from native_harness import LINK_STUBS
+
 ROOT = Path(__file__).resolve().parents[2]
 LIBSYS4_INC = ROOT / "subprojects/libsys4/include"
 LIBSYS4_SRC = ROOT / "subprojects/libsys4/src"
@@ -49,6 +51,7 @@ def compile_and_run(
             str(src_path),
             *[str(p) for p in (extra_sources or [])],
             *(extra_flags or []),
+            *LINK_STUBS,
             "-o",
             str(bin_path),
         ]

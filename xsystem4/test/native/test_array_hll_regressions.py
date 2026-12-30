@@ -23,6 +23,7 @@ FIXTURE = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "vm.h"
 #include "vm/heap.h"
 #include "vm/page.h"

@@ -11,14 +11,13 @@ import {
 } from '../model/Types';
 import {
   computeFileSha256Async,
-  copyDirectoryRecursiveAsync,
-  copyFileStreamAsync,
   encodePathSegments,
   ensureDirSync,
   isFilePath,
   isSafeRelativePath,
   isValidSha256Hex,
   joinPath,
+  moveDirectoryAsync,
   parentDir,
   removeRecursiveAsync
 } from './FileUtil';
@@ -157,9 +156,11 @@ export class OnlineInstallerService {
     const totalBytes: number = manifest.totalBytes;
     const totalFiles: number = manifest.files.length;
     const downloadedPaths: string[] = [];
+    const stagedPaths: string[] = [];
     const fileProgress: number[] = [];
     for (let i = 0; i < totalFiles; i++) {
       downloadedPaths.push('');
+      stagedPaths.push('');
       fileProgress.push(0);
     }
 
@@ -332,9 +333,11 @@ export class OnlineInstallerService {
             throw new Error(res.error !== undefined && res.error.length > 0 ? res.error : '解压安装包失败');
           }
         } else {
+          // Moved, not copied: a game would need twice its size on the disk otherwise.
           const destFile: string = joinPath(stagingDir, entry.path);
           ensureDirSync(parentDir(destFile));
-          await copyFileStreamAsync(srcFile, destFile, undefined, cancelToken);
+          fs.renameSync(srcFile, destFile);
+          stagedPaths[i] = destFile;
           onProgress({
             message: '正在写入文件 (' + (i + 1).toString() + '/' + totalFiles.toString() + ')\n' + entry.path,
             completedBytes: totalBytes,
@@ -350,11 +353,7 @@ export class OnlineInstallerService {
         throw new Error('下载的游戏文件不完整或不是有效的游戏目录');
       }
 
-      try {
-        fs.renameSync(detectedRoot, destinationDir);
-      } catch (_renameErr) {
-        await copyDirectoryRecursiveAsync(detectedRoot, destinationDir, undefined, cancelToken);
-      }
+      await moveDirectoryAsync(detectedRoot, destinationDir, cancelToken);
       storage.invalidateDirSizeCache(destinationDir);
 
       await removeRecursiveAsync(workDir);
@@ -371,6 +370,16 @@ export class OnlineInstallerService {
       }
       return installed;
     } catch (err) {
+      // Back into the cache, so that the next attempt does not download them again.
+      for (let i = 0; i < totalFiles; i++) {
+        try {
+          if (stagedPaths[i].length > 0 && isFilePath(stagedPaths[i]) && !isFilePath(downloadedPaths[i])) {
+            fs.renameSync(stagedPaths[i], downloadedPaths[i]);
+          }
+        } catch (_restoreErr) {
+          // Downloaded again next time
+        }
+      }
       await removeRecursiveAsync(stagingDir);
       throw err instanceof Error ? err : new Error(String(err));
     }

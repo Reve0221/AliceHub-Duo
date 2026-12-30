@@ -26,10 +26,11 @@ import unittest
 import zlib
 from pathlib import Path
 
+from native_harness import DEV_ROOT
 from test_evenicle2_regressions import LIBSYS4_CORE, ROOT, sdl_cflags
 from test_vm_reign_regressions import extract_function
 
-DOHNADOHNA_AIN = Path("/root/Rance10_CN/DohnaDohna/多娜多娜 一起干坏事吧/dohnadohna.ain")
+DOHNADOHNA_AIN = DEV_ROOT / "DohnaDohna/多娜多娜 一起干坏事吧/dohnadohna.ain"
 
 # AIN data type constants (subprojects/libsys4/include/system4/ain.h)
 AIN_VOID = 0
@@ -3642,7 +3643,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 """
-            real_r03 = Path("/root/Rance10_CN/Rance03/Rance03.ain")
+            real_r03 = DEV_ROOT / "Rance03/Rance03.ain"
             args = [str(tmp_path), str(real_r03) if os.access(real_r03, os.R_OK) and real_r03.is_file() else ""]
             out = self.run_harness(harness, args=args)
             self.assertEqual(out.strip(), "LARGE_ADV_AND_STRUCT_TYPE_OK")

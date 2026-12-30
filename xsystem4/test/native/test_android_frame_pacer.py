@@ -216,7 +216,7 @@ int main(void) {
 static struct android_frame_pacer s_pacer;
 static uint64_t android_rendered_frames;
 static bool last_swap_succeeded;
-static int ticks, slept;
+static int ticks, slept, chipmunk_sleep_prev_time;
 static int vm_time(void) { return ticks; }
 static void vm_sleep(int ms) { slept += ms; }
 """

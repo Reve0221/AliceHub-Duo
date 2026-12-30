@@ -558,6 +558,11 @@ typedef struct { int pixel_mode, pitch; unsigned rows, width; const u8 *buffer; 
 typedef struct { FT_Bitmap bitmap; int bitmap_top, bitmap_left; struct { int x; } advance; } *FT_GlyphSlot;
 typedef struct { u16 *pixels; u32 stride; } Picker;
 static ssize_t decode_utf8(u32 *cp, const u8 *s) { *cp = *s; return 1; }
+typedef struct { int advance_x, bitmap_left, bitmap_top; unsigned width, rows; u8 *bitmap; } PickerCachedGlyph;
+static int picker_sx(int v) { return v; }
+static int picker_sy(int v) { return v; }
+static int picker_sdim_x(int v) { return v; }
+static const PickerCachedGlyph *picker_glyph_cached(Picker *p, u32 cp) { (void)p; (void)cp; return NULL; }
 static FT_GlyphSlot picker_glyph(Picker *p, u32 cp) { (void)p; (void)cp; return NULL; }
 static u16 picker_rgb(unsigned c) { return (u16)c; }
 static unsigned picker_mix(unsigned a, unsigned b, unsigned c) { (void)b; (void)c; return a; }
@@ -742,7 +747,7 @@ class Wave2StructuralRegressionsTest(unittest.TestCase):
     def test_switch_ui_and_archive_warn_structural_fixes(self):
         """[S1-1, S1-3, S1-5, S1-8, S1-10, S1-13] Structural assertions for Switch Hub/Launcher fixes."""
         app_c = (HUB / "app.c").read_text(encoding="utf-8")
-        self.assertIn('if (back)\n        picker_hint(p, 1094, "B", back, false);', app_c)
+        self.assertIn('if (back)\n        picker_hint(p, 1094, key_back, back, false);', app_c)
         self.assertIn("hub_instance_recover(HUB_ROOT)", app_c)
 
         mods_screen = (HUB / "mods_screen.c").read_text(encoding="utf-8")
@@ -839,9 +844,11 @@ class Wave2StructuralRegressionsTest(unittest.TestCase):
         self.assertIn("maxTotalDecompressedBytes = 512 * 1024 * 1024", save_zip)
         self.assertIn("size <= Self.maxTotalDecompressedBytes - totalDecompressed", save_zip)
         write_fn = save_zip.split("static func write(", 1)[1].split("static func read(", 1)[0]
-        self.assertIn("entry.data.count <= Self.maxEntryDecompressedBytes", write_fn)
-        self.assertIn("entry.data.count <= Self.maxTotalDecompressedBytes - totalUncompressed", write_fn)
-        self.assertIn("try out.write(to: url, options: .atomic)", save_zip)
+        self.assertIn("knownSize <= Self.maxEntryDecompressedBytes", write_fn)
+        self.assertIn("knownSize <= Self.maxTotalDecompressedBytes - knownTotal", write_fn)
+        # Files can grow after they were measured, so the streamed bytes count too.
+        self.assertIn("totalUncompressed <= UInt64(Self.maxTotalDecompressedBytes) - chunkLen", write_fn)
+        self.assertIn("moveItem(at: tempURL, to: url)", write_fn)
 
         # S2-14: BackgroundActivity + GlobalSaveEditor
         bg = (IOS_APP / "BackgroundActivity.swift").read_text(encoding="utf-8")

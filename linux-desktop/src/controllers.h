@@ -75,7 +75,7 @@ public:
     Q_INVOKABLE QVariantList backupDirs(int engine, const QString &name) const;
     Q_INVOKABLE bool restoreBackup(int engine, const QString &name, const QString &backupName);
     Q_INVOKABLE bool deleteBackup(int engine, const QString &name, const QString &backupName);
-    // Copy user-picked files/folders into <manager>/Import and run the core IMPORT step.
+    // Merge user-picked files/folders into the saves, after a backup.
     Q_INVOKABLE bool importFiles(int engine, const QString &name, const QStringList &urls);
     // Online All-CG saves (strictly gated on onlineFeaturesEnabled / hub_online_access_enabled).
     Q_INVOKABLE void probeAllCgSaves(const QString &engine, const QString &name);
@@ -88,6 +88,8 @@ private:
     bool onlineAllowed() const;
     void clearAllCg();
     void releaseGameLock();
+    bool start(int engine, const QString &name, const QString &op, bool mutatesLiveSaves,
+               const std::function<Core::SaveResult()> &job);
     AppSettings *m_settings = nullptr;
     QPointer<EngineLauncher> m_launcher;
     QString m_lockedGamePath;

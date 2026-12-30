@@ -29,6 +29,8 @@ import subprocess
 import tempfile
 import unittest
 
+from native_harness import link_stubs
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 XS4_ROOT = REPO_ROOT / "xsystem4"
 LIBSYS4_ROOT = XS4_ROOT / "subprojects" / "libsys4"
@@ -80,7 +82,7 @@ def compile_and_run_c(
         cmd += [f"-I{d}" for d in include_dirs]
         if cflags:
             cmd += cflags
-        cmd += [str(src_path), *[str(s) for s in sources], "-o", str(bin_path)]
+        cmd += [str(src_path), *[str(s) for s in sources], *link_stubs([*(cflags or []), *(ldflags or [])]), "-o", str(bin_path)]
         if ldflags:
             cmd += ldflags
         comp = subprocess.run(cmd, capture_output=True, text=True)
@@ -1482,6 +1484,13 @@ struct text_style parts_get_effective_text_style(const struct text_style *src) {
 void parts_panel_free(struct parts *p) { (void)p; }
 void parts_panel_rebuild(struct parts *p) { (void)p; }
 void parts_scrollbar_free(struct parts *p) { (void)p; }
+bool parts_uses_mixed_display_text(void) { return false; }
+char *parts_prepare_display_text(const char *text) { (void)text; return NULL; }
+bool parts_text_set_display_override(struct parts *p, struct parts_text *t, const char *d) { (void)p;(void)t;(void)d; return false; }
+bool parts_cproc_set_single_char_display(struct parts *p, struct parts_construction_process *c, const char *d) { (void)p;(void)c;(void)d; return false; }
+void parts_register_mixed_display_ops(const struct parts_mixed_display_ops *ops) { (void)ops; }
+void parts_cproc_invalidate_build_cache(struct parts_construction_process *c) { (void)c; }
+void parts_text_append_translated(struct parts *p, struct parts_text *t, struct string *s) { parts_text_append(p, t, s); }
 void parts_scrollbar_rebuild(struct parts *p) { (void)p; }
 void parts_scrollbar_end_session(void) {}
 bool parts_scrollbar_update(struct parts *p, int ms) { (void)p;(void)ms; return false; }
@@ -3178,6 +3187,7 @@ int main(void) {{
 static int g_mkdir_cache = 0;
 static int g_mkdir_other = 0;
 static int g_set_cache_path = 0;
+static int g_disabled_cache = 0;
 static int g_use_cached_mem = 0;
 static int g_set_semantic = 0;
 
@@ -3189,6 +3199,10 @@ static void sceIoMkdir(const char *path, int mode) {{
 static void vglUseCachedMem(int enable) {{ (void)enable; g_use_cached_mem++; }}
 static void vglSetSemanticBindingMode(int mode) {{ (void)mode; g_set_semantic++; }}
 static void vglSetShaderCachePath(const char *path) {{
+    if (!strcmp(path, "-")) {{ // tells vitaGL not to cache at all
+        g_disabled_cache++;
+        return;
+    }}
     assert(!strcmp(path, "ux0:data/shader_cache"));
     g_set_cache_path++;
 }}
@@ -3198,7 +3212,7 @@ static void vglSetShaderCachePath(const char *path) {{
 {m_cfg.group(0)}
 
 static void reset_counters(void) {{
-    g_mkdir_cache = g_mkdir_other = g_set_cache_path = g_use_cached_mem = g_set_semantic = 0;
+    g_mkdir_cache = g_mkdir_other = g_set_cache_path = g_use_cached_mem = g_set_semantic = g_disabled_cache = 0;
 }}
 
 int main(void) {{
@@ -3209,7 +3223,7 @@ int main(void) {{
         reset_counters();
         vita_configure_vgl_before_context();
         assert(g_mkdir_other == 2 && g_use_cached_mem == 1 && g_set_semantic == 1);
-        assert(g_mkdir_cache == 1 && g_set_cache_path == 1);
+        assert(g_mkdir_cache == 1 && g_set_cache_path == 1 && g_disabled_cache == 0);
     }}
 
     const char *disabled_vals[] = {{ "0", "off", "OFF", "Off", "false", "FALSE", "False" }};
@@ -3218,7 +3232,7 @@ int main(void) {{
         reset_counters();
         vita_configure_vgl_before_context();
         assert(g_mkdir_other == 2 && g_use_cached_mem == 1 && g_set_semantic == 1);
-        assert(g_mkdir_cache == 0 && g_set_cache_path == 0);
+        assert(g_mkdir_cache == 0 && g_set_cache_path == 0 && g_disabled_cache == 1);
     }}
 
     puts("OK");

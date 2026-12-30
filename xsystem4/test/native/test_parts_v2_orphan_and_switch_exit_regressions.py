@@ -65,6 +65,7 @@ struct parts_context *parts_current = &live_context;
 #define parts_table (parts_current->table)
 
 bool parts_v2 = true;
+static int parts_legacy_first_free = 1000001000;
 bool parts_multi_controller = true;
 uint64_t parts_render_gen = 0;
 
@@ -524,9 +525,11 @@ class TestPartsV2OrphanAndSwitchExitRegressions(unittest.TestCase):
         self.assertIsNotNone(switch_inc, "video.c must include mixer.h when __SWITCH__ is defined")
 
         gfx_fini = extract_function("xsystem4/src/video.c", "gfx_fini")
-        m_switch_fini = re.search(r"#ifdef __SWITCH__(.*?)#endif", gfx_fini, re.S)
-        self.assertIsNotNone(m_switch_fini, "gfx_fini must contain a #ifdef __SWITCH__ teardown block")
-        switch_fini = m_switch_fini.group(1)
+        # Only what the Switch build compiles: gfx_fini has several blocks for other platforms.
+        switch_fini = "".join(
+            m.group(0) for m in re.finditer(r"#if(?:def __SWITCH__| defined\(__SWITCH__\)[^\n]*)\n.*?#endif", gfx_fini, re.S)
+        )
+        self.assertTrue(switch_fini, "gfx_fini must contain a __SWITCH__ teardown block")
         pos_mixer = switch_fini.index("mixer_switch_fini();")
         pos_cg = switch_fini.index("parts_cg_async_shutdown();")
         m_fences = re.search(r"switch_release_frame_fences\((?:true|has_ctx)\);", switch_fini)

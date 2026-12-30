@@ -2354,6 +2354,56 @@ static void render_emitter_particle_cb(const struct flat_emitter_particle *p,
 			d->add_color, d->mul_color, d->draw_filter, d->alpha_clipper);
 }
 
+#define EMITTER_INHERIT_AT_BIRTH 2
+
+// Returns the emitter layer key that a particle born at `birth` sees at the
+// frame of `cur`. The inherit flags select a mode for each property: 1 follows
+// the current key, 2 keeps the value of the birth frame. Position tracking is
+// handled by the caller.
+static const struct flat_key_data_graphic *emitter_particle_key(const struct flat_emitter *em,
+		const struct flat_key_data_graphic *birth,
+		const struct flat_key_data_graphic *cur,
+		struct flat_key_data_graphic *buf)
+{
+	if (!birth || birth == cur || em->parent_key_mode == 1)
+		return cur;
+	if (em->parent_key_mode == 2) {
+		*buf = *birth;
+		buf->pos_x = cur->pos_x;
+		buf->pos_y = cur->pos_y;
+		return buf;
+	}
+	*buf = *cur;
+	if (em->inherit_alpha == EMITTER_INHERIT_AT_BIRTH)
+		buf->alpha = birth->alpha;
+	if (em->inherit_rotation == EMITTER_INHERIT_AT_BIRTH) {
+		buf->angle_x = birth->angle_x;
+		buf->angle_y = birth->angle_y;
+		buf->angle_z = birth->angle_z;
+	}
+	if (em->inherit_scale == EMITTER_INHERIT_AT_BIRTH) {
+		buf->scale_x = birth->scale_x;
+		buf->scale_y = birth->scale_y;
+	}
+	if (em->inherit_add_color == EMITTER_INHERIT_AT_BIRTH) {
+		buf->add_r = birth->add_r;
+		buf->add_g = birth->add_g;
+		buf->add_b = birth->add_b;
+	}
+	if (em->inherit_mul_color == EMITTER_INHERIT_AT_BIRTH) {
+		buf->mul_r = birth->mul_r;
+		buf->mul_g = birth->mul_g;
+		buf->mul_b = birth->mul_b;
+	}
+	if (em->inherit_draw_filter == EMITTER_INHERIT_AT_BIRTH)
+		buf->draw_filter = birth->draw_filter;
+	if (em->inherit_reverse_lr == EMITTER_INHERIT_AT_BIRTH)
+		buf->reverse_lr = birth->reverse_lr;
+	if (em->inherit_reverse_tb == EMITTER_INHERIT_AT_BIRTH)
+		buf->reverse_tb = birth->reverse_tb;
+	return buf;
+}
+
 static void render_flat_emitter(struct parts *parts, struct parts_flat *f,
 		int emitter_lib_idx, int tl_idx, int local, int frame_count,
 		const struct flat_timeline *timeline,
@@ -2390,13 +2440,16 @@ static void render_flat_emitter(struct parts *parts, struct parts_flat *f,
 		int age = local - birth_frame;
 		for (unsigned instance = 0; instance < parts_flat_key_count(timeline, birth_frame); instance++) {
 
-		// Color, opacity and inherited scale/rotation follow the current key.
+		// Color, opacity and inherited scale/rotation follow the current key
+		// or the birth key, as each inherit flag says.
 		// Position tracking is independent: 0 = FLAT-local origin, 1 = current
 		// emitter position, 2 = emitter position when the particle was born.
 		const struct flat_key_data_graphic *birth_key = parts_flat_key(timeline, birth_frame, instance);
 		const struct flat_key_data_graphic *key = parts_flat_key(timeline, local, instance);
 		if (!key)
 			continue;
+		struct flat_key_data_graphic key_buf;
+		key = emitter_particle_key(em, birth_key, key, &key_buf);
 
 		bool need_birth_record = (em->pos_track_mode == 2)
 				|| (key_stack->count > 0 && em->parent_key_mode == 2);

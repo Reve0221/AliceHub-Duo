@@ -458,7 +458,7 @@ int main(void) {
         self.assertEqual(out.strip(), "OK")
 
     def test_rance10_sys43_rng_startup_seed_shuffle_and_save_healer(self):
-        # 1. Math.c: preserve legacy unseeded 4357 behavior for AIN < 12 while
+        # 1. Math.c: preserve legacy unseeded 4357 behavior for AIN < 6 while
         #    ensuring math_seed_for_new_session() and Math_SetSeedByCurrentTime()
         #    diverge immediately across rapid calls and never reuse legacy 4357.
         math_harness = r"""
@@ -473,7 +473,7 @@ int main(void) {
 #include "hll/Math.c"
 
 int main(void) {
-    // Legacy AIN < 12 compatibility (test/Source/math.jaf):
+    // Legacy AIN < 6 compatibility (test/Source/math.jaf):
     // without math_seed_for_new_session(), first two Math_Rand() values match seed 4357.
     assert(Math_Rand() == 1362922229);
     assert(Math_Rand() == 2143450242);
@@ -527,7 +527,7 @@ int main(void) {
         )
         self.assertEqual(out.strip(), "OK")
 
-        # 2. vm.c: Sys43 (AIN v12+) seeds Math RNG after init_libraries() and
+        # 2. vm.c: engines since Oyako Rankan (AIN v6+) seed Math RNG after init_libraries() and
         #    before global struct constructors inside the setjmp(reset_buf) loop.
         vm_src = (ROOT / "src/vm.c").read_text(encoding="utf-8")
         reset_pos = vm_src.index("setjmp(reset_buf);")
@@ -537,7 +537,7 @@ int main(void) {
         self.assertLess(reset_pos, init_libs_pos)
         self.assertLess(init_libs_pos, seed_pos)
         self.assertLess(seed_pos, ctor_pos)
-        self.assertIn("if (ain->version >= 12)", vm_src[init_libs_pos:seed_pos])
+        self.assertIn("if (ain->version >= 6)", vm_src[init_libs_pos:seed_pos])
 
         # 3. modifier.c: legacy 4357-polluted Rance 10 saves are healed on load,
         #    while PC/already-random saves and malformed pages stay untouched.
@@ -1293,6 +1293,7 @@ int main(int argc, char **argv) {
 
 static bool keep_previous_view = false;
 static bool frame_skip_all_while_msg_skip = true;
+static int chipmunk_sleep_prev_time = 1234;
 static int sact_fini_calls = 0, csm_clear_calls = 0;
 static void sact_ModuleFini(void) {{ sact_fini_calls++; }}
 static void CharSpriteManager_Clear(void) {{ csm_clear_calls++; }}
@@ -1317,6 +1318,7 @@ int main(void) {{
     ChipmunkSpriteEngine_ModuleFini();
     assert(sact_fini_calls == 1 && csm_clear_calls == 1);
     assert(keep_previous_view == true && frame_skip_all_while_msg_skip == false);
+    assert(chipmunk_sleep_prev_time == 0);
     puts("OK");
     return 0;
 }}

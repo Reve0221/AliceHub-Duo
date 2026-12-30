@@ -571,6 +571,7 @@ static Texture main_surface = { .handle = 3, .w = 800, .h = 600 };
 static Texture *view = &main_surface;
 static mat4 mw_transform = MAT4(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1);
 static bool gfx_initialized = true;
+static bool reload_upscaler_if_pending(void) { return false; }
 static bool gfx_force_gl_reset = false;
 static bool in_gfx_swap = false;
 static bool last_swap_succeeded = false;

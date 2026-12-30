@@ -24,6 +24,7 @@
 
 #define WEBDAV_CONFIG_FILE "webdav_sync.json"
 #define WEBDAV_STATE_DIR "webdav_sync_state"
+#define SYNC_KNOWN_HOSTS_FILE "sync_known_hosts"
 #define WEBDAV_MAX_SCAN_DEPTH 16
 #define WEBDAV_MAX_PROPFIND_BYTES (4u * 1024u * 1024u)
 #define WEBDAV_MAX_FILE_BYTES (64u * 1024u * 1024u)
@@ -539,11 +540,24 @@ static unsigned char *read_file_all(const char *path, size_t *out_len)
     return buf;
 }
 
+/* SFTP servers must keep the SSH host key they had the first time. */
+static void use_known_hosts(const char *root)
+{
+#ifdef ALICEHUB_HAS_SYNC_TRANSPORT
+    char path[WEBDAV_PATH_BUF];
+    if ((size_t)snprintf(path, sizeof(path), "%s/%s", root, SYNC_KNOWN_HOSTS_FILE) < sizeof(path))
+        alice_sync_set_known_hosts_file(path);
+#else
+    (void)root;
+#endif
+}
+
 bool hub_webdav_config_load(const char *root, HubWebDavConfig *cfg)
 {
     hub_webdav_config_defaults(cfg);
     if (!root || !*root)
         return false;
+    use_known_hosts(root); /* also for a connection test, which does not get the root */
     char path[WEBDAV_PATH_BUF];
     if ((size_t)snprintf(path, sizeof(path), "%s/%s", root, WEBDAV_CONFIG_FILE) >= sizeof(path))
         return false;
@@ -2578,6 +2592,41 @@ static bool preserve_conflict(const char *local_dir, const char *rel, const MemB
     return true;
 }
 
+/* Both sides changed since the last sync: keep the local save, store the remote one next to it and
+ * remember the pair. The copy is written once per remote version, not once per local change. */
+static bool record_conflict(const char *local_dir, const char *rel, const MemBuf *remote,
+                            const char loc_hash[65], const char rem_hash[65],
+                            const HubWebDavEntry *entry, const SyncRecord *base,
+                            SyncRecordList *records, bool *state_dirty, HubWebDavSummary *summary)
+{
+    bool same_remote = base && base->has_conflict && !strcmp(base->conflict_remote, rem_hash);
+    if (same_remote && !strcmp(base->conflict_local, loc_hash))
+        return true;
+
+    char copy_rel[512] = "";
+    char copy_path[WEBDAV_PATH_BUF];
+    if (same_remote && base->conflict_copy[0] &&
+        ensure_safe_local_target(local_dir, base->conflict_copy, copy_path) &&
+        local_save_matches(copy_path, rem_hash))
+        snprintf(copy_rel, sizeof(copy_rel), "%s", base->conflict_copy);
+    else if (!preserve_conflict(local_dir, rel, remote, copy_rel, summary))
+        return false;
+
+    /* May move the records, so base is not valid after this. */
+    SyncRecord *rec = sync_record_upsert(records, rel);
+    if (rec) {
+        snprintf(rec->etag, sizeof(rec->etag), "%s", entry->etag);
+        snprintf(rec->last_modified, sizeof(rec->last_modified), "%s", entry->last_modified);
+        rec->size = (int64_t)remote->len;
+        rec->has_conflict = true;
+        snprintf(rec->conflict_local, sizeof(rec->conflict_local), "%s", loc_hash);
+        snprintf(rec->conflict_remote, sizeof(rec->conflict_remote), "%s", rem_hash);
+        snprintf(rec->conflict_copy, sizeof(rec->conflict_copy), "%s", copy_rel);
+        *state_dirty = true;
+    }
+    return true;
+}
+
 typedef struct {
     const char *rel;
     const LocalFileEntry *local;
@@ -2735,28 +2784,10 @@ static bool upload_with_conflict_check(WebDavSession *sess,
             free(rbuf.data);
             return true;
         }
-        if (mode == HUB_WEBDAV_TWO_WAY) {
-            bool same_conflict = base && base->has_conflict &&
-                                 !strcmp(base->conflict_local, loc_hash) &&
-                                 !strcmp(base->conflict_remote, rem_hash);
-            if (!same_conflict) {
-                char copy_rel[512] = "";
-                if (!preserve_conflict(local_dir, rel, &rbuf, copy_rel, summary)) {
-                    free(rbuf.data);
-                    return false;
-                }
-                SyncRecord *rec = sync_record_upsert(records, rel);
-                if (rec) {
-                    snprintf(rec->etag, sizeof(rec->etag), "%s", fresh.etag);
-                    snprintf(rec->last_modified, sizeof(rec->last_modified), "%s", fresh.last_modified);
-                    rec->size = (int64_t)rbuf.len;
-                    rec->has_conflict = true;
-                    snprintf(rec->conflict_local, sizeof(rec->conflict_local), "%s", loc_hash);
-                    snprintf(rec->conflict_remote, sizeof(rec->conflict_remote), "%s", rem_hash);
-                    snprintf(rec->conflict_copy, sizeof(rec->conflict_copy), "%s", copy_rel);
-                    *state_dirty = true;
-                }
-            }
+        if (mode == HUB_WEBDAV_TWO_WAY &&
+            !record_conflict(local_dir, rel, &rbuf, loc_hash, rem_hash, &fresh, base, records, state_dirty, summary)) {
+            free(rbuf.data);
+            return false;
         }
         free(rbuf.data);
         summary->conflicts++;
@@ -2911,29 +2942,12 @@ static bool sync_dir_locked(WebDavSession *sess,
 
             bool rem_changed = (!base || strcmp(rem_hash, base->hash) != 0);
             if (loc_changed && rem_changed) {
-                if (mode == HUB_WEBDAV_TWO_WAY) {
-                    bool same_conflict = base && base->has_conflict &&
-                                         !strcmp(base->conflict_local, loc_hash) &&
-                                         !strcmp(base->conflict_remote, rem_hash);
-                    if (!same_conflict) {
-                        char copy_rel[512] = "";
-                        if (!preserve_conflict(local_dir, rel, &rbuf, copy_rel, summary)) {
-                            free(loc_bytes);
-                            free(rbuf.data);
-                            goto cleanup;
-                        }
-                        SyncRecord *rec = sync_record_upsert(&records, rel);
-                        if (rec) {
-                            snprintf(rec->etag, sizeof(rec->etag), "%s", rem->etag);
-                            snprintf(rec->last_modified, sizeof(rec->last_modified), "%s", rem->last_modified);
-                            rec->size = (int64_t)rbuf.len;
-                            rec->has_conflict = true;
-                            snprintf(rec->conflict_local, sizeof(rec->conflict_local), "%s", loc_hash);
-                            snprintf(rec->conflict_remote, sizeof(rec->conflict_remote), "%s", rem_hash);
-                            snprintf(rec->conflict_copy, sizeof(rec->conflict_copy), "%s", copy_rel);
-                            state_dirty = true;
-                        }
-                    }
+                if (mode == HUB_WEBDAV_TWO_WAY &&
+                    !record_conflict(local_dir, rel, &rbuf, loc_hash, rem_hash, rem, base, &records, &state_dirty,
+                                     summary)) {
+                    free(loc_bytes);
+                    free(rbuf.data);
+                    goto cleanup;
                 }
                 summary->conflicts++;
                 free(loc_bytes);
@@ -3081,6 +3095,7 @@ bool hub_webdav_sync_dir(const char *root,
         set_error(summary->error, "WebDAV is not configured");
         return false;
     }
+    use_known_hosts(root);
     if (!hub_socket_acquire()) {
         set_error(summary->error, "Network is unavailable");
         return false;
@@ -3139,6 +3154,7 @@ bool hub_webdav_sync_all(const char *root,
         set_error(summary->error, "WebDAV is not configured");
         return false;
     }
+    use_known_hosts(root);
     if (!hub_socket_acquire()) {
         set_error(summary->error, "Network is unavailable");
         return false;
@@ -3690,6 +3706,7 @@ bool hub_webdav_resolve_conflict(const char *root,
         set_error(error, "Sync cancelled");
         return false;
     }
+    use_known_hosts(root);
     bool configured = hub_webdav_config_is_configured(cfg);
     if (resolution == HUB_WEBDAV_KEEP_LOCAL && !configured) {
         set_error(error, "WebDAV is not configured");

@@ -17,6 +17,7 @@ import {
   isValidSha256Hex,
   joinPath,
   removeRecursiveAsync,
+  replaceFileAsync,
   shouldSkipImportedEntry
 } from './FileUtil';
 import { downloadFileToPath, httpGetText, HttpTextResponse } from './HttpUtil';
@@ -239,7 +240,7 @@ export class AllCgSaveService {
             ensureDirSync(dstPath);
             await copyWalk(srcPath, rel);
           } else if (st.isFile()) {
-            await copyFileStreamAsync(srcPath, dstPath, undefined, cancelToken);
+            await replaceFileAsync(srcPath, dstPath);
             installedFiles++;
           }
         }

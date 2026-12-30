@@ -350,10 +350,6 @@ static AliceSyncResult smb_rename_file(AliceSyncSession *sess,
     }
 
     int rc = smb2_rename(impl->smb2, oldp, newp);
-    if (rc == -EEXIST) {
-        (void)smb2_unlink(impl->smb2, newp);
-        rc = smb2_rename(impl->smb2, oldp, newp);
-    }
     if (rc < 0)
         return smb_map_err(impl->smb2, rc, "rename", err, err_cap);
     return ALICE_SYNC_OK;

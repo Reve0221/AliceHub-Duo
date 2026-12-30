@@ -2793,12 +2793,15 @@ void RE_render(struct sact_sprite *sp)
 		render_instance(inst, r, view_transform, DRAW_OPAQUE);
 	}
 
-	// Render transparent instances, from farthest to nearest.
-	for (int i = 0; i < nr_sorted; i++) {
-		struct RE_instance *inst = sorted_instances[i];
-		if (!inst)
-			continue;
-		render_instance(inst, r, view_transform, DRAW_TRANSPARENT);
+	// Render transparent instances, from farthest to nearest. SealEngine draws
+	// 3de effects after all other transparent objects, whatever their distance.
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 0; i < nr_sorted; i++) {
+			struct RE_instance *inst = sorted_instances[i];
+			if (!inst || !!inst->s3de_effect != (pass == 1))
+				continue;
+			render_instance(inst, r, view_transform, DRAW_TRANSPARENT);
+		}
 	}
 	particle_batch_flush(r, plugin);
 

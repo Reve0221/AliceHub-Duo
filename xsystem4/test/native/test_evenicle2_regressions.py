@@ -10,6 +10,8 @@ import unittest
 import zlib
 from pathlib import Path
 
+from native_harness import link_stubs
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -171,6 +173,7 @@ def compile_and_run(c_src: str, extra_sources: list[Path], extra_flags: list[str
             str(src_path),
             *[str(p) for p in extra_sources],
             *(extra_flags or []),
+            *link_stubs(extra_flags),
             "-o",
             str(bin_path),
         ]
@@ -2154,6 +2157,10 @@ int main(int argc, char **argv)
 
         noto_sc_exists = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc").exists()
         harness = f"""
+// The platforms selected below have the translation API, which xsystem4.h must declare too.
+#if defined(TEST_IOS_FONT_DEFAULTS) || defined(TEST_WINDOWS_FONT_FALLBACK) || defined(TEST_EMSCRIPTEN_FONT_FALLBACK)
+#define ALICEHUB_RUNTIME_MENU
+#endif
 #include <assert.h>
 #include <math.h>
 #include <stdbool.h>
@@ -3350,6 +3357,8 @@ int main(void) {{
                 "void parts_flat_layer_state_free",
                 "int parts_flat_find_library",
                 "static int flat_compute_max_frame",
+                "static void flat_preset_script_keys_before",
+                "static void flat_apply_disabled_layers",
                 "static void flat_process_layer_scripts",
                 "static bool flat_advance_layer",
                 "static bool flat_advance_children",

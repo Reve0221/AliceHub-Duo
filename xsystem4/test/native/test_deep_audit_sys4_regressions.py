@@ -540,7 +540,8 @@ static struct vm_surface *vm_surface_get(int id) {{ return &g_sf[id % NR_SURFACE
 static void gfx_fill_amap(int *t, int x, int y, int w, int h, int v) {{ (void)t;(void)x;(void)y;(void)w;(void)h;(void)v; }}
 static int gfx_render_text(int *t, int x, int y, const char *s, struct text_style *ts, bool b) {{
     (void)t;(void)x;(void)y;(void)ts;(void)b;
-    strncat(rendered, s, sizeof(rendered) - strlen(rendered) - 1);
+    size_t used = strlen(rendered);
+    snprintf(rendered + used, sizeof(rendered) - used, "%s", s);
     return (int)strlen(s) * 8;
 }}
 static void string_clear_ref(struct string **s) {{ *s = NULL; }}

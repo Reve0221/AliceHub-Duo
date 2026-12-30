@@ -149,6 +149,7 @@ typedef float GLfloat;
 #define GL_REPEAT 0x2901
 #define GL_CLAMP_TO_EDGE 0x812F
 #define VGL_MODE_POSTPONED 1
+typedef int SceGxmMultisampleMode;
 void glActiveTexture(GLenum texture);
 void glBindTexture(GLenum target, GLuint texture);
 void glTexParameteri(GLenum target, GLenum pname, GLint param);
@@ -181,6 +182,9 @@ void glDeleteTextures(GLsizei n, const GLuint *textures) { (void)n; (void)textur
 void vglUseCachedMem(GLboolean use) { (void)use; }
 void vglSetSemanticBindingMode(int mode) { (void)mode; }
 void vglSetShaderCachePath(const char *path) { (void)path; }
+GLboolean __real_vglInitExtended(int pool, int w, int h, int ram, SceGxmMultisampleMode msaa) {
+    (void)pool; (void)w; (void)h; (void)ram; (void)msaa; return GL_TRUE;
+}
 """,
                 encoding="utf-8",
             )

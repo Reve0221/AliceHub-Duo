@@ -533,6 +533,13 @@ void parts_widget_restore_plain_skin(struct parts *p, struct parts_state *s, int
 void parts_panel_free(struct parts *p) { (void)p; }
 void parts_panel_rebuild(struct parts *p) { (void)p; }
 void parts_scrollbar_free(struct parts *p) { (void)p; }
+bool parts_uses_mixed_display_text(void) { return false; }
+char *parts_prepare_display_text(const char *text) { (void)text; return NULL; }
+bool parts_text_set_display_override(struct parts *p, struct parts_text *t, const char *d) { (void)p;(void)t;(void)d; return false; }
+bool parts_cproc_set_single_char_display(struct parts *p, struct parts_construction_process *c, const char *d) { (void)p;(void)c;(void)d; return false; }
+void parts_register_mixed_display_ops(const struct parts_mixed_display_ops *ops) { (void)ops; }
+void parts_cproc_invalidate_build_cache(struct parts_construction_process *c) { (void)c; }
+void parts_text_append_translated(struct parts *p, struct parts_text *t, struct string *s) { parts_text_append(p, t, s); }
 void parts_scrollbar_rebuild(struct parts *p) { (void)p; }
 bool parts_scrollbar_update(struct parts *p, int e) { (void)p;(void)e; return false; }
 void parts_scrollbar_update_links(void) {}

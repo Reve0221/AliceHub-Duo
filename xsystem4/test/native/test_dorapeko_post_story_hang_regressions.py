@@ -542,6 +542,7 @@ struct channel {
 static void audio_lock(void) {}
 static void audio_unlock(void) {}
 static bool audio_clock_available(void) { return audio_device != 0; }
+static float mixer_internal_gain(int group) { (void)group; return 1.0f; }
 static int sts_mixer_play_stream(int *m, void *s, float g) {
     (void)m; (void)s; (void)g;
     play_stream_calls++;

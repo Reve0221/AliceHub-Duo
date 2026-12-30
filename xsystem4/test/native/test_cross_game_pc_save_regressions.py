@@ -26,6 +26,8 @@ import tempfile
 import unittest
 import zlib
 
+from native_harness import LINK_STUBS
+
 ROOT = Path(__file__).resolve().parents[2]
 LIBSYS4_INC = ROOT / "subprojects/libsys4/include"
 LIBSYS4_SRC = ROOT / "subprojects/libsys4/src"
@@ -46,7 +48,7 @@ def compile_and_run(c_source: str, extra_sources=None, extra_flags=None, extra_l
             str(src),
             *[str(p) for p in (extra_sources or [])],
             *(extra_libs or []),
-            "-lz", "-lm", "-o", str(exe),
+            "-lz", "-lm", *LINK_STUBS, "-o", str(exe),
         ]
         res_c = subprocess.run(cmd, capture_output=True, text=True)
         if res_c.returncode != 0:

@@ -542,11 +542,13 @@ typedef unsigned char GLubyte;
 #define GL_RED 0x1903
 #define GL_RGB 0x1907
 #define GL_RGBA 0x1908
+#define GL_RGBA8 0x8058
 #define GL_R8 0x8229
 #define GL_ONE 1
 
 #define GL_TEXTURE_2D 0x0DE1
 #define GL_TEXTURE0 0x84C0
+#define GL_TEXTURE1 0x84C1
 #define GL_TEXTURE_MIN_FILTER 0x2801
 #define GL_TEXTURE_MAG_FILTER 0x2800
 #define GL_TEXTURE_WRAP_S 0x2802
@@ -676,6 +678,8 @@ GLint glGetUniformLocation(GLuint program, const GLchar *name);
 GLint glGetAttribLocation(GLuint program, const GLchar *name);
 void glUniformMatrix4fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat *value);
 void glUniform1i(GLint loc, GLint v0);
+void glUniform1f(GLint loc, GLfloat v0);
+#define GFX_UNIFORM_VALID(loc) ((loc) >= 0)
 
 #ifdef __cplusplus
 }
@@ -970,6 +974,7 @@ GLint glGetUniformLocation(GLuint p, const GLchar *n) { (void)p;(void)n; return 
 GLint glGetAttribLocation(GLuint p, const GLchar *n) { (void)p;(void)n; return 0; }
 void glUniformMatrix4fv(GLint l, GLsizei c, GLboolean tr, const GLfloat *v) { (void)l;(void)c;(void)tr;(void)v; }
 void glUniform1i(GLint l, GLint v) { (void)l;(void)v; }
+void glUniform1f(GLint l, GLfloat v) { (void)l;(void)v; }
 
 // Minimal stubs for non-GL xsystem4 symbols referenced by video.c
 #include "system4.h"

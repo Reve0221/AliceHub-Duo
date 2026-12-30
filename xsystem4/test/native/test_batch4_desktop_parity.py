@@ -61,6 +61,9 @@ def extract_brace_block(source: str, anchor_pattern: str) -> str:
             elif ch == in_str:
                 in_str = None
         else:
+            if source.startswith("//", i):
+                i = source.find("\n", i)
+                continue
             if ch in ('"', "'"):
                 in_str = ch
             elif ch == "{":
@@ -296,8 +299,9 @@ class LinuxKdeLibraryGridViewTests(unittest.TestCase):
         qml = read_text(KDE_LIBRARY_QML)
         self.assertNotIn("Kirigami.CardsLayout", qml)
         self.assertNotIn("ColumnLayout {", qml)
-        # Only one Repeater should remain: the category switcher in header.
-        self.assertEqual(len(re.findall(r"\bRepeater\s*\{", qml)), 1)
+        # Repeaters only build the category and engine switchers in the header.
+        header = extract_brace_block(qml, r"header:\s*QQC2\.ToolBar\s*\{")
+        self.assertEqual(len(re.findall(r"\bRepeater\s*\{", qml)), len(re.findall(r"\bRepeater\s*\{", header)))
 
         # Direct GridView child of Kirigami.ScrollablePage
         grid_block = extract_brace_block(qml, r"GridView\s*\{")

@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _find_dotnet() -> str | None:
-    for candidate in (shutil.which("dotnet"), "/root/.dotnet/dotnet"):
+    for candidate in (shutil.which("dotnet"), str(Path.home() / ".dotnet/dotnet")):
         if candidate and Path(candidate).is_file():
             return candidate
     return None
@@ -97,7 +97,7 @@ class WindowsWinUIP0FixTests(unittest.TestCase):
         dotnet = _find_dotnet()
         if not dotnet:
             self.skipTest("dotnet SDK not available")
-        nuget_cache = Path("/root/.nuget/packages")
+        nuget_cache = Path.home() / ".nuget/packages"
         if not nuget_cache.is_dir():
             self.skipTest("offline NuGet package cache not present")
 

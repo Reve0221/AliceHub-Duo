@@ -20,6 +20,10 @@ Guidance for coding agents working in **AliceHub** (`TomorrowX6/AliceHub`), a mu
 
 ### Fast Native Tests (Linux host, preferred for engine & hub changes)
 ```bash
+# Run the modules whose name contains a word, or everything (as CI does), several at a time:
+python3 xsystem4/test/native/run_all.py sync switch_hub
+python3 xsystem4/test/native/run_all.py
+
 # Run targeted native tests (compiles small C harnesses with gcc/cc):
 PYTHONPATH=xsystem4/test/native python3 -m unittest -v test_switch_hub
 PYTHONPATH=xsystem4/test/native python3 -m unittest -v test_rance03_pc_save_regressions
@@ -30,6 +34,12 @@ gcc -std=gnu11 -fsyntax-only -Wall -Wextra -Wno-unused-parameter -DUSE_GLES -D_D
   -Ixsystem4/include -Ixsystem4/src -Ixsystem4/src/hll -Ixsystem4/src/parts \
   -Ixsystem4/subprojects/libsys4/include $(pkg-config --cflags sdl2 cglm freetype2 zlib) <file.c>
 ```
+
+A failing test fails CI. `xsystem4/test/native/known_failures.txt` can exempt one, but it is empty: repair the test, or the code, instead of adding a line.
+
+Harnesses that compile a few engine sources against stubs should link with `LINK_STUBS` from `native_harness.py`. It defines the `game_*` flags and lets symbols that the tested code never calls stay undefined; the loader names the missing one when a test does call it.
+
+HarmonyOS logic in `ohos/entry/src/main/ets/services/` is tested directly from source: `node --test ohos/tests/*.test.mjs` (Node 22.13+).
 
 ### Platform Builds (matches `.github/workflows/build.yml`)
 - **Android**: `./build-shared-libs.sh && (cd project && ./gradlew assembleRelease)` (unit tests: `(cd project && ./gradlew testDebugUnitTest)`).

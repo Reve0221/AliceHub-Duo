@@ -4918,8 +4918,10 @@ int PE_GetPartsUpperLeftPosX(int parts_no, int state)
 		}
 		mat4 matrix;
 		parts_world_matrix(parts, matrix);
-		return matrix[3][0] + x;
+		return matrix[3][0] + lroundf(x * parts->global.scale.x);
 	}
+	int local_x = parts->local.pos.x;
+	x = local_x + lroundf((x - local_x) * parts->global.scale.x);
 	if (parts->parent)
 		x += parts->parent->global.pos.x;
 	return x;
@@ -4939,8 +4941,10 @@ int PE_GetPartsUpperLeftPosY(int parts_no, int state)
 		}
 		mat4 matrix;
 		parts_world_matrix(parts, matrix);
-		return matrix[3][1] + y;
+		return matrix[3][1] + lroundf(y * parts->global.scale.y);
 	}
+	int local_y = parts->local.pos.y;
+	y = local_y + lroundf((y - local_y) * parts->global.scale.y);
 	if (parts->parent)
 		y += parts->parent->global.pos.y;
 	return y;

@@ -147,6 +147,9 @@ static const struct flat_key_data_graphic *parts_flat_key(const struct flat_time
 	return &tl->graphic.keys[frame];
 }
 
+static bool parts_subtree_has_text(struct parts *p) { (void)p; return false; }
+static void parts_text_layout_dirty(void) {}
+static void parts_mark_transform_dirty(struct parts *p) { (void)p; }
 static void parts_widget_get_size(struct parts *parts, int *w, int *h) {
 	*w = parts->widget ? parts->widget->width : 0;
 	*h = parts->widget ? parts->widget->height : 0;

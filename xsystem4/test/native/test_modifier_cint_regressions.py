@@ -550,8 +550,11 @@ int main(void)
             "ex_ev2_status_at",
             "ex_ev2_get_money",
             "ex_ev2_set_money",
+            "ex_ev2_item_array",
+            "ex_ev2_populate_items",
             "ex_ev2_populate",
             "ex_ev2_locks",
+            "ex_ev2_apply_item_edits",
             "ex_ev2_action",
         ))
         compile_and_run(r"""

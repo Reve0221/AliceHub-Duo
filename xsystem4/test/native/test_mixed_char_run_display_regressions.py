@@ -19,6 +19,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from native_harness import LINK_STUBS
+
 ROOT = Path(__file__).resolve().parents[2]
 LIBSYS4_SRC = ROOT / "subprojects/libsys4/src"
 LIBSYS4_INC = ROOT / "subprojects/libsys4/include"
@@ -244,6 +246,7 @@ def compile_and_run_with_stubs(source: str, extra_sources: list[Path] | None = N
             str(src_file),
             *[str(p) for p in (extra_sources or [])],
             "-lm",
+            *LINK_STUBS,
             "-o",
             str(exe),
         ]

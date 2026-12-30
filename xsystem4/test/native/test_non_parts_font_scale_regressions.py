@@ -21,6 +21,8 @@ import subprocess
 import tempfile
 import unittest
 
+from native_harness import GAME_FLAGS_C
+
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 INC = ROOT / "include"
@@ -55,6 +57,7 @@ def compile_and_run(c_source: str, extra_sources=None, extra_flags=None) -> str:
             *(str(p) for p in extra_sources),
             *extra_flags,
             "-lm",
+            str(GAME_FLAGS_C),
             "-o",
             str(bin_path),
         ]
@@ -523,6 +526,7 @@ void gfx_render(struct gfx_render_job *j) { (void)j; }
 void _gfx_render_texture(struct shader *s, struct texture *t, Rectangle *r, void *d) { (void)s;(void)t;(void)r;(void)d; }
 bool gfx_remap_texture(Texture *t) { (void)t; return true; }
 void gfx_delete_texture(Texture *t) { memset(t, 0, sizeof(*t)); }
+void gfx_texture_set_backup_priority(struct texture *t, enum gfx_texture_backup_priority p) { (void)t; (void)p; }
 void gfx_init_texture_rgba(Texture *t, int w, int h, SDL_Color c) { (void)c; t->handle = 1; t->w = w; t->h = h; }
 void gfx_init_texture_rgb(Texture *t, int w, int h, SDL_Color c) { (void)c; t->handle = 1; t->w = w; t->h = h; }
 void gfx_init_texture_with_cg(Texture *t, struct cg *cg) { (void)cg; t->handle = 1; }
@@ -1598,6 +1602,7 @@ void gfx_render_texture(Texture *t, Rectangle *r) { (void)t;(void)r; }
 void gfx_init_texture_rgba(Texture *t, int w, int h, SDL_Color c) { (void)c; t->handle = 1; t->w = w; t->h = h; }
 void gfx_init_texture_with_cg(Texture *t, struct cg *cg) { (void)cg; t->handle = 1; }
 void gfx_delete_texture(Texture *t) { memset(t, 0, sizeof(*t)); }
+void gfx_texture_set_backup_priority(struct texture *t, enum gfx_texture_backup_priority p) { (void)t; (void)p; }
 void gfx_copy(Texture *d, int dx, int dy, Texture *s, int sx, int sy, int w, int h) { (void)d;(void)dx;(void)dy;(void)s;(void)sx;(void)sy;(void)w;(void)h; }
 void gfx_copy_amap(Texture *d, int dx, int dy, Texture *s, int sx, int sy, int w, int h) { (void)d;(void)dx;(void)dy;(void)s;(void)sx;(void)sy;(void)w;(void)h; }
 void gfx_copy_bright(Texture *d, int dx, int dy, Texture *s, int sx, int sy, int w, int h, int r) { (void)d;(void)dx;(void)dy;(void)s;(void)sx;(void)sy;(void)w;(void)h;(void)r; }

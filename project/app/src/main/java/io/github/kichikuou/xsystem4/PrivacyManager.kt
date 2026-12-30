@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.Window
 import android.view.WindowManager
+import java.io.File
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -323,6 +324,7 @@ object PrivacySessionController {
 class AliceHubApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        NativeSyncClient.knownHostsFile = File(filesDir, "sync_known_hosts")
         PrivacySessionController.install(this)
     }
 }

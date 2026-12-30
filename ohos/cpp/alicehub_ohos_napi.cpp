@@ -4071,6 +4071,17 @@ napi_value queue_sync_async_work(napi_env env, const char *name, std::unique_ptr
     return promise;
 }
 
+napi_value NapiSyncSetKnownHostsFile(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value argv[1] = { nullptr };
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string path;
+    if (argc >= 1 && argv[0]) get_napi_string(env, argv[0], &path);
+    alice_sync_set_known_hosts_file(path.c_str());
+    return nullptr;
+}
+
 napi_value NapiSyncTestConnection(napi_env env, napi_callback_info info)
 {
     size_t argc = 8;
@@ -4274,6 +4285,7 @@ napi_value Init(napi_env env, napi_value exports)
         { "readGlobalSaveSummary",   nullptr, NapiReadGlobalSaveSummary,   nullptr, nullptr, nullptr, napi_default, nullptr },
         { "writeGlobalSaveMod",      nullptr, NapiWriteGlobalSaveMod,      nullptr, nullptr, nullptr, napi_default, nullptr },
         { "exportPcSaveFile",        nullptr, NapiExportPcSaveFile,        nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "syncSetKnownHostsFile",   nullptr, NapiSyncSetKnownHostsFile,   nullptr, nullptr, nullptr, napi_default, nullptr },
         { "syncTestConnection",      nullptr, NapiSyncTestConnection,      nullptr, nullptr, nullptr, napi_default, nullptr },
         { "syncOpenSession",         nullptr, NapiSyncOpenSession,         nullptr, nullptr, nullptr, napi_default, nullptr },
         { "syncCloseSession",        nullptr, NapiSyncCloseSession,        nullptr, nullptr, nullptr, napi_default, nullptr },

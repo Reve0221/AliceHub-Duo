@@ -10,6 +10,8 @@ import unittest
 import zlib
 from pathlib import Path
 
+from native_harness import LINK_STUBS
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -110,6 +112,7 @@ def compile_probe(
         *[str(p) for p in extra_sources],
         *(extra_flags or []),
         *(["-framework", "CoreFoundation"] if sys.platform == "darwin" else []),
+        *LINK_STUBS,
         "-o",
         str(bin_path),
     ]

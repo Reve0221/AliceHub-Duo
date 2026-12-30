@@ -812,6 +812,19 @@ int main(void) {
     assert(save_loadAll(0) == SAVE_LOADOK);
     assert(sysVar[0] == 2222);
 
+    // 2b. A save with an unknown signature is rejected and does not touch the variables.
+    // The signature is at the start of the file.
+    FILE *sig = fopen(lower_path, "r+b");
+    assert(sig != NULL);
+    char first = (char)fgetc(sig);
+    rewind(sig); fputc('X', sig); fclose(sig);
+    sysVar[0] = 77;
+    assert(save_loadAll(0) == SAVE_LOADERR);
+    assert(sysVar[0] == 77);
+    sig = fopen(lower_path, "r+b"); assert(sig != NULL); fputc(first, sig); fclose(sig);
+    assert(save_loadAll(0) == SAVE_LOADOK);
+    assert(sysVar[0] == 2222);
+
     // 3. save_savePartial on page with varSys[page]==0 must fail safely without corrupting file
     assert(v_allocatePage(5, 16, true));
     struct VarRef ref5 = { .page = 5, .index = 0 };

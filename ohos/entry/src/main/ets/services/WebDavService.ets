@@ -1,7 +1,5 @@
 import { http } from '@kit.NetworkKit';
-import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
-import { hilog } from '@kit.PerformanceAnalysisKit';
 import alicehub, {
   NativeSyncDownloadResult,
   NativeSyncListResult,
@@ -10,37 +8,12 @@ import alicehub, {
   NativeSyncUploadResult
 } from 'libalicehub_ohos.so';
 import { CancelToken, GlobalSettings, SyncProtocol, TransferProgressCallback } from '../model/Types';
-import {
-  computeFileSha256Sync,
-  encodePathSegments,
-  encodeUtf8,
-  ensureDirSync,
-  isDirectoryPath,
-  isFilePath,
-  isSafeRelativePath,
-  joinPath,
-  parentDir
-} from './FileUtil';
+import { encodePathSegments, encodeUtf8, ensureDirSync, isSafeRelativePath, joinPath } from './FileUtil';
+import { GameStorageService } from './GameStorageService';
+import { RemoteSaveAccess, RemoteUploadResult, SaveSyncMerge, WebDavRemoteEntry, WebDavSyncSummary } from './SaveSyncMerge';
 import { SettingsService } from './SettingsService';
 
-const LOG_DOMAIN: number = 0xA11C;
-const LOG_TAG: string = 'WebDavService';
-
-export interface WebDavRemoteEntry {
-  href: string;
-  relativePath: string;
-  isDirectory: boolean;
-  contentLength: number;
-  etag: string;
-  lastModifiedMs: number;
-}
-
-export interface WebDavSyncSummary {
-  pushed: number;
-  pulled: number;
-  conflicts: number;
-  skipped: number;
-}
+const NATIVE_SYNC_CONFLICT: number = -4; // ALICE_SYNC_ERR_CONFLICT
 
 interface RawWebDavResponse {
   statusCode: number;
@@ -101,12 +74,14 @@ export function normalizeWebDavRemotePath(rawPath: string): string {
 }
 
 function decodeXmlEntities(raw: string): string {
+  // "&" last, so that an escaped "&amp;lt;" is not decoded twice.
   return raw
-    .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
 }
 
 function extractUrlPath(rawHref: string): string {
@@ -388,6 +363,7 @@ export class WebDavService {
         throw new Error('请填写有效的 ' + syncProtocolLabel(proto) + ' 服务器地址');
       }
       const remoteRoot: string = '/' + normalizeWebDavRemotePath(settings.webDavRemotePath);
+      this.setKnownHostsFile();
       const res: NativeSyncResult = await alicehub.syncTestConnection(
         proto,
         baseUrl,
@@ -480,6 +456,11 @@ export class WebDavService {
     return files;
   }
 
+  /** SFTP servers must keep the SSH host key they had the first time. */
+  private setKnownHostsFile(): void {
+    alicehub.syncSetKnownHostsFile(joinPath(GameStorageService.getInstance().getFilesDir(), 'sync_known_hosts'));
+  }
+
   private async syncGameSavesNative(
     settings: GlobalSettings,
     safeKey: string,
@@ -494,6 +475,7 @@ export class WebDavService {
     if (onProgress !== undefined) {
       onProgress({ message: '正在连接 ' + protoName + ' 并检查远程目录…', completedBytes: 0, totalBytes: 0, percent: 10 });
     }
+    this.setKnownHostsFile();
     const opened: NativeSyncOpenResult = await alicehub.syncOpenSession(
       proto,
       normalizeWebDavUrl(settings.webDavUrl),
@@ -520,115 +502,39 @@ export class WebDavService {
         throw new Error(dirRes.error.length > 0 ? dirRes.error : '创建远程目录失败');
       }
       const remoteList: WebDavRemoteEntry[] = await this.listNativeRemoteRecursive(sid, remoteGameRel, cancelToken);
-      const remoteMap: Map<string, WebDavRemoteEntry> = new Map<string, WebDavRemoteEntry>();
-      for (let i = 0; i < remoteList.length; i++) {
-        remoteMap.set(remoteList[i].relativePath, remoteList[i]);
-      }
-      const localMap: Map<string, fs.Stat> = this.collectLocalSaves(saveDir);
-      const allPaths: Set<string> = new Set<string>();
-      remoteMap.forEach((_v: WebDavRemoteEntry, k: string) => allPaths.add(k));
-      localMap.forEach((_v: fs.Stat, k: string) => allPaths.add(k));
-      const ordered: string[] = Array.from(allPaths);
-      ordered.sort();
-
-      const summary: WebDavSyncSummary = { pushed: 0, pulled: 0, conflicts: 0, skipped: 0 };
-      const totalCount: number = Math.max(1, ordered.length);
-
-      for (let i = 0; i < ordered.length; i++) {
-        if (cancelToken !== undefined) {
-          cancelToken.throwIfCancelled();
+      const remote: RemoteSaveAccess = {
+        ensureDir: async (relDir: string): Promise<void> => {
+          const res: NativeSyncResult = await alicehub.syncEnsureDir(sid, remoteGameRel + '/' + relDir);
+          if (!res.ok) {
+            throw new Error(res.error.length > 0 ? res.error : '创建远程目录失败');
+          }
+        },
+        download: async (rel: string): Promise<ArrayBuffer> => {
+          const res: NativeSyncDownloadResult = await alicehub.syncDownload(sid, remoteGameRel + '/' + rel);
+          if (!res.ok || res.data === null) {
+            throw new Error('下载存档失败 (' + rel + '): ' + res.error);
+          }
+          return res.data;
+        },
+        upload: async (
+          rel: string,
+          data: ArrayBuffer,
+          replaced: WebDavRemoteEntry | undefined
+        ): Promise<RemoteUploadResult> => {
+          const res: NativeSyncUploadResult = await alicehub.syncUpload(
+            sid,
+            remoteGameRel + '/' + rel,
+            data,
+            replaced !== undefined ? replaced.etag : '',
+            replaced === undefined
+          );
+          if (!res.ok && res.code !== NATIVE_SYNC_CONFLICT) {
+            throw new Error('上传存档失败 (' + rel + '): ' + res.error);
+          }
+          return { accepted: res.ok, etag: res.metaTag };
         }
-        const rel: string = ordered[i];
-        const localPath: string = joinPath(saveDir, rel);
-        const localStat: fs.Stat | undefined = localMap.get(rel);
-        const remoteEntry: WebDavRemoteEntry | undefined = remoteMap.get(rel);
-        const pct: number = Math.min(95, Math.max(15, Math.round(15 + (i / totalCount) * 80)));
-
-        if (onProgress !== undefined) {
-          onProgress({ message: '正在同步: ' + rel, completedBytes: i, totalBytes: ordered.length, percent: pct });
-        }
-
-        const remoteFileRel: string = remoteGameRel + '/' + rel;
-        if (localStat !== undefined && remoteEntry === undefined) {
-          const relParent: string = rel.includes('/') ? rel.substring(0, rel.lastIndexOf('/')) : '';
-          if (relParent.length > 0) {
-            const pRes: NativeSyncResult = await alicehub.syncEnsureDir(sid, remoteGameRel + '/' + relParent);
-            if (!pRes.ok) {
-              throw new Error(pRes.error.length > 0 ? pRes.error : '创建远程目录失败');
-            }
-          }
-          const bytes: ArrayBuffer = this.readLocalFileBytes(localPath);
-          const upRes: NativeSyncUploadResult = await alicehub.syncUpload(sid, remoteFileRel, bytes, '', false);
-          if (!upRes.ok) {
-            throw new Error('上传存档失败 (' + rel + '): ' + upRes.error);
-          }
-          summary.pushed += 1;
-        } else if (localStat === undefined && remoteEntry !== undefined) {
-          const dlRes: NativeSyncDownloadResult = await alicehub.syncDownload(sid, remoteFileRel);
-          if (!dlRes.ok || dlRes.data === null) {
-            throw new Error('下载存档失败 (' + rel + '): ' + dlRes.error);
-          }
-          this.writeLocalFileBytes(localPath, dlRes.data);
-          summary.pulled += 1;
-        } else if (localStat !== undefined && remoteEntry !== undefined) {
-          const localMs: number = localStat.mtime * 1000;
-          const remoteMs: number = remoteEntry.lastModifiedMs;
-          if (localStat.size === remoteEntry.contentLength && remoteMs > 0 && Math.abs(localMs - remoteMs) < 3000) {
-            summary.skipped += 1;
-            continue;
-          }
-          if (remoteMs > localMs + 2000) {
-            const dlRes: NativeSyncDownloadResult = await alicehub.syncDownload(sid, remoteFileRel);
-            if (dlRes.ok && dlRes.data !== null) {
-              const localSha: string = isFilePath(localPath) ? computeFileSha256Sync(localPath) : '';
-              const tmpPath: string = localPath + '.sync_tmp';
-              this.writeLocalFileBytes(tmpPath, dlRes.data);
-              const remoteSha: string = computeFileSha256Sync(tmpPath);
-              if (localSha === remoteSha) {
-                try {
-                  fs.unlinkSync(tmpPath);
-                } catch (_e) {
-                  // Ignore
-                }
-                summary.skipped += 1;
-              } else {
-                try {
-                  fs.renameSync(localPath, localPath + '.conflict.' + Date.now().toString());
-                } catch (_e) {
-                  // Ignore
-                }
-                fs.renameSync(tmpPath, localPath);
-                summary.pulled += 1;
-              }
-            }
-          } else {
-            const bytes: ArrayBuffer = this.readLocalFileBytes(localPath);
-            const upRes: NativeSyncUploadResult = await alicehub.syncUpload(
-              sid,
-              remoteFileRel,
-              bytes,
-              remoteEntry.etag,
-              false
-            );
-            if (!upRes.ok) {
-              hilog.warn(LOG_DOMAIN, LOG_TAG, 'Native upload %{public}s failed: %{public}s', rel, upRes.error);
-              summary.conflicts += 1;
-            } else {
-              summary.pushed += 1;
-            }
-          }
-        }
-      }
-
-      if (onProgress !== undefined) {
-        onProgress({
-          message: '同步完成',
-          completedBytes: ordered.length,
-          totalBytes: ordered.length,
-          percent: 100
-        });
-      }
-      return summary;
+      };
+      return await this.mergeSaves(settings, safeKey, saveDir, remoteList, remote, onProgress, cancelToken);
     } finally {
       if (cancelToken !== undefined) {
         cancelToken.removeOnCancel(abortFn);
@@ -637,80 +543,41 @@ export class WebDavService {
     }
   }
 
-  private readLocalFileBytes(filePath: string): ArrayBuffer {
-    let file: fs.File | null = null;
-    try {
-      const st: fs.Stat = fs.statSync(filePath);
-      const size: number = st.size;
-      const buf: ArrayBuffer = new ArrayBuffer(size);
-      if (size > 0) {
-        file = fs.openSync(filePath, fs.OpenMode.READ_ONLY);
-        fs.readSync(file.fd, buf);
+  private async mergeSaves(
+    settings: GlobalSettings,
+    safeKey: string,
+    saveDir: string,
+    remoteList: WebDavRemoteEntry[],
+    remote: RemoteSaveAccess,
+    onProgress?: TransferProgressCallback,
+    cancelToken?: CancelToken
+  ): Promise<WebDavSyncSummary> {
+    // Outside the save folder, so that restoring a save backup does not restore the state with it.
+    const stateFile: string =
+      joinPath(joinPath(GameStorageService.getInstance().getFilesDir(), 'save-sync-state'), safeKey + '.json');
+    // The save folder is part of it: installations that share a key must not share what was synced.
+    const origin: string = settings.syncProtocol + '|' + normalizeWebDavUrl(settings.webDavUrl) + '|' +
+      settings.webDavUsername.trim() + '|' + normalizeWebDavRemotePath(settings.webDavRemotePath) + '|' + saveDir;
+    const merge: SaveSyncMerge = new SaveSyncMerge(saveDir, remote, stateFile, origin);
+    let total: number = 0;
+    const summary: WebDavSyncSummary = await merge.run(remoteList, (rel: string, index: number, count: number) => {
+      if (cancelToken !== undefined) {
+        cancelToken.throwIfCancelled();
       }
-      return buf;
-    } finally {
-      if (file !== null) {
-        try {
-          fs.closeSync(file.fd);
-        } catch (_e) {
-          // Ignore
-        }
+      total = count;
+      if (onProgress !== undefined) {
+        onProgress({
+          message: '正在同步: ' + rel,
+          completedBytes: index,
+          totalBytes: count,
+          percent: Math.min(95, Math.round(15 + (index / count) * 80))
+        });
       }
+    });
+    if (onProgress !== undefined) {
+      onProgress({ message: '同步完成', completedBytes: total, totalBytes: total, percent: 100 });
     }
-  }
-
-  private writeLocalFileBytes(filePath: string, data: ArrayBuffer): void {
-    ensureDirSync(parentDir(filePath));
-    let file: fs.File | null = null;
-    try {
-      file = fs.openSync(filePath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      if (data.byteLength > 0) {
-        fs.writeSync(file.fd, data);
-      }
-    } finally {
-      if (file !== null) {
-        try {
-          fs.closeSync(file.fd);
-        } catch (_e) {
-          // Ignore
-        }
-      }
-    }
-  }
-
-  private collectLocalSaves(saveDir: string): Map<string, fs.Stat> {
-    const out: Map<string, fs.Stat> = new Map<string, fs.Stat>();
-    if (!isDirectoryPath(saveDir)) {
-      return out;
-    }
-    const walk = (dir: string, prefix: string): void => {
-      let names: string[] = [];
-      try {
-        names = fs.listFileSync(dir);
-      } catch (_e) {
-        return;
-      }
-      for (let i = 0; i < names.length; i++) {
-        const name: string = names[i];
-        if (name.startsWith('.') || name.includes('.conflict.')) {
-          continue;
-        }
-        const full: string = joinPath(dir, name);
-        const rel: string = prefix.length > 0 ? prefix + '/' + name : name;
-        try {
-          const st: fs.Stat = fs.statSync(full);
-          if (st.isDirectory()) {
-            walk(full, rel);
-          } else if (st.isFile()) {
-            out.set(rel, st);
-          }
-        } catch (_e) {
-          // Skip unreadable entry
-        }
-      }
-    };
-    walk(saveDir, '');
-    return out;
+    return summary;
   }
 
   public async syncGameSaves(
@@ -741,55 +608,12 @@ export class WebDavService {
     await this.ensureRemoteDir(settings, remoteGameRel, cancelToken);
 
     const remoteList: WebDavRemoteEntry[] = await this.listRemoteRecursive(settings, remoteGameRel, cancelToken);
-    const remoteMap: Map<string, WebDavRemoteEntry> = new Map<string, WebDavRemoteEntry>();
-    for (let i = 0; i < remoteList.length; i++) {
-      remoteMap.set(remoteList[i].relativePath, remoteList[i]);
-    }
-    const localMap: Map<string, fs.Stat> = this.collectLocalSaves(saveDir);
-
-    const allPaths: Set<string> = new Set<string>();
-    remoteMap.forEach((_v: WebDavRemoteEntry, k: string) => allPaths.add(k));
-    localMap.forEach((_v: fs.Stat, k: string) => allPaths.add(k));
-    const ordered: string[] = Array.from(allPaths);
-    ordered.sort();
-
-    const summary: WebDavSyncSummary = { pushed: 0, pulled: 0, conflicts: 0, skipped: 0 };
-    const totalCount: number = Math.max(1, ordered.length);
-
-    for (let i = 0; i < ordered.length; i++) {
-      if (cancelToken !== undefined) {
-        cancelToken.throwIfCancelled();
-      }
-      const rel: string = ordered[i];
-      const localPath: string = joinPath(saveDir, rel);
-      const localStat: fs.Stat | undefined = localMap.get(rel);
-      const remoteEntry: WebDavRemoteEntry | undefined = remoteMap.get(rel);
-      const pct: number = Math.min(95, Math.max(15, Math.round(15 + (i / totalCount) * 80)));
-
-      if (onProgress !== undefined) {
-        onProgress({ message: '正在同步: ' + rel, completedBytes: i, totalBytes: ordered.length, percent: pct });
-      }
-
-      if (localStat !== undefined && remoteEntry === undefined) {
-        const relParent: string = rel.includes('/') ? rel.substring(0, rel.lastIndexOf('/')) : '';
-        if (relParent.length > 0) {
-          await this.ensureRemoteDir(settings, remoteGameRel + '/' + relParent, cancelToken);
-        }
-        const bytes: ArrayBuffer = this.readLocalFileBytes(localPath);
-        const putResp: RawWebDavResponse = await this.requestRaw(
-          'PUT',
-          this.buildUrl(settings.webDavUrl, remoteGameRel + '/' + rel),
-          this.buildAuthHeaders(settings, { 'Content-Type': 'application/octet-stream' }),
-          bytes,
-          false,
-          cancelToken
-        );
-        if (putResp.statusCode < 200 || putResp.statusCode >= 300) {
-          throw new Error('上传存档失败 (' + rel + ', HTTP ' + putResp.statusCode.toString() + ')');
-        }
-        summary.pushed += 1;
-      } else if (localStat === undefined && remoteEntry !== undefined) {
-        const getResp: RawWebDavResponse = await this.requestRaw(
+    const remote: RemoteSaveAccess = {
+      ensureDir: async (relDir: string): Promise<void> => {
+        await this.ensureRemoteDir(settings, remoteGameRel + '/' + relDir, cancelToken);
+      },
+      download: async (rel: string): Promise<ArrayBuffer> => {
+        const resp: RawWebDavResponse = await this.requestRaw(
           'GET',
           this.buildUrl(settings.webDavUrl, remoteGameRel + '/' + rel),
           this.buildAuthHeaders(settings),
@@ -797,78 +621,36 @@ export class WebDavService {
           true,
           cancelToken
         );
-        if (getResp.statusCode < 200 || getResp.statusCode >= 300 || getResp.bodyBytes === null) {
-          throw new Error('下载存档失败 (' + rel + ', HTTP ' + getResp.statusCode.toString() + ')');
+        if (resp.statusCode < 200 || resp.statusCode >= 300 || resp.bodyBytes === null) {
+          throw new Error('下载存档失败 (' + rel + ', HTTP ' + resp.statusCode.toString() + ')');
         }
-        this.writeLocalFileBytes(localPath, getResp.bodyBytes);
-        summary.pulled += 1;
-      } else if (localStat !== undefined && remoteEntry !== undefined) {
-        const localMs: number = localStat.mtime * 1000;
-        const remoteMs: number = remoteEntry.lastModifiedMs;
-        if (localStat.size === remoteEntry.contentLength && Math.abs(localMs - remoteMs) < 3000) {
-          summary.skipped += 1;
-          continue;
+        return resp.bodyBytes;
+      },
+      upload: async (
+        rel: string,
+        data: ArrayBuffer,
+        replaced: WebDavRemoteEntry | undefined
+      ): Promise<RemoteUploadResult> => {
+        const headers: Record<string, string> = { 'Content-Type': 'application/octet-stream' };
+        if (replaced === undefined) {
+          headers['If-None-Match'] = '*';
+        } else if (replaced.etag.startsWith('"')) {
+          headers['If-Match'] = replaced.etag; // Weak tags never match.
         }
-        if (remoteMs > localMs + 2000) {
-          const getResp: RawWebDavResponse = await this.requestRaw(
-            'GET',
-            this.buildUrl(settings.webDavUrl, remoteGameRel + '/' + rel),
-            this.buildAuthHeaders(settings),
-            undefined,
-            true,
-            cancelToken
-          );
-          if (getResp.statusCode >= 200 && getResp.statusCode < 300 && getResp.bodyBytes !== null) {
-            const localSha: string = isFilePath(localPath) ? computeFileSha256Sync(localPath) : '';
-            const tmpPath: string = localPath + '.webdav_tmp';
-            this.writeLocalFileBytes(tmpPath, getResp.bodyBytes);
-            const remoteSha: string = computeFileSha256Sync(tmpPath);
-            if (localSha === remoteSha) {
-              try {
-                fs.unlinkSync(tmpPath);
-              } catch (_e) {
-                // Ignore
-              }
-              summary.skipped += 1;
-            } else {
-              // Preserve local copy if significantly different
-              try {
-                fs.renameSync(localPath, localPath + '.conflict.' + Date.now().toString());
-              } catch (_e) {
-                // Ignore backup error
-              }
-              fs.renameSync(tmpPath, localPath);
-              summary.pulled += 1;
-            }
-          }
-        } else {
-          const bytes: ArrayBuffer = this.readLocalFileBytes(localPath);
-          const putResp: RawWebDavResponse = await this.requestRaw(
-            'PUT',
-            this.buildUrl(settings.webDavUrl, remoteGameRel + '/' + rel),
-            this.buildAuthHeaders(settings, { 'Content-Type': 'application/octet-stream' }),
-            bytes,
-            false,
-            cancelToken
-          );
-          if (putResp.statusCode < 200 || putResp.statusCode >= 300) {
-            hilog.warn(LOG_DOMAIN, LOG_TAG, 'PUT %{public}s failed HTTP %{public}d', rel, putResp.statusCode);
-            summary.conflicts += 1;
-          } else {
-            summary.pushed += 1;
-          }
+        const resp: RawWebDavResponse = await this.requestRaw(
+          'PUT',
+          this.buildUrl(settings.webDavUrl, remoteGameRel + '/' + rel),
+          this.buildAuthHeaders(settings, headers),
+          data,
+          false,
+          cancelToken
+        );
+        if (resp.statusCode !== 412 && (resp.statusCode < 200 || resp.statusCode >= 300)) {
+          throw new Error('上传存档失败 (' + rel + ', HTTP ' + resp.statusCode.toString() + ')');
         }
+        return { accepted: resp.statusCode !== 412, etag: '' };
       }
-    }
-
-    if (onProgress !== undefined) {
-      onProgress({
-        message: '同步完成',
-        completedBytes: ordered.length,
-        totalBytes: ordered.length,
-        percent: 100
-      });
-    }
-    return summary;
+    };
+    return await this.mergeSaves(settings, safeKey, saveDir, remoteList, remote, onProgress, cancelToken);
   }
 }

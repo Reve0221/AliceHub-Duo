@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 import unittest
 
+from native_harness import LINK_STUBS
+
 if __package__:
     from .test_flat_and_blur_perf_regressions import CC, ROOT, find_gles_env
 else:
@@ -1455,15 +1457,15 @@ static void render_reference_unbatched(Texture *dst, float x, int y, const char 
 			}
 
 			if (pm == RENDER_COPY)
-				gfx_draw_glyph(dst, pos_x - g.rect.x * sx, pos_y - g.rect.y, &standalone, col, sx, bw, false);
+				gfx_draw_glyph(dst, pos_x - g.rect[weight].x * sx, pos_y - g.rect[weight].y, &standalone, col, sx, bw, false);
 			else if (pm == RENDER_BLENDED)
-				gfx_draw_glyph(dst, pos_x - g.rect.x * sx, pos_y - g.rect.y, &standalone, col, sx, bw, true);
+				gfx_draw_glyph(dst, pos_x - g.rect[weight].x * sx, pos_y - g.rect[weight].y, &standalone, col, sx, bw, true);
 			else if (pm == RENDER_PMAP)
-				gfx_draw_glyph_to_pmap(dst, pos_x, pos_y, &standalone, g.rect, col, sx);
+				gfx_draw_glyph_to_pmap(dst, pos_x, pos_y, &standalone, g.rect[weight], col, sx);
 			else if (pm == RENDER_AMAP)
-				gfx_draw_glyph_to_amap(dst, pos_x, pos_y, &standalone, g.rect, sx);
+				gfx_draw_glyph_to_amap(dst, pos_x, pos_y, &standalone, g.rect[weight], sx);
 			else
-				gfx_draw_glyph_mode(dst, pos_x - g.rect.x * sx, pos_y - g.rect.y, &standalone, col, sx, bw,
+				gfx_draw_glyph_mode(dst, pos_x - g.rect[weight].x * sx, pos_y - g.rect[weight].y, &standalone, col, sx, bw,
 						pm == RENDER_BLEND_ALPHA ? GLYPH_BLEND_ALPHA : GLYPH_ALPHA_ONLY);
 
 			gfx_delete_texture(&standalone);
@@ -1772,7 +1774,7 @@ class Wave4PartsFontRegressionTests(unittest.TestCase):
                 "-Wl,--wrap=glBindBuffer",
                 "-Wl,--wrap=glBufferData",
                 "-Wl,--wrap=glBufferSubData",
-                "-l:libSDL2-2.0.so.0", "-l:libGLESv2.so.2", "-lz", "-lm",
+                *LINK_STUBS, "-l:libSDL2-2.0.so.0", "-l:libGLESv2.so.2", "-lz", "-lm",
                 "-o", str(exe),
             ]
             res_c = subprocess.run(cmd, capture_output=True, text=True)
@@ -1827,7 +1829,7 @@ class Wave4PartsFontRegressionTests(unittest.TestCase):
                 "-Wl,--wrap=glTexSubImage2D",
                 "-Wl,--wrap=glBufferData",
                 "-Wl,--wrap=glBufferSubData",
-                "-l:libSDL2-2.0.so.0", "-l:libGLESv2.so.2", "-lfreetype", "-lz", "-lm",
+                *LINK_STUBS, "-l:libSDL2-2.0.so.0", "-l:libGLESv2.so.2", "-lfreetype", "-lz", "-lm",
                 "-o", str(exe),
             ]
             res_c = subprocess.run(cmd, capture_output=True, text=True)

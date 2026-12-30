@@ -16,7 +16,6 @@ import {
 import {
   baseName,
   copyFileStreamAsync,
-  copyFileStreamSync,
   encodePathSegments,
   ensureDirSync,
   isDirectoryPath,
@@ -34,10 +33,9 @@ import {
 } from './FileUtil';
 import { canonicalCdnUrl, downloadFileToPath, httpGetText, HttpTextResponse } from './HttpUtil';
 import { GameStorageService } from './GameStorageService';
+import { ModOverlay } from './ModOverlay';
 
 const MOD_META_FILE: string = '.mod_version.json';
-const MOD_ADDED_FILE: string = '.mod_added_files.json';
-const VANILLA_BACKUP_DIR: string = '.vanilla_backup';
 const UNCENSORED_META_FILE: string = '.uncensored_patch.json';
 const R10_UID_FILE: string = 'AsraTest.ini';
 const R10_BOUND_FILE: string = 'AsraBound.ini';
@@ -180,6 +178,13 @@ function readSmallUidText(filePath: string): string | null {
   }
 }
 
+/** Text of a UID file, or null if there is none or it holds something else. */
+function readUidFile(gameDir: string, name: string, prefix: string): string | null {
+  const path: string = resolveCaseInsensitiveRootFile(gameDir, name);
+  const text: string | null = isFilePath(path) ? readSmallUidText(path) : null;
+  return text !== null && stripUtf8Bom(text).startsWith(prefix) ? text : null;
+}
+
 interface RawModRelease {
   fileId?: number;
   version?: string;
@@ -286,8 +291,7 @@ export class ModAndPatchService {
   }
 
   public canRestoreVanilla(gameDir: string): boolean {
-    return isDirectoryPath(joinPath(gameDir, VANILLA_BACKUP_DIR)) ||
-      isFilePath(joinPath(gameDir, MOD_ADDED_FILE));
+    return new ModOverlay(gameDir).canRestore();
   }
 
   public resolveOverlayBaseUrl(game: CatalogGame): string {
@@ -529,7 +533,7 @@ export class ModAndPatchService {
       onProgress({ message: '正在应用补丁文件…', completedBytes: 0, totalBytes: 0, percent: 92 });
       // Once live game-directory mutation starts, run non-cancellably through metadata
       // persistence so neither vanilla backups nor game assets can be left half-written.
-      await this.applyOverlayWithBackup(stagingDir, installed.dirPath);
+      await this.applyOverlay(stagingDir, installed.dirPath, !release.isPatch);
       storage.invalidateDirSizeCache(installed.dirPath);
 
       const meta: InstalledModInfo = {
@@ -628,7 +632,7 @@ export class ModAndPatchService {
       onProgress({ message: '正在备份原版文件并写入补丁…', completedBytes: 0, totalBytes: 0, percent: 90 });
       // Live overlay publication is non-cancellable through metadata persistence so
       // backups, game files, added-files list, and MOD metadata stay consistent.
-      await this.applyOverlayWithBackup(stagingDir, installed.dirPath);
+      await this.applyOverlay(stagingDir, installed.dirPath, true);
       storage.invalidateDirSizeCache(installed.dirPath);
 
       const label: string = pickedName.replace(/\.(tar\.gz|tar\.xz|zip|7z|rar|tar|tgz)$/i, '');
@@ -718,133 +722,27 @@ export class ModAndPatchService {
     return cur;
   }
 
-  private async applyOverlayWithBackup(
-    stagingDir: string,
-    gameDir: string
-  ): Promise<void> {
+  /** replace removes the installed MOD first; an incremental patch goes on top of it. */
+  private async applyOverlay(stagingDir: string, gameDir: string, replace: boolean): Promise<void> {
     const overlayRoot: string = this.unwrapOverlayRoot(stagingDir, gameDir);
-    const backupDir: string = joinPath(gameDir, VANILLA_BACKUP_DIR);
-    ensureDirSync(backupDir);
-
-    const addedList: string[] = this.readAddedFilesList(gameDir);
-    const addedSet: Set<string> = new Set<string>();
-    for (let i = 0; i < addedList.length; i++) {
-      addedSet.add(addedList[i]);
+    // The player's MOD account must survive an update of the MOD that brought the file.
+    const uid: string | null = readUidFile(gameDir, R10_UID_FILE, R10_UID_PREFIX);
+    const bound: string | null = readUidFile(gameDir, R10_BOUND_FILE, R10_BOUND_PREFIX);
+    if (replace) {
+      removeRecursiveSync(joinPath(gameDir, MOD_META_FILE));
     }
-
-    const walk = async (srcCur: string, relPrefix: string): Promise<void> => {
-      const entries: string[] = await fs.listFile(srcCur);
-      for (let i = 0; i < entries.length; i++) {
-        const name: string = entries[i];
-        if (shouldSkipImportedEntry(name)) {
-          continue;
-        }
-        const rel: string = relPrefix.length > 0 ? relPrefix + '/' + name : name;
-        const srcPath: string = joinPath(srcCur, name);
-        const dstPath: string = joinPath(gameDir, rel);
-        const st: fs.Stat = await fs.stat(srcPath);
-        if (st.isDirectory()) {
-          ensureDirSync(dstPath);
-          await walk(srcPath, rel);
-        } else if (st.isFile()) {
-          const backupPath: string = joinPath(backupDir, rel);
-          if (isFilePath(dstPath)) {
-            if (!isFilePath(backupPath) && !addedSet.has(rel)) {
-              await copyFileStreamAsync(dstPath, backupPath);
-            }
-          } else {
-            addedSet.add(rel);
-          }
-          await copyFileStreamAsync(srcPath, dstPath);
-        }
-      }
-    };
-    await walk(overlayRoot, '');
-
-    const outAdded: string[] = [];
-    addedSet.forEach((p: string) => {
-      outAdded.push(p);
-    });
-    writeTextFileSync(joinPath(gameDir, MOD_ADDED_FILE), JSON.stringify(outAdded));
-  }
-
-  private readAddedFilesList(gameDir: string): string[] {
-    const raw: string | null = readTextFileSync(joinPath(gameDir, MOD_ADDED_FILE));
-    if (raw === null || raw.length === 0) {
-      return [];
+    await new ModOverlay(gameDir).apply(overlayRoot, replace);
+    if (uid !== null && !isFilePath(resolveCaseInsensitiveRootFile(gameDir, R10_UID_FILE))) {
+      writeTextFileSync(joinPath(gameDir, R10_UID_FILE), uid);
     }
-    try {
-      return JSON.parse(raw) as string[];
-    } catch (_e) {
-      return [];
+    if (bound !== null && !isFilePath(resolveCaseInsensitiveRootFile(gameDir, R10_BOUND_FILE))) {
+      writeTextFileSync(joinPath(gameDir, R10_BOUND_FILE), bound);
     }
-  }
-
-  public restoreVanilla(gameDir: string): void {
-    const backupDir: string = joinPath(gameDir, VANILLA_BACKUP_DIR);
-    const addedFiles: string[] = this.readAddedFilesList(gameDir);
-    for (let i = 0; i < addedFiles.length; i++) {
-      const rel: string = addedFiles[i];
-      if (isSafeRelativePath(rel)) {
-        removeRecursiveSync(joinPath(gameDir, rel));
-      }
-    }
-    if (isDirectoryPath(backupDir)) {
-      const restoreWalk = (srcCur: string, relPrefix: string): void => {
-        const entries: string[] = fs.listFileSync(srcCur);
-        for (let i = 0; i < entries.length; i++) {
-          const name: string = entries[i];
-          const rel: string = relPrefix.length > 0 ? relPrefix + '/' + name : name;
-          const srcPath: string = joinPath(srcCur, name);
-          const dstPath: string = joinPath(gameDir, rel);
-          const st: fs.Stat = fs.statSync(srcPath);
-          if (st.isDirectory()) {
-            ensureDirSync(dstPath);
-            restoreWalk(srcPath, rel);
-          } else if (st.isFile()) {
-            copyFileStreamSync(srcPath, dstPath);
-          }
-        }
-      };
-      restoreWalk(backupDir, '');
-      removeRecursiveSync(backupDir);
-    }
-    removeRecursiveSync(joinPath(gameDir, MOD_ADDED_FILE));
-    removeRecursiveSync(joinPath(gameDir, MOD_META_FILE));
-    GameStorageService.getInstance().invalidateDirSizeCache(gameDir);
   }
 
   public async restoreVanillaAsync(gameDir: string): Promise<void> {
-    const backupDir: string = joinPath(gameDir, VANILLA_BACKUP_DIR);
-    const addedFiles: string[] = this.readAddedFilesList(gameDir);
-    for (let i = 0; i < addedFiles.length; i++) {
-      const rel: string = addedFiles[i];
-      if (isSafeRelativePath(rel)) {
-        await removeRecursiveAsync(joinPath(gameDir, rel));
-      }
-    }
-    if (isDirectoryPath(backupDir)) {
-      const restoreWalk = async (srcCur: string, relPrefix: string): Promise<void> => {
-        const entries: string[] = await fs.listFile(srcCur);
-        for (let i = 0; i < entries.length; i++) {
-          const name: string = entries[i];
-          const rel: string = relPrefix.length > 0 ? relPrefix + '/' + name : name;
-          const srcPath: string = joinPath(srcCur, name);
-          const dstPath: string = joinPath(gameDir, rel);
-          const st: fs.Stat = await fs.stat(srcPath);
-          if (st.isDirectory()) {
-            ensureDirSync(dstPath);
-            await restoreWalk(srcPath, rel);
-          } else if (st.isFile()) {
-            await copyFileStreamAsync(srcPath, dstPath);
-          }
-        }
-      };
-      await restoreWalk(backupDir, '');
-      await removeRecursiveAsync(backupDir);
-    }
-    await removeRecursiveAsync(joinPath(gameDir, MOD_ADDED_FILE));
-    await removeRecursiveAsync(joinPath(gameDir, MOD_META_FILE));
+    await new ModOverlay(gameDir).restore();
+    removeRecursiveSync(joinPath(gameDir, MOD_META_FILE));
     GameStorageService.getInstance().invalidateDirSizeCache(gameDir);
   }
 

@@ -45,6 +45,8 @@ import tempfile
 import unittest
 import zlib
 
+from native_harness import link_stubs
+
 ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = ROOT.parent
 X35_ROOT = REPO_ROOT / "xsystem35"
@@ -100,7 +102,7 @@ def run_c_binary(
             cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
         cmd += cflags
         cmd += [str(harness), *(str(p) for p in extra_srcs)]
-        cmd += ["-o", str(exe)]
+        cmd += [*link_stubs([*cflags, *ldflags]), "-o", str(exe)]
         cmd += ldflags
         res_c = subprocess.run(cmd, capture_output=True, text=True)
         if res_c.returncode != 0:
@@ -1085,6 +1087,9 @@ bool gfx_dirty_flag_unused = false;
 static NACTINFO g_nact;
 NACTINFO *nact = &g_nact;
 void modal_render_overlay(void) {{}}
+void gfx_servicePendingScreenshot(void) {{}}
+void gfx_desktop_on_pre_swap(void) {{}}
+void gfx_desktop_post_present_wait(void) {{}}
 bool ags_clipCopyRect(const SDL_Rect *sw, const SDL_Rect *dw, int *sx, int *sy, int *dx, int *dy, int *w, int *h) {{
     SDL_Rect sr = {{ *sx, *sy, *w, *h }};
     if (!SDL_GetRectIntersection(&sr, sw, &sr)) return false;

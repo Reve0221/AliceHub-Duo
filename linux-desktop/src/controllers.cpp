@@ -21,6 +21,7 @@
 #include <QLocale>
 #include <QNetworkReply>
 #include <QSaveFile>
+#include <QTemporaryDir>
 #include <QUrl>
 
 #ifndef ALICEHUB_GIT_COMMIT_STR
@@ -208,11 +209,20 @@ void SaveController::releaseGameLock()
 bool SaveController::run(int engine, const QString &name, const QString &op)
 {
     const int o = saveOp(op);
-    if (o < 0 || m_busy || m_allCgBusy) return false;
+    if (o < 0) return false;
     const QString root = Paths::dataRoot();
     const bool mutatesLiveSaves = (o == Core::SaveImport || o == Core::SaveRestore || o == Core::SaveSync);
+    return start(engine, name, op, mutatesLiveSaves, [root, engine, name, o] {
+        return Core::runSave(root, engine, name, Core::SaveOp(o));
+    });
+}
+
+bool SaveController::start(int engine, const QString &name, const QString &op, bool mutatesLiveSaves,
+                           const std::function<Core::SaveResult()> &job)
+{
+    if (m_busy || m_allCgBusy) return false;
     if (mutatesLiveSaves && m_launcher) {
-        const CoreGame g = Core::describe(root, engine, name);
+        const CoreGame g = Core::describe(Paths::dataRoot(), engine, name);
         if (!g.path.isEmpty()) {
             if (!m_launcher->acquireMutationLock(g.path)) {
                 m_status = tr("Close the running game first.");
@@ -224,9 +234,7 @@ bool SaveController::run(int engine, const QString &name, const QString &op)
         }
     }
     m_busy = true; m_status = tr("Working…"); emit changed();
-    runAsync(this, [root, engine, name, o] {
-        return Core::runSave(root, engine, name, Core::SaveOp(o));
-    }, [this, op](const Core::SaveResult &r) {
+    runAsync(this, job, [this, op](const Core::SaveResult &r) {
         releaseGameLock();
         m_busy = false;
         m_status = r.ok ? tr("Done: %1 copied, %2 converted, %3 conflicts").arg(r.copied).arg(r.converted).arg(r.conflicts)
@@ -335,14 +343,24 @@ static bool copyTree(const QString &src, const QString &dst)
 bool SaveController::importFiles(int engine, const QString &name, const QStringList &urls)
 {
     const QString root = Paths::dataRoot();
-    if (!Core::runSave(root, engine, name, Core::SavePrepare).ok) return false;
-    const QString import = managerDir(engine, name) + QStringLiteral("/Import");
-    QDir().mkpath(import);
-    for (const QString &u : urls) {
-        const QString p = localPath(u);
-        if (!copyTree(p, import + '/' + QFileInfo(p).fileName())) return false;
-    }
-    return run(engine, name, "import");
+    return start(engine, name, QStringLiteral("import"), true, [root, engine, name, urls] {
+        // Not the Import folder: it keeps its files, so that importing one save would also bring
+        // back every save imported earlier, over the progress made since.
+        QDir().mkpath(root + QStringLiteral("/.staging"));
+        const QTemporaryDir staged(root + QStringLiteral("/.staging/save-import-XXXXXX"));
+        bool ok = staged.isValid();
+        for (const QString &u : urls) {
+            const QString p = localPath(u);
+            ok = ok && copyTree(p, staged.filePath(QFileInfo(p).fileName()));
+        }
+        if (!ok) {
+            Core::SaveResult r;
+            r.error = tr("Cannot read the selected files");
+            return r;
+        }
+        const QStringList nested = QDir(staged.path()).entryList({QStringLiteral("SaveData*")}, QDir::Dirs);
+        return Core::importSaves(root, engine, name, nested.isEmpty() ? staged.path() : staged.filePath(nested.first()));
+    });
 }
 
 void SaveController::probeAllCgSaves(const QString &engine, const QString &name)

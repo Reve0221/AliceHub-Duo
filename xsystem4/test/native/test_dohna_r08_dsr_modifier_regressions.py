@@ -962,6 +962,13 @@ static uint32_t g_live_state_built_seq = 0;
 static bool g_initial_cfg_checked = true;
 static int g_font_scale_pct = 100;
 static int g_scrollbar_scale_pct = 100;
+static bool g_has_ui_scale_init = false;
+static int s_applied_font_scale_pct = 100;
+static int s_applied_scrollbar_scale_pct = 100;
+static int clamp_font_scale_pct(int v) { return v; }
+static void parts_set_modifier_font_scale(int v) { (void)v; }
+static void gfx_set_modifier_font_scale(int v) { (void)v; }
+static void parts_set_modifier_scrollbar_scale(int v) { (void)v; }
 static int g_live_lock_mask = 0;
 static int g_dohna_lock_mask = 0;
 static int g_evenicle_lock_mask = 0;

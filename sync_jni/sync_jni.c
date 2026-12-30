@@ -19,6 +19,9 @@ static bool jni_cancel_cb(void *ctx)
     return h ? atomic_load(&h->cancelled) : false;
 }
 
+/* JNI's *UTF functions speak Modified UTF-8. Servers, passwords and file names use
+   standard UTF-8 (which encodes characters beyond the BMP differently), and text sent
+   by a server may not be valid UTF-8 at all, so convert through UTF-16 instead. */
 static void copy_jstring(JNIEnv *env, jstring jstr, char *dst, size_t dst_cap)
 {
     if (!dst || dst_cap == 0)
@@ -26,11 +29,79 @@ static void copy_jstring(JNIEnv *env, jstring jstr, char *dst, size_t dst_cap)
     dst[0] = '\0';
     if (!jstr)
         return;
-    const char *utf = (*env)->GetStringUTFChars(env, jstr, NULL);
-    if (!utf)
+    const jchar *src = (*env)->GetStringChars(env, jstr, NULL);
+    if (!src)
         return;
-    snprintf(dst, dst_cap, "%s", utf);
-    (*env)->ReleaseStringUTFChars(env, jstr, utf);
+    jsize len = (*env)->GetStringLength(env, jstr);
+    size_t pos = 0;
+    for (jsize i = 0; i < len && src[i]; ++i) {
+        uint32_t cp = src[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len && src[i + 1] >= 0xDC00 && src[i + 1] <= 0xDFFF)
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (src[++i] - 0xDC00u);
+        else if (cp >= 0xD800 && cp <= 0xDFFF)
+            cp = 0xFFFD;
+        unsigned char enc[4];
+        size_t n;
+        if (cp < 0x80) {
+            enc[0] = (unsigned char)cp;
+            n = 1;
+        } else if (cp < 0x800) {
+            enc[0] = (unsigned char)(0xC0 | (cp >> 6));
+            enc[1] = (unsigned char)(0x80 | (cp & 0x3F));
+            n = 2;
+        } else if (cp < 0x10000) {
+            enc[0] = (unsigned char)(0xE0 | (cp >> 12));
+            enc[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+            enc[2] = (unsigned char)(0x80 | (cp & 0x3F));
+            n = 3;
+        } else {
+            enc[0] = (unsigned char)(0xF0 | (cp >> 18));
+            enc[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
+            enc[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+            enc[3] = (unsigned char)(0x80 | (cp & 0x3F));
+            n = 4;
+        }
+        if (n >= dst_cap - pos)
+            break;
+        memcpy(dst + pos, enc, n);
+        pos += n;
+    }
+    dst[pos] = '\0';
+    (*env)->ReleaseStringChars(env, jstr, src);
+}
+
+/* Like NewStringUTF() for standard UTF-8; malformed bytes become U+FFFD. */
+static jstring new_jstring(JNIEnv *env, const char *text)
+{
+    size_t len = strlen(text);
+    jchar *out = malloc((len + 1) * sizeof(*out));
+    if (!out)
+        return NULL;
+    const unsigned char *s = (const unsigned char *)text;
+    jsize n = 0;
+    for (size_t i = 0; i < len;) {
+        static const uint32_t min_cp[] = {0, 0, 0x80, 0x800, 0x10000};
+        unsigned char lead = s[i];
+        size_t size = lead < 0x80 ? 1 : (lead >> 5) == 0x6 ? 2 : (lead >> 4) == 0xE ? 3 : (lead >> 3) == 0x1E ? 4 : 0;
+        uint32_t cp = size == 1 ? lead : size ? lead & (0x7Fu >> size) : 0;
+        size_t used = 1;
+        while (used < size && (s[i + used] & 0xC0) == 0x80) /* The final NUL ends a cut-off sequence. */
+            cp = cp << 6 | (s[i + used++] & 0x3F);
+        if (!size || used < size || cp < min_cp[size] || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            cp = 0xFFFD;
+            used = 1;
+        }
+        if (cp >= 0x10000) {
+            out[n++] = (jchar)(0xD800 + ((cp - 0x10000) >> 10));
+            out[n++] = (jchar)(0xDC00 + ((cp - 0x10000) & 0x3FF));
+        } else {
+            out[n++] = (jchar)cp;
+        }
+        i += used;
+    }
+    jstring result = (*env)->NewString(env, out, n);
+    free(out);
+    return result;
 }
 
 static void set_out_string(JNIEnv *env, jobjectArray arr, jsize index, const char *text)
@@ -39,7 +110,7 @@ static void set_out_string(JNIEnv *env, jobjectArray arr, jsize index, const cha
         return;
     if ((*env)->GetArrayLength(env, arr) <= index)
         return;
-    jstring js = (*env)->NewStringUTF(env, text);
+    jstring js = new_jstring(env, text);
     if (js) {
         (*env)->SetObjectArrayElement(env, arr, index, js);
         (*env)->DeleteLocalRef(env, js);
@@ -97,7 +168,16 @@ Java_io_github_kichikuou_xsystem4_NativeSyncClient_nativeNormalizeUrl(
     copy_jstring(env, raw_url, raw, sizeof(raw));
     if (!alice_sync_normalize_url((AliceSyncProtocol)protocol, raw, norm, sizeof(norm)))
         return NULL;
-    return (*env)->NewStringUTF(env, norm);
+    return new_jstring(env, norm);
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_kichikuou_xsystem4_NativeSyncClient_nativeSetKnownHostsFile(JNIEnv *env, jclass clazz, jstring path)
+{
+    (void)clazz;
+    char file[4096];
+    copy_jstring(env, path, file, sizeof(file));
+    alice_sync_set_known_hosts_file(file);
 }
 
 JNIEXPORT jstring JNICALL
@@ -123,7 +203,7 @@ Java_io_github_kichikuou_xsystem4_NativeSyncClient_nativeTestConnection(
         return NULL;
     char formatted[ALICE_SYNC_ERR_SIZE + 32];
     snprintf(formatted, sizeof(formatted), "%d:%s", (int)rc, err[0] ? err : "Connection failed");
-    return (*env)->NewStringUTF(env, formatted);
+    return new_jstring(env, formatted);
 }
 
 JNIEXPORT jlong JNICALL
@@ -208,7 +288,7 @@ Java_io_github_kichikuou_xsystem4_NativeSyncClient_nativeEnsureDir(
         return NULL;
     char formatted[ALICE_SYNC_ERR_SIZE + 32];
     snprintf(formatted, sizeof(formatted), "%d:%s", (int)rc, err[0] ? err : "Failed to create remote directory");
-    return (*env)->NewStringUTF(env, formatted);
+    return new_jstring(env, formatted);
 }
 
 JNIEXPORT jobjectArray JNICALL
@@ -391,5 +471,5 @@ Java_io_github_kichikuou_xsystem4_NativeSyncClient_nativeDelete(
         return NULL;
     char formatted[ALICE_SYNC_ERR_SIZE + 32];
     snprintf(formatted, sizeof(formatted), "%d:%s", (int)rc, err[0] ? err : "Failed to delete remote file");
-    return (*env)->NewStringUTF(env, formatted);
+    return new_jstring(env, formatted);
 }

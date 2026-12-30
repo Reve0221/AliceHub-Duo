@@ -869,7 +869,9 @@ int main(void) {
         self.assertIn('"信息窗口视觉效果连动"', act_src)
 
         save_src = (ROOT / "src/parts/save.c").read_text(encoding="utf-8")
-        self.assertIn("#define CURRENT_SAVE_VERSION 36", save_src)
+        # Effect links came with version 36; every later version must keep them.
+        version = re.search(r"^#define CURRENT_SAVE_VERSION (\d+)$", save_src, re.MULTILINE).group(1)
+        self.assertGreaterEqual(int(version), 36)
 
         funcs = ""
         for path, names in [
@@ -909,8 +911,9 @@ int main(void) {
 #include "parts.h"
 #include "parts/parts_internal.h"
 #include "hll/iarray.h"
-#define CURRENT_SAVE_VERSION 36
-#define MIN_SINGLE_PART_SAVE_VERSION 32
+"""
+            + f"#define CURRENT_SAVE_VERSION {version}\n"
+            + r"""#define MIN_SINGLE_PART_SAVE_VERSION 32
 #define PARTS_SAVED_FONTS (PARTS_NR_STATES + 1)
 struct numeral_font_map { int source, target; };
 bool parts_v2 = true, parts_multi_controller = false;
@@ -1040,7 +1043,8 @@ static void load_message_window(struct iarray_reader *r, struct parts *p, int v,
     (void)p; (void)v; (void)f; (void)iarray_read(r);
 }
 static void save_parts_motion(struct iarray_writer *w, struct parts_motion *m) { (void)w; (void)m; abort(); }
-static struct parts_motion *load_parts_motion(struct iarray_reader *r) { (void)r; abort(); }
+struct parts_state *parts_display_state(struct parts *p) { return &p->states[p->state]; }
+static struct parts_motion *load_parts_motion(struct iarray_reader *r, int version) { (void)r; (void)version; abort(); }
 """
             + funcs
             + r"""
@@ -1050,7 +1054,7 @@ int main(void) {
     src->message_window_effect_link = true;
     struct page *buf = NULL;
     assert(PE_SaveParts(1, &buf));
-    assert(buf->values[5].i == 36);
+    assert(buf->values[5].i == CURRENT_SAVE_VERSION);
     assert(PE_LoadParts(2, &buf));
     assert(parts_get(2)->message_window_effect_link == true);
 

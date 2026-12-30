@@ -36,6 +36,9 @@ enum SaveOp { SavePrepare, SaveImport, SaveExport, SaveExportPc, SaveBackup, Sav
 struct SaveResult { bool ok = false; unsigned copied = 0, converted = 0, conflicts = 0; QString error; };
 SaveResult runSave(const QString &root, int engine, const QString &name, SaveOp op,
                    const std::atomic_bool *cancelled = nullptr);
+/** Merges the files of a folder into the saves, after a backup. */
+SaveResult importSaves(const QString &root, int engine, const QString &name, const QString &sourceDir,
+                       const std::atomic_bool *cancelled = nullptr);
 QString saveManagerDir(const QString &root, int engine, const QString &name);
 QStringList listBackups(const QString &root, int engine, const QString &name);
 bool deleteBackup(const QString &root, int engine, const QString &name, const QString &backupName,

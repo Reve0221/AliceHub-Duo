@@ -3114,13 +3114,16 @@ async function handleWebDavSyncSlot(slot) {
     const res = await syncSaveFilesWithWebDav({
       settings,
       gameName: slot.gameId || slot.saveKey,
+      saveKey: slot.saveKey,
       localFiles,
       onWriteLocal: async (relPath, bytes, ts) => {
         await writeSaveSlotFile(slot.saveKey, relPath, bytes, ts);
       },
     });
     await refreshSaves();
-    showToast(t('webdav.syncDone', res), { duration: 4200 });
+    const done = t('webdav.syncDone', res);
+    if (res.conflicts > 0) showToast(`${done} ${t('webdav.syncConflicts', res)}`, { duration: 9000 });
+    else showToast(done, { duration: 4200 });
   } catch (err) {
     showToast(t('webdav.syncFailed', { reason: err?.message || String(err) }), { duration: 4800 });
   }

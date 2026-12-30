@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from native_harness import LINK_STUBS
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 XSYS35_ROOT = REPO_ROOT / "xsystem35"
 XSYS35_SRC = XSYS35_ROOT / "src"
@@ -96,7 +98,7 @@ def _compile_and_run_c(
             cmd.append(f"-I{inc}")
         cmd += (extra_cflags or [])
         cmd += [str(harness)] + [str(s) for s in sources]
-        cmd += ["-o", str(binary)] + (extra_ldflags or []) + ["-lm"]
+        cmd += [*LINK_STUBS, "-o", str(binary)] + (extra_ldflags or []) + ["-lm"]
         comp = subprocess.run(cmd, capture_output=True, text=True)
         if comp.returncode != 0:
             raise AssertionError(f"C compile failed:\nCMD: {' '.join(cmd)}\nSTDERR:\n{comp.stderr}")

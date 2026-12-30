@@ -107,6 +107,10 @@ android {
     }
     testOptions {
         unitTests.includeAndroidResources = true
+        unitTests.all {
+            // The CI log is all there is to go by when a test fails there.
+            testLogging { exceptionFormat 'full' }
+        }
     }
     lint {
         abortOnError false

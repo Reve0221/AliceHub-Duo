@@ -602,7 +602,10 @@ int main(void) {
         self.assertIn("!defined(__ANDROID__) && !defined(ALICEHUB_IOS) && !defined(__SWITCH__)", s3_cmake)
 
         savedata_c = (XSYS35 / "src" / "savedata.c").read_text(encoding="utf-8")
-        self.assertIn("if (backed_up && bak)\n\t\tremove(bak);", savedata_c)
+        # A backup that this write did not make must survive the cleanup of other spellings.
+        finalize = savedata_c.split("static void save_finalize_write(int no, bool backed_up) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (!backed_up) {", finalize)
+        self.assertIn("fc_remove_case_variants(canonical, true, backup_path);", finalize)
         self.assertIn('snprintf(bak, n, "%s.bak", canonical);\n\t\tremove(bak);', savedata_c)
 
         ios_app = (ROOT / "ios/App/AliceHubApp.swift").read_text(encoding="utf-8")

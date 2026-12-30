@@ -134,6 +134,8 @@ bool cg_get_metrics_internal(uint8_t *buf, size_t buf_size, struct cg_metrics *d
 {
 	if (!dst)
 		return false;
+	// Some getters return without touching dst on malformed data.
+	memset(dst, 0, sizeof(*dst));
 	switch (cg_check_format_sized(buf, buf_size)) {
 	case ALCG_QNT:
 		if (!qnt_get_metrics_sized(buf, buf_size, dst))

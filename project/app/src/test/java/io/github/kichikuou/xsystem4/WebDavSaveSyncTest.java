@@ -274,6 +274,13 @@ public class WebDavSaveSyncTest {
             if (f.getName().contains(".conflict-")) conflictCount2++;
         }
         assertEquals(1, conflictCount2);
+
+        // Playing on without resolving it must not store the same remote save again and again
+        writeBytes(slot1, "local-branch-v4".getBytes(StandardCharsets.UTF_8));
+        assertEquals(1, WebDavSaveSync.INSTANCE.syncGame(context, gameDir, WebDavSaveSync.Mode.TWO_WAY, cfg).getConflicts());
+        File[] copies = saveDataDir.listFiles((d, name) -> name.contains(".conflict-"));
+        assertEquals(1, copies.length);
+        assertArrayEquals(remoteV3, Files.readAllBytes(copies[0].toPath()));
     }
 
     @Test

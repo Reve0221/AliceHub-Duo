@@ -349,7 +349,7 @@ int main(int argc, char **argv) {
         self.assertIn("void gfx_invalidateStaging(void)", gfx_draw_c)
 
         s39ain_c = (REPO_ROOT / "xsystem35/src/s39ain.c").read_text(encoding="utf-8")
-        self.assertIn("if (len < 20)", s39ain_c)
+        self.assertIn("if (len < 20 ||", s39ain_c)
         self.assertIn("memset(buf + len, 0, 4);", s39ain_c)
 
         acx_loader_c = (XSYS4_ROOT / "src/hll/ACXLoader.c").read_text(encoding="utf-8")
@@ -369,7 +369,7 @@ int main(int argc, char **argv) {
 
     def test_hub_ios_and_android_invariants(self):
         app_c = (HUB_DIR / "app.c").read_text(encoding="utf-8")
-        self.assertIn("if (hub_online_worker_busy())", app_c)
+        self.assertIn("if (hub_online_worker_busy() || hub_webdav_worker_busy())", app_c)
         self.assertIn("hub_lifecycle_notify_exit();", app_c)
 
         update_c = (HUB_DIR / "update_screen.c").read_text(encoding="utf-8")
@@ -403,7 +403,8 @@ int main(int argc, char **argv) {
         kt_root = REPO_ROOT / "project/app/src/main/java/io/github/kichikuou/xsystem4"
         self.assertIn("CachedFileValue", (kt_root / "AppSettings.kt").read_text(encoding="utf-8"))
         self.assertIn("isPatchDowngrade", (kt_root / "ModManagerActivity.kt").read_text(encoding="utf-8"))
-        self.assertIn("catch (_: ActivityNotFoundException)", (kt_root / "ModManagerActivity.kt").read_text(encoding="utf-8"))
+        self.assertIn("FolderPickerLauncher.", (kt_root / "ModManagerActivity.kt").read_text(encoding="utf-8"))
+        self.assertIn("catch (_: ActivityNotFoundException)", (kt_root / "FolderPickerLauncher.kt").read_text(encoding="utf-8"))
         self.assertIn("registerActivityLifecycleCallbacks", (kt_root / "AppUpdater.kt").read_text(encoding="utf-8"))
         self.assertIn("pendingInstallApk = targetApk", (kt_root / "AppUpdater.kt").read_text(encoding="utf-8"))
         self.assertIn("scanningCacheForClear", (kt_root / "SettingsActivity.kt").read_text(encoding="utf-8"))

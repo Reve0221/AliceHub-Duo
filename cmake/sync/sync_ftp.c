@@ -1198,25 +1198,19 @@ static AliceSyncResult ftp_rename_file(AliceSyncSession *sess,
     }
 
     char cmd[1024], reply[512];
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        snprintf(cmd, sizeof(cmd), "RNFR %s", oldp);
-        int c1 = ftp_cmd(impl, cmd, reply, sizeof(reply), cancel_fn, cancel_ctx);
-        if (c1 != 350) {
-            alice_sync_set_err(err, err_cap, "FTP RNFR failed (%d): %s", c1, reply);
-            return ALICE_SYNC_ERR_IO;
-        }
-        snprintf(cmd, sizeof(cmd), "RNTO %s", newp);
-        int c2 = ftp_cmd(impl, cmd, reply, sizeof(reply), cancel_fn, cancel_ctx);
-        if (c2 == 250)
-            return ALICE_SYNC_OK;
-        if (attempt == 0) {
-            snprintf(cmd, sizeof(cmd), "DELE %s", newp);
-            (void)ftp_cmd(impl, cmd, reply, sizeof(reply), cancel_fn, cancel_ctx);
-        } else {
-            alice_sync_set_err(err, err_cap, "FTP RNTO failed (%d): %s", c2, reply);
-        }
+    snprintf(cmd, sizeof(cmd), "RNFR %s", oldp);
+    int code = ftp_cmd(impl, cmd, reply, sizeof(reply), cancel_fn, cancel_ctx);
+    if (code != 350) {
+        alice_sync_set_err(err, err_cap, "FTP RNFR failed (%d): %s", code, reply);
+        return ALICE_SYNC_ERR_IO;
     }
-    return ALICE_SYNC_ERR_IO;
+    snprintf(cmd, sizeof(cmd), "RNTO %s", newp);
+    code = ftp_cmd(impl, cmd, reply, sizeof(reply), cancel_fn, cancel_ctx);
+    if (code != 250) {
+        alice_sync_set_err(err, err_cap, "FTP RNTO failed (%d): %s", code, reply);
+        return ALICE_SYNC_ERR_IO;
+    }
+    return ALICE_SYNC_OK;
 }
 
 static AliceSyncResult ftp_delete_file(AliceSyncSession *sess,

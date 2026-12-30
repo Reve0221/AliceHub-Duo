@@ -140,7 +140,8 @@ static bool aar_load_file(struct archive_data *data)
 			WARNING("symlink loop: %s", ar->files[data->no].name);
 			return false;
 		}
-		e = ht_get_ignorecase(ar->ht, e->link_target, NULL);
+		// AAR v0 entries have no link target field.
+		e = e->link_target ? ht_get_ignorecase(ar->ht, e->link_target, NULL) : NULL;
 		if (!e) {
 			WARNING("orphaned symlink: %s", ar->files[data->no].name);
 			return false;
