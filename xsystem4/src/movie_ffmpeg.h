@@ -8,7 +8,7 @@
 struct ff_movie;
 struct sact_sprite;
 
-// ASF playback only. The public movie API owns registration and skip state.
+// FFmpeg movie playback (ASF, WebM/Matroska). The public movie API owns registration and skip state.
 struct ff_movie *ff_movie_load(const char *path);
 void ff_movie_free(struct ff_movie *mc);
 void ff_movie_play(struct ff_movie *mc, int volume);
@@ -19,6 +19,7 @@ int ff_movie_get_position(struct ff_movie *mc);
 int ff_movie_get_width(struct ff_movie *mc);
 int ff_movie_get_height(struct ff_movie *mc);
 void ff_movie_set_volume(struct ff_movie *mc, int volume);
+void ff_movie_set_crop(struct ff_movie *mc, int left, int right, int top, int bottom);
 void ff_movie_resume(struct ff_movie *mc, uint32_t delta, uint32_t now);
 
 #endif

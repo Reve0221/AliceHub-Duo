@@ -108,8 +108,9 @@ ExternalProject_Add(
 
 set(TARGET_CC "${CMAKE_ANDROID_NDK_TOOLCHAIN_UNIFIED}/bin/clang -target ${CMAKE_C_COMPILER_TARGET}")
 
-# MangaGamer's Rance VI opening is ASF with VC-1 video and WMA Pro audio.
-# Build just the local-file playback components, alongside PL_MPEG and APEG.
+# MangaGamer's Rance VI opening is ASF (VC-1 + WMA Pro) and Beat Blades Haruka
+# ENG's .alm movies are WebM/Matroska (VP8 + Vorbis). Build just the local-file
+# playback components, alongside PL_MPEG and APEG.
 ExternalProject_Add(
   ffmpeg
   URL https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz
@@ -123,8 +124,9 @@ ExternalProject_Add(
     --disable-programs --disable-doc --disable-debug
     --disable-avdevice --disable-avfilter --disable-swresample --disable-postproc
     --enable-static --disable-shared --enable-pic --enable-small
-    --enable-protocol=file --enable-demuxer=asf --enable-parser=vc1
-    --enable-decoder=vc1,wmv3,wmv2,wmapro,wmav2
+    --enable-protocol=file --enable-demuxer=asf,matroska
+    --enable-parser=vc1,vp8,vp9,vorbis,opus
+    --enable-decoder=vc1,wmv3,wmv2,wmapro,wmav2,vp8,vp9,vorbis,opus
   BUILD_COMMAND make -j4
   INSTALL_COMMAND make install
 )

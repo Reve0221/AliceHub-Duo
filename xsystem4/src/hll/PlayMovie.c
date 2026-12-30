@@ -162,6 +162,11 @@ static void *PlayMovieNew_ResolveSetVolume(const struct ain_hll_function *f)
 	return PlayMovie_SetVolume;
 }
 
+static void PlayMovie_SetCrop(int left, int right, int top, int bottom)
+{
+	movie_set_crop(mc, left, right, top, bottom);
+}
+
 static void PlayMovie_Release(void)
 {
 	if (mc)
@@ -177,6 +182,7 @@ HLL_LIBRARY(PlayMovie,
 	    HLL_EXPORT(Stop, PlayMovie_Stop),
 	    HLL_EXPORT(IsPlay, PlayMovie_IsPlay),
 	    HLL_EXPORT(SetVolume, PlayMovie_SetVolume),
+	    HLL_EXPORT(SetCrop, PlayMovie_SetCrop),
 	    HLL_EXPORT(Release, PlayMovie_Release)
 	);
 
@@ -188,5 +194,6 @@ HLL_LIBRARY(PlayMovieNew,
 	    HLL_EXPORT(Stop, PlayMovie_Stop),
 	    HLL_EXPORT(IsPlay, PlayMovie_IsPlay),
 	    HLL_OVERLOAD(SetVolume, PlayMovieNew_ResolveSetVolume),
+	    HLL_EXPORT(SetCrop, PlayMovie_SetCrop),
 	    HLL_EXPORT(Release, PlayMovie_Release)
 	);

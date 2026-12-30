@@ -208,6 +208,7 @@ int main(int argc, char **argv) {
 struct movie_context {
     char filename[128];
     int volume;
+    int crop_left, crop_right, crop_top, crop_bottom;
     bool playing;
     bool ended;
 };
@@ -215,6 +216,7 @@ struct movie_context {
 static int mock_free_count = 0;
 static int mock_set_volume_calls = 0;
 static int mock_last_volume = -1;
+static int mock_set_crop_calls = 0;
 static struct movie_context *mock_active = NULL;
 
 struct movie_context *movie_load(const char *filename) {
@@ -255,6 +257,15 @@ bool movie_set_volume(struct movie_context *mc, int volume) {
     return true;
 }
 
+void movie_set_crop(struct movie_context *mc, int left, int right, int top, int bottom) {
+    mock_set_crop_calls++;
+    if (!mc) return;
+    mc->crop_left = left;
+    mc->crop_right = right;
+    mc->crop_top = top;
+    mc->crop_bottom = bottom;
+}
+
 extern struct static_library lib_PlayMovie;
 
 static void *find_export(const char *name) {
@@ -271,19 +282,25 @@ int main(void) {
     int (*fn_play)(void) = find_export("Play");
     int (*fn_is_play)(void) = find_export("IsPlay");
     bool (*fn_set_volume)(int) = find_export("SetVolume");
+    void (*fn_set_crop)(int, int, int, int) = find_export("SetCrop");
     void (*fn_stop)(void) = find_export("Stop");
     void (*fn_release)(void) = find_export("Release");
     void (*fn_fini)(void) = find_export("_ModuleFini");
-    assert(fn_init && fn_load && fn_play && fn_is_play && fn_set_volume && fn_stop && fn_release && fn_fini);
+    assert(fn_init && fn_load && fn_play && fn_is_play && fn_set_volume && fn_set_crop && fn_stop && fn_release && fn_fini);
 
     assert(fn_init() == 1);
-    // Calling SetVolume before Load returns false safely.
+    // Calling SetVolume / SetCrop before Load is safe.
     assert(fn_set_volume(40) == false);
     assert(mock_set_volume_calls == 1 && mock_last_volume == 40);
+    fn_set_crop(0, 0, 100, 100);
+    assert(mock_set_crop_calls == 1);
 
     struct string *s = make_string("movie\\Opening.alm", strlen("movie\\Opening.alm"));
     assert(fn_load(s) == 1);
     assert(mock_active && !strcmp(mock_active->filename, "movie\\Opening.alm"));
+    fn_set_crop(0, 0, 100, 100);
+    assert(mock_active->crop_left == 0 && mock_active->crop_right == 0 &&
+           mock_active->crop_top == 100 && mock_active->crop_bottom == 100);
     assert(fn_play() == 1);
     assert(fn_is_play() == 1);
 
@@ -792,12 +809,14 @@ int main(int argc, char **argv) {{
 struct movie_context {
     char filename[128];
     int volume;
+    int crop_left, crop_right, crop_top, crop_bottom;
     bool playing;
     bool ended;
 };
 
 static int mock_free_count = 0;
 static int mock_last_volume = -1;
+static int mock_set_crop_calls = 0;
 static struct movie_context *mock_active = NULL;
 
 struct movie_context *movie_load(const char *filename) {
@@ -835,6 +854,15 @@ bool movie_set_volume(struct movie_context *mc, int volume) {
     if (!mc) return false;
     mc->volume = volume;
     return true;
+}
+
+void movie_set_crop(struct movie_context *mc, int left, int right, int top, int bottom) {
+    mock_set_crop_calls++;
+    if (!mc) return;
+    mc->crop_left = left;
+    mc->crop_right = right;
+    mc->crop_top = top;
+    mc->crop_bottom = bottom;
 }
 
 extern struct static_library lib_PlayMovieNew;
@@ -879,14 +907,19 @@ int main(void) {
     int (*is_play)(void) = resolve_sig("IsPlay", 0, AIN_VOID, AIN_VOID);
     bool (*set_vol_i)(int) = resolve_sig("SetVolume", 1, AIN_INT, AIN_VOID);
     bool (*set_vol_f)(float) = resolve_sig("SetVolume", 1, AIN_FLOAT, AIN_VOID);
+    void (*set_crop)(int, int, int, int) = resolve_sig("SetCrop", 4, AIN_INT, AIN_INT);
     void (*stop)(void) = resolve_sig("Stop", 0, AIN_VOID, AIN_VOID);
     void (*release)(void) = resolve_sig("Release", 0, AIN_VOID, AIN_VOID);
     void (*fini)(void) = resolve_sig("_ModuleFini", 0, AIN_VOID, AIN_VOID);
-    assert(load1 && load2 && load_is && play0 && play1 && is_play && set_vol_i && set_vol_f && stop && release && fini);
+    assert(load1 && load2 && load_is && play0 && play1 && is_play && set_vol_i && set_vol_f && set_crop && stop && release && fini);
 
     struct string *s = make_string("movie\\Opening.alm", strlen("movie\\Opening.alm"));
     assert(load1(s) == 1);
     assert(mock_active && !strcmp(mock_active->filename, "movie\\Opening.alm"));
+    set_crop(0, 0, 100, 100);
+    assert(mock_set_crop_calls == 1 &&
+           mock_active->crop_left == 0 && mock_active->crop_right == 0 &&
+           mock_active->crop_top == 100 && mock_active->crop_bottom == 100);
     assert(play0() == 1 && is_play() == 1);
     assert(set_vol_i(60) == true && mock_active->volume == 60);
     assert(set_vol_f(0.45f) == true && mock_active->volume == 45);

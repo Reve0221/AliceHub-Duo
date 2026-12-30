@@ -783,10 +783,84 @@ int main(void) {
     assert(mc->sws_ctx != NULL);
     assert(gfx_update_pixels_calls == 3);
 
+    // 5. SetCrop edge inset margins on YUV420P (even + odd + invalid fallback) and RGB24 sws_scale!
+    // Reset frame back to limited-range YUV420P with distinct row markers so we verify exact pointers.
+    for (int row = 0; row < 32; row++)
+        memset(y_buf + row * 80, (uint8_t)(row + 1), 64);
+    for (int row = 0; row < 16; row++) {
+        memset(u_buf + row * 48, (uint8_t)(row + 101), 32);
+        memset(v_buf + row * 48, (uint8_t)(row + 201), 32);
+    }
+    mc->video.frame->format = AV_PIX_FMT_YUV420P;
+    mc->video.frame->color_range = AVCOL_RANGE_MPEG;
+    mc->video.frame->data[0] = y_buf; mc->video.frame->linesize[0] = 80;
+    mc->video.frame->data[1] = u_buf; mc->video.frame->linesize[1] = 48;
+    mc->video.frame->data[2] = v_buf; mc->video.frame->linesize[2] = 48;
+
+    // 5a. Haruka Opening.alm style vertical inset crop: top=6, bottom=6 -> Y=64x20, C=32x10
+    ff_movie_set_crop(mc, 0, 0, 6, 6);
+    nr_uploads = 0;
+    mc->has_pending_video_frame = true;
+    assert(ff_movie_draw(mc, NULL));
+    assert(nr_uploads == 3);
+    assert(seen_uploads[0].w == 64 && seen_uploads[0].h == 20 && seen_uploads[0].data == y_buf + 6 * 80);
+    assert(seen_uploads[1].w == 32 && seen_uploads[1].h == 10 && seen_uploads[1].data == u_buf + 3 * 48);
+    assert(seen_uploads[2].w == 32 && seen_uploads[2].h == 10 && seen_uploads[2].data == v_buf + 3 * 48);
+
+    // 5b. Odd inset margins (left=3, right=5, top=7, bottom=9) align x0=2, y0=6 -> Y=57x17, C=29x9
+    ff_movie_set_crop(mc, 3, 5, 7, 9);
+    nr_uploads = 0;
+    mc->has_pending_video_frame = true;
+    assert(ff_movie_draw(mc, NULL));
+    assert(nr_uploads == 3);
+    assert(seen_uploads[0].w == 57 && seen_uploads[0].h == 17 && seen_uploads[0].data == y_buf + 6 * 80 + 2);
+    assert(seen_uploads[1].w == 29 && seen_uploads[1].h == 9  && seen_uploads[1].data == u_buf + 3 * 48 + 1);
+    assert(seen_uploads[2].w == 29 && seen_uploads[2].h == 9  && seen_uploads[2].data == v_buf + 3 * 48 + 1);
+
+    // 5c. Invalid / overflowing inset margins fall back cleanly to full 64x32 frame.
+    const int bad_crops[][4] = {
+        {-1, 0, 0, 0},
+        {32, 32, 0, 0},
+        {0, 0, 16, 16},
+        {0x7fffffff, 1, 0, 0},
+    };
+    for (int i = 0; i < 4; i++) {
+        ff_movie_set_crop(mc, bad_crops[i][0], bad_crops[i][1], bad_crops[i][2], bad_crops[i][3]);
+        nr_uploads = 0;
+        mc->has_pending_video_frame = true;
+        assert(ff_movie_draw(mc, NULL));
+        assert(nr_uploads == 3);
+        assert(seen_uploads[0].w == 64 && seen_uploads[0].h == 32 && seen_uploads[0].data == y_buf);
+    }
+
+    // 5d. sws_scale RGB24 fallback with crop trims letterbox bars and renders inner color!
+    // Outer letterbox rows/cols are pure red (255,0,0), inner cropped box [4..60, 6..26] is pure green (0,255,0).
+    for (int row = 0; row < 32; row++) {
+        for (int col = 0; col < 64; col++) {
+            uint8_t *px = rgb_buf + (row * 64 + col) * 3;
+            bool inside = (col >= 4 && col < 60 && row >= 6 && row < 26);
+            px[0] = inside ? 0 : 255;
+            px[1] = inside ? 255 : 0;
+            px[2] = 0;
+        }
+    }
+    mc->video.frame->format = AV_PIX_FMT_RGB24;
+    mc->video.frame->color_range = AVCOL_RANGE_UNSPECIFIED;
+    mc->video.frame->data[0] = rgb_buf; mc->video.frame->linesize[0] = 64 * 3;
+    mc->video.frame->data[1] = NULL;    mc->video.frame->linesize[1] = 0;
+    mc->video.frame->data[2] = NULL;    mc->video.frame->linesize[2] = 0;
+    ff_movie_set_crop(mc, 4, 4, 6, 6);
+    mc->has_pending_video_frame = true;
+    assert(ff_movie_draw(mc, NULL));
+    assert(mc->sws_src_w == 56 && mc->sws_src_h == 20);
+    assert(last_sws_pixels != NULL);
+    // Top-left pixel of rendered RGBA texture must be green (cropped inner), not red (trimmed border).
+    assert(last_sws_pixels[0] < 16 && last_sws_pixels[1] > 240 && last_sws_pixels[2] < 16);
+
     // Prevent av_frame_free from freeing stack buffers
     mc->video.frame->data[0] = mc->video.frame->data[1] = mc->video.frame->data[2] = NULL;
 
-    // 5. The last movie releases the shader and all three YUV textures.
+    // 6. The last movie releases the shader and all three YUV textures.
     ff_movie_free(mc);
     assert(deleted_tex_count == 3);
     assert(deleted_prog_count == 1);
@@ -867,15 +941,68 @@ int main(void) {
     PlayMovie_Release();
     free_string(s);
 
-    // A genuine MPEG program stream should still reach PL_MPEG after the header check.
+    // A genuine MPEG program stream should still reach PL_MPEG after the header check,
+    // and SetCrop should upload cropped Y/Cb/Cr dimensions on PL_MPEG too.
     s = make_string("original.mpg", strlen("original.mpg"));
     assert(PlayMovie_Load(s) && movie_get_width(mc) == 64 && movie_get_height(mc) == 48);
+    PlayMovie_SetCrop(0, 0, 8, 8);
     assert(PlayMovie_Play() && movie_has_active_playback());
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    nr_uploads = 0;
     int before = gfx_swap_calls;
     assert(PlayMovie_IsPlay() && gfx_swap_calls > before);
+    assert(nr_uploads == 3);
+    assert(seen_uploads[0].w == 64 && seen_uploads[0].h == 32);
+    assert(seen_uploads[1].w == 32 && seen_uploads[1].h == 16);
+    assert(seen_uploads[2].w == 32 && seen_uploads[2].h == 16);
     PlayMovie_Release();
     free_string(s);
+
+    // WebM (VP8 + Vorbis) disguised as .alm (Beat Blades Haruka ENG, issue #484)
+    // must auto-probe cleanly via FFmpeg and respect PlayMovieNew.SetCrop.
+    s = make_string("haruka01.alm", strlen("haruka01.alm"));
+    assert(PlayMovie_Load(s) && movie_get_width(mc) == 64 && movie_get_height(mc) == 48);
+    PlayMovie_SetCrop(0, 0, 10, 10);
+    assert(PlayMovie_Play() && movie_has_active_playback());
+    assert(audio && audio->sample.frequency == 44100);
+    nr_uploads = 0;
+    unsigned webm_blocks = 0;
+    double webm_next = ticks;
+    int webm_swaps_before = gfx_swap_calls;
+    bool checked_webm_crop = false;
+    for (int i = 0; i < 10000 && PlayMovie_IsPlay(); i++, ticks++) {
+        if (!checked_webm_crop && nr_uploads >= 3) {
+            assert(seen_uploads[0].w == 64 && seen_uploads[0].h == 28);
+            assert(seen_uploads[1].w == 32 && seen_uploads[1].h == 14);
+            assert(seen_uploads[2].w == 32 && seen_uploads[2].h == 14);
+            checked_webm_crop = true;
+        }
+        if (!audio || ticks < webm_next)
+            continue;
+        if (audio->callback(&audio->sample, audio->userdata) == STS_STREAM_COMPLETE) {
+            audio = NULL;
+            continue;
+        }
+        assert(audio->sample.length && audio->sample.data);
+        webm_next += audio->sample.length * 500.0 / audio->sample.frequency;
+        webm_blocks++;
+    }
+    assert(checked_webm_crop && webm_blocks > 5 && gfx_swap_calls > webm_swaps_before + 5);
+    assert(movie_is_end(mc) && !movie_has_active_playback());
+    PlayMovie_Release();
+
+    // Truncated EBML header alone must degrade to an ended skip stub without registering playback.
+    uint32_t seq_before_bad_ebml = movie_get_playback_seq();
+    fp = fopen(s->text, "wb");
+    assert(fp);
+    const unsigned char ebml[] = {0x1a, 0x45, 0xdf, 0xa3};
+    assert(fwrite(ebml, 1, sizeof(ebml), fp) == sizeof(ebml));
+    fclose(fp);
+    assert(PlayMovie_Load(s) && PlayMovie_Play() && !PlayMovie_IsPlay());
+    assert(movie_get_playback_seq() == seq_before_bad_ebml && !movie_has_active_playback());
+    PlayMovie_Release();
+    free_string(s);
+
     movie_end_session();
     puts("PLAYMOVIE_ASF_OK");
     return 0;
@@ -894,6 +1021,7 @@ int main(void) {
             else:
                 subprocess.run([*generate, "-c:v", "wmv2", "-c:a", "wmav2", "-f", "asf", str(dest)], check=True)
             subprocess.run([*generate, "-c:v", "mpeg1video", "-c:a", "mp2", "original.mpg"], cwd=td, check=True)
+            subprocess.run([*generate, "-c:v", "libvpx", "-c:a", "libvorbis", "-f", "webm", "haruka01.alm"], cwd=td, check=True)
             self._run_movie_harness(main, "PLAYMOVIE_ASF_OK", cwd=td, sources=[
                 ROOT / "src/movie_plmpeg.c", LIBSYS4_SRC / "file.c",
                 LIBSYS4_SRC / "string.c", LIBSYS4_SRC / "utfsjis.c",
@@ -933,6 +1061,10 @@ static int tex_image_r8_calls = 0;
 static int tex_subimage_r8_calls = 0;
 static int seen_row_lengths[16];
 static int nr_row_lengths = 0;
+struct seen_upload { int w; int h; const void *data; };
+static struct seen_upload seen_uploads[32];
+static int nr_uploads = 0;
+static const uint8_t *last_sws_pixels = NULL;
 static int deleted_tex_count = 0;
 static int deleted_prog_count = 0;
 static int gfx_render_calls = 0;
@@ -962,19 +1094,21 @@ void glActiveTexture(GLenum u) { (void)u; }
 void glBindTexture(GLenum tgt, GLuint t) { (void)tgt; (void)t; }
 void glTexParameteri(GLenum tgt, GLenum p, GLint v) { (void)tgt; (void)p; (void)v; }
 void glTexImage2D(GLenum tgt, GLint lvl, GLint ifmt, GLsizei w, GLsizei h, GLint b, GLenum fmt, GLenum ty, const void *d) {
-    (void)tgt; (void)lvl; (void)w; (void)h; (void)b; (void)fmt; (void)ty; (void)d;
+    (void)tgt; (void)lvl; (void)b; (void)fmt; (void)ty;
     assert(cur_unpack_align == 1);
     if (ifmt == GL_R8) {
         tex_image_r8_calls++;
         if (nr_row_lengths < 16) seen_row_lengths[nr_row_lengths++] = cur_unpack_row_length;
+        if (nr_uploads < 32) seen_uploads[nr_uploads++] = (struct seen_upload){ w, h, d };
     }
 }
 void glTexSubImage2D(GLenum tgt, GLint lvl, GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLenum ty, const void *d) {
-    (void)tgt; (void)lvl; (void)x; (void)y; (void)w; (void)h; (void)fmt; (void)ty; (void)d;
+    (void)tgt; (void)lvl; (void)x; (void)y; (void)ty;
     assert(cur_unpack_align == 1);
     if (fmt == GL_RED) {
         tex_subimage_r8_calls++;
         if (nr_row_lengths < 16) seen_row_lengths[nr_row_lengths++] = cur_unpack_row_length;
+        if (nr_uploads < 32) seen_uploads[nr_uploads++] = (struct seen_upload){ w, h, d };
     }
 }
 void glUseProgram(GLuint p) { (void)p; }
@@ -1001,7 +1135,7 @@ void gfx_render(struct gfx_render_job *job) {
 void gfx_render_texture(struct texture *t, Rectangle *r) { (void)t; (void)r; }
 void gfx_init_texture_blank(struct texture *t, int w, int h) { t->handle = 77; t->w = w; t->h = h; }
 void gfx_delete_texture(struct texture *t) { if (t) t->handle = 0; }
-void gfx_update_texture_with_pixels(struct texture *t, void *p) { (void)t; (void)p; gfx_update_pixels_calls++; }
+void gfx_update_texture_with_pixels(struct texture *t, void *p) { (void)t; last_sws_pixels = (const uint8_t *)p; gfx_update_pixels_calls++; }
 GLuint gfx_set_framebuffer(GLenum tgt, Texture *t, int x, int y, int w, int h) {
     (void)tgt; (void)t; (void)x; (void)y; (void)w; (void)h; return 5;
 }

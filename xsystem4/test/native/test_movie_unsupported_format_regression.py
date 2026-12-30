@@ -175,6 +175,10 @@ struct movie_context {{
     sts_mixer_stream_t sts_stream;
     int voice;
     int volume;
+    int crop_left;
+    int crop_right;
+    int crop_top;
+    int crop_bottom;
     bool playing;
     bool skipped;
     bool unsupported;
@@ -231,6 +235,7 @@ static plm_frame_t *apeg_decode_next_frame(struct apeg_context *a, int ms) {{ (v
 static void load_movie_shader(void) {{ movie_shader.program = 1; }}
 static void movie_alloc_yuv_textures(struct movie_context *mc) {{ (void)mc; }}
 static void update_texture(GLuint unit, struct movie_context *mc, int idx, plm_plane_t *p) {{}}
+static void update_texture_cropped(GLuint unit, struct movie_context *mc, int idx, plm_plane_t *p, unsigned cx, unsigned cy, unsigned cw, unsigned ch) {{ (void)unit; (void)mc; (void)idx; (void)p; (void)cx; (void)cy; (void)cw; (void)ch; }}
 static void glActiveTexture(int unit) {{ (void)unit; }}
 static struct texture *sprite_get_texture(struct sact_sprite *sp) {{ (void)sp; static struct texture t = {{ 1280, 720 }}; return &t; }}
 static GLuint gfx_set_framebuffer(int target, struct texture *t, int x, int y, float w, float h) {{ (void)target; (void)t; (void)x; (void)y; (void)w; (void)h; return 0; }}

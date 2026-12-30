@@ -26,6 +26,7 @@
 #include <libavformat/avformat.h>
 #include <libavutil/fifo.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 
 #include "system4.h"
@@ -71,6 +72,10 @@ struct ff_movie {
 	int sws_src_w;
 	int sws_src_h;
 	enum AVPixelFormat sws_src_fmt;
+	int crop_left;
+	int crop_right;
+	int crop_top;
+	int crop_bottom;
 
 	sts_mixer_stream_t sts_stream;
 	int bytes_per_sample;
@@ -394,17 +399,44 @@ static void update_yuv_plane(GLenum unit, struct ff_movie *mc, int idx,
 	}
 }
 
+static void compute_crop_rect(int src_w, int src_h,
+		int left, int right, int top, int bottom,
+		int align_x, int align_y,
+		int *out_x, int *out_y, int *out_w, int *out_h)
+{
+	int x = 0, y = 0, w = src_w, h = src_h;
+	if (left >= 0 && right >= 0 && top >= 0 && bottom >= 0 &&
+			left < src_w && right < src_w - left &&
+			top < src_h && bottom < src_h - top) {
+		int x1 = src_w - right;
+		int y1 = src_h - bottom;
+		if (align_x > 1)
+			left -= left % align_x;
+		if (align_y > 1)
+			top -= top % align_y;
+		x = left;
+		y = top;
+		w = x1 - x;
+		h = y1 - y;
+	}
+	*out_x = x;
+	*out_y = y;
+	*out_w = w;
+	*out_h = h;
+}
+
 struct ff_movie *ff_movie_load(const char *path)
 {
 	struct ff_movie *mc = xcalloc(1, sizeof(*mc));
 	nr_movies++;
-	const AVInputFormat *asf = av_find_input_format("asf");
 	int ret;
-	if ((!asf || avformat_open_input(&mc->format_ctx, path, asf, NULL) < 0)
-			&& avformat_open_input(&mc->format_ctx, path, NULL, NULL) < 0) {
-		WARNING("%s: cannot open movie with FFmpeg", path);
-		ff_movie_free(mc);
-		return NULL;
+	if (avformat_open_input(&mc->format_ctx, path, NULL, NULL) < 0) {
+		const AVInputFormat *asf = av_find_input_format("asf");
+		if (!asf || avformat_open_input(&mc->format_ctx, path, asf, NULL) < 0) {
+			WARNING("%s: cannot open movie with FFmpeg", path);
+			ff_movie_free(mc);
+			return NULL;
+		}
 	}
 
 	if ((ret = avformat_find_stream_info(mc->format_ctx, NULL)) < 0) {
@@ -445,9 +477,9 @@ struct ff_movie *ff_movie_load(const char *path)
 		mc->audio.finished = true;
 	}
 
-	NOTICE("ASF video: %s, %d x %d", mc->video.ctx->codec->name, mc->video.ctx->width, mc->video.ctx->height);
+	NOTICE("FFmpeg video: %s, %d x %d", mc->video.ctx->codec->name, mc->video.ctx->width, mc->video.ctx->height);
 	if (mc->audio.ctx) {
-		NOTICE("ASF audio: %s, %d Hz, %d channels", mc->audio.ctx->codec->name, mc->audio.ctx->sample_rate, mc->audio.ctx->ch_layout.nb_channels);
+		NOTICE("FFmpeg audio: %s, %d Hz, %d channels", mc->audio.ctx->codec->name, mc->audio.ctx->sample_rate, mc->audio.ctx->ch_layout.nb_channels);
 	} else {
 		NOTICE("audio: none");
 	}
@@ -609,8 +641,12 @@ bool ff_movie_draw(struct ff_movie *mc, struct sact_sprite *sprite)
 			}
 		}
 
-		int y_w = frame->width;
-		int y_h = frame->height;
+		int y_x, y_y, y_w, y_h;
+		compute_crop_rect(frame->width, frame->height,
+				mc->crop_left, mc->crop_right, mc->crop_top, mc->crop_bottom,
+				2, 2, &y_x, &y_y, &y_w, &y_h);
+		int c_x = y_x / 2;
+		int c_y = y_y / 2;
 		int c_w = (y_w + 1) / 2;
 		int c_h = (y_h + 1) / 2;
 
@@ -619,9 +655,15 @@ bool ff_movie_draw(struct ff_movie *mc, struct sact_sprite *sprite)
 		if (prev_unpack_align != 1)
 			glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
-		update_yuv_plane(GL_TEXTURE0, mc, 0, frame->data[0], y_w, y_h, frame->linesize[0]);
-		update_yuv_plane(GL_TEXTURE1, mc, 1, frame->data[1], c_w, c_h, frame->linesize[1]);
-		update_yuv_plane(GL_TEXTURE2, mc, 2, frame->data[2], c_w, c_h, frame->linesize[2]);
+		update_yuv_plane(GL_TEXTURE0, mc, 0,
+				frame->data[0] + (ptrdiff_t)y_y * frame->linesize[0] + y_x,
+				y_w, y_h, frame->linesize[0]);
+		update_yuv_plane(GL_TEXTURE1, mc, 1,
+				frame->data[1] + (ptrdiff_t)c_y * frame->linesize[1] + c_x,
+				c_w, c_h, frame->linesize[1]);
+		update_yuv_plane(GL_TEXTURE2, mc, 2,
+				frame->data[2] + (ptrdiff_t)c_y * frame->linesize[2] + c_x,
+				c_w, c_h, frame->linesize[2]);
 
 		glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 		if (prev_unpack_align != 1)
@@ -678,9 +720,51 @@ bool ff_movie_draw(struct ff_movie *mc, struct sact_sprite *sprite)
 	int src_h = frame->height > 0 ? frame->height : mc->video.ctx->height;
 	enum AVPixelFormat src_fmt = (frame->format != AV_PIX_FMT_NONE)
 		? (enum AVPixelFormat)frame->format : mc->video.ctx->pix_fmt;
+	const uint8_t *src_data[4] = { frame->data[0], frame->data[1], frame->data[2], frame->data[3] };
+	int crop_w = src_w;
+	int crop_h = src_h;
+	if (mc->crop_left || mc->crop_right || mc->crop_top || mc->crop_bottom) {
+		const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(src_fmt);
+		if (desc && !(desc->flags & (AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_HWACCEL))) {
+			int align_x = 1 << desc->log2_chroma_w;
+			int align_y = 1 << desc->log2_chroma_h;
+			int cx, cy, cw, ch;
+			compute_crop_rect(src_w, src_h,
+					mc->crop_left, mc->crop_right, mc->crop_top, mc->crop_bottom,
+					align_x, align_y, &cx, &cy, &cw, &ch);
+			if (cx || cy || cw != src_w || ch != src_h) {
+				int max_step[4] = {0};
+				av_image_fill_max_pixsteps(max_step, NULL, desc);
+				const uint8_t *cropped_data[4] = { frame->data[0], frame->data[1], frame->data[2], frame->data[3] };
+				bool bounds_ok = true;
+				for (int p = 0; p < 4; p++) {
+					if (!cropped_data[p] || max_step[p] <= 0)
+						continue;
+					if (p == 1 && (desc->flags & AV_PIX_FMT_FLAG_PAL))
+						continue;
+					int hshift = (p == 1 || p == 2) ? desc->log2_chroma_w : 0;
+					int vshift = (p == 1 || p == 2) ? desc->log2_chroma_h : 0;
+					int px = cx >> hshift;
+					int py = cy >> vshift;
+					int pw = (cw + (1 << hshift) - 1) >> hshift;
+					int abs_ls = frame->linesize[p] < 0 ? -frame->linesize[p] : frame->linesize[p];
+					if (abs_ls == 0 || (int64_t)(px + pw) * max_step[p] > abs_ls) {
+						bounds_ok = false;
+						break;
+					}
+					cropped_data[p] += (ptrdiff_t)py * frame->linesize[p] + (ptrdiff_t)px * max_step[p];
+				}
+				if (bounds_ok) {
+					memcpy(src_data, cropped_data, sizeof(src_data));
+					crop_w = cw;
+					crop_h = ch;
+				}
+			}
+		}
+	}
 	if (!mc->sws_ctx || !mc->sws_frame || !mc->sws_buf ||
 	    texture->w != mc->sws_w || texture->h != mc->sws_h ||
-	    src_w != mc->sws_src_w || src_h != mc->sws_src_h || src_fmt != mc->sws_src_fmt) {
+	    crop_w != mc->sws_src_w || crop_h != mc->sws_src_h || src_fmt != mc->sws_src_fmt) {
 		if (mc->sws_ctx) {
 			sws_freeContext(mc->sws_ctx);
 			mc->sws_ctx = NULL;
@@ -698,7 +782,7 @@ bool ff_movie_draw(struct ff_movie *mc, struct sact_sprite *sprite)
 		mc->sws_src_fmt = AV_PIX_FMT_NONE;
 
 		mc->sws_ctx = sws_getContext(
-			src_w, src_h, src_fmt,
+			crop_w, crop_h, src_fmt,
 			texture->w, texture->h, AV_PIX_FMT_RGBA, SWS_FAST_BILINEAR, NULL, NULL, NULL);
 		if (!mc->sws_ctx)
 			return false;
@@ -723,14 +807,14 @@ bool ff_movie_draw(struct ff_movie *mc, struct sact_sprite *sprite)
 			mc->sws_buf, AV_PIX_FMT_RGBA, texture->w, texture->h, 1);
 		mc->sws_w = texture->w;
 		mc->sws_h = texture->h;
-		mc->sws_src_w = src_w;
-		mc->sws_src_h = src_h;
+		mc->sws_src_w = crop_w;
+		mc->sws_src_h = crop_h;
 		mc->sws_src_fmt = src_fmt;
 	}
 
 	// Convert to RGB and update the texture.
-	sws_scale(mc->sws_ctx, (const uint8_t **)frame->data, frame->linesize,
-		 0, src_h, mc->sws_frame->data, mc->sws_frame->linesize);
+	sws_scale(mc->sws_ctx, src_data, frame->linesize,
+		 0, crop_h, mc->sws_frame->data, mc->sws_frame->linesize);
 	gfx_update_texture_with_pixels(texture, mc->sws_buf);
 
 	if (sprite) {
@@ -767,6 +851,16 @@ int ff_movie_get_position(struct ff_movie *mc)
 void ff_movie_set_volume(struct ff_movie *mc, int volume)
 {
 	mixer_stream_set_volume_stream(&mc->sts_stream, volume);
+}
+
+void ff_movie_set_crop(struct ff_movie *mc, int left, int right, int top, int bottom)
+{
+	if (!mc)
+		return;
+	mc->crop_left = left;
+	mc->crop_right = right;
+	mc->crop_top = top;
+	mc->crop_bottom = bottom;
 }
 
 int ff_movie_get_width(struct ff_movie *mc)

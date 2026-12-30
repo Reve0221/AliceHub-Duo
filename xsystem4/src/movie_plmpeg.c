@@ -97,6 +97,10 @@ struct movie_context {
 	sts_mixer_stream_t sts_stream;
 	int voice;
 	int volume;
+	int crop_left;
+	int crop_right;
+	int crop_top;
+	int crop_bottom;
 
 	bool playing;
 	bool skipped;
@@ -773,6 +777,37 @@ static void update_texture(GLuint unit, struct movie_context *mc, int idx, plm_p
 	}
 }
 
+static void update_texture_cropped(GLuint unit, struct movie_context *mc, int idx,
+		plm_plane_t *plane, unsigned cx, unsigned cy, unsigned cw, unsigned ch)
+{
+	if (cx == 0 && cy == 0 && cw == plane->width && ch == plane->height) {
+		update_texture(unit, mc, idx, plane);
+		return;
+	}
+	if (cx == 0 && cw == plane->width) {
+		plm_plane_t sub = {
+			.width = cw,
+			.height = ch,
+			.data = plane->data + (size_t)cy * plane->width,
+		};
+		update_texture(unit, mc, idx, &sub);
+		return;
+	}
+	uint8_t *tmp = malloc((size_t)cw * ch);
+	if (!tmp) {
+		update_texture(unit, mc, idx, plane);
+		return;
+	}
+	for (unsigned row = 0; row < ch; row++) {
+		memcpy(tmp + (size_t)row * cw,
+		       plane->data + (size_t)(cy + row) * plane->width + cx,
+		       cw);
+	}
+	plm_plane_t sub = { .width = cw, .height = ch, .data = tmp };
+	update_texture(unit, mc, idx, &sub);
+	free(tmp);
+}
+
 struct movie_context *movie_load(const char *filename)
 {
 	if (!filename || !*filename)
@@ -797,15 +832,18 @@ struct movie_context *movie_load(const char *filename)
 	mc->voice = -1;
 	mc->volume = 100;
 #ifdef HAVE_FFMPEG_ASF
-	// MangaGamer's rance6op.mpg is an ASF file. Check its header before
-	// PL_MPEG scans the entire movie looking for an MPEG pack header.
+	// MangaGamer's rance6op.mpg is an ASF file, and Beat Blades Haruka ENG's
+	// .alm movies are WebM/Matroska (EBML). Check their headers before PL_MPEG
+	// scans the entire movie looking for an MPEG pack header.
 	static const uint8_t asf_guid[] = {
 		0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11,
 		0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c
 	};
+	static const uint8_t ebml_magic[] = { 0x1a, 0x45, 0xdf, 0xa3 };
 	uint8_t header[sizeof(asf_guid)];
-	if (fread(header, 1, sizeof(header), fp) == sizeof(header) &&
-			!memcmp(header, asf_guid, sizeof(header))) {
+	size_t nread = fread(header, 1, sizeof(header), fp);
+	if ((nread == sizeof(header) && !memcmp(header, asf_guid, sizeof(header))) ||
+			(nread >= sizeof(ebml_magic) && !memcmp(header, ebml_magic, sizeof(ebml_magic)))) {
 		fclose(fp);
 		mc->ffmpeg = ff_movie_load(path);
 		free(path);
@@ -1239,9 +1277,40 @@ bool movie_draw(struct movie_context *mc, struct sact_sprite *sprite)
 		movie_alloc_yuv_textures(mc);
 	}
 	// Render the frame.
-	update_texture(GL_TEXTURE0, mc, 0, &frame->y);
-	update_texture(GL_TEXTURE1, mc, 1, &frame->cb);
-	update_texture(GL_TEXTURE2, mc, 2, &frame->cr);
+	unsigned y_x = 0, y_y = 0, y_w = frame->y.width, y_h = frame->y.height;
+	unsigned c_x = 0, c_y = 0, c_w = frame->cb.width, c_h = frame->cb.height;
+	if (mc->crop_left >= 0 && mc->crop_right >= 0 &&
+			mc->crop_top >= 0 && mc->crop_bottom >= 0 &&
+			(mc->crop_left || mc->crop_right || mc->crop_top || mc->crop_bottom)) {
+		unsigned src_w = frame->width > 0 && frame->width <= frame->y.width ? frame->width : frame->y.width;
+		unsigned src_h = frame->height > 0 && frame->height <= frame->y.height ? frame->height : frame->y.height;
+		if ((unsigned)mc->crop_left < src_w &&
+				(unsigned)mc->crop_right < src_w - (unsigned)mc->crop_left &&
+				(unsigned)mc->crop_top < src_h &&
+				(unsigned)mc->crop_bottom < src_h - (unsigned)mc->crop_top) {
+			unsigned x0 = (unsigned)mc->crop_left & ~1u;
+			unsigned y0 = (unsigned)mc->crop_top & ~1u;
+			unsigned x1 = src_w - (unsigned)mc->crop_right;
+			unsigned y1 = src_h - (unsigned)mc->crop_bottom;
+			unsigned cw = (x1 - x0 + 1u) / 2u;
+			unsigned ch = (y1 - y0 + 1u) / 2u;
+			if (x0 / 2u + cw <= frame->cb.width && y0 / 2u + ch <= frame->cb.height &&
+					x0 / 2u + cw <= frame->cr.width && y0 / 2u + ch <= frame->cr.height) {
+				y_x = x0; y_y = y0; y_w = x1 - x0; y_h = y1 - y0;
+				c_x = x0 / 2u; c_y = y0 / 2u; c_w = cw; c_h = ch;
+			}
+		}
+	}
+	if (y_x == 0 && y_y == 0 && y_w == frame->y.width && y_h == frame->y.height &&
+			c_x == 0 && c_y == 0 && c_w == frame->cb.width && c_h == frame->cb.height) {
+		update_texture(GL_TEXTURE0, mc, 0, &frame->y);
+		update_texture(GL_TEXTURE1, mc, 1, &frame->cb);
+		update_texture(GL_TEXTURE2, mc, 2, &frame->cr);
+	} else {
+		update_texture_cropped(GL_TEXTURE0, mc, 0, &frame->y, y_x, y_y, y_w, y_h);
+		update_texture_cropped(GL_TEXTURE1, mc, 1, &frame->cb, c_x, c_y, c_w, c_h);
+		update_texture_cropped(GL_TEXTURE2, mc, 2, &frame->cr, c_x, c_y, c_w, c_h);
+	}
 	glActiveTexture(GL_TEXTURE0);
 
 	float w, h;
@@ -1379,6 +1448,20 @@ bool movie_set_volume(struct movie_context *mc, int volume)
 #endif
 	mixer_stream_set_volume_stream(&mc->sts_stream, volume);
 	return true;
+}
+
+void movie_set_crop(struct movie_context *mc, int left, int right, int top, int bottom)
+{
+	if (!mc)
+		return;
+	mc->crop_left = left;
+	mc->crop_right = right;
+	mc->crop_top = top;
+	mc->crop_bottom = bottom;
+#ifdef HAVE_FFMPEG_ASF
+	if (mc->ffmpeg)
+		ff_movie_set_crop(mc->ffmpeg, left, right, top, bottom);
+#endif
 }
 
 static void movie_skip_one(struct movie_context *mc)
