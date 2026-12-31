@@ -185,6 +185,21 @@ internal class DualScreenGuideView(
             setOnClickListener { onClick() }
         }
 
+    private fun isAllowedLocalManualUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val manualUrl = DualScreenSessionBridge.lastManualUrl ?: return false
+        return try {
+            val targetFile = java.io.File(android.net.Uri.parse(url).path ?: return false).canonicalFile
+            val manualDir = java.io.File(android.net.Uri.parse(manualUrl).path ?: return false).parentFile?.canonicalFile
+                ?: return false
+            val targetPath = targetFile.path
+            val dirPath = manualDir.path
+            targetPath == dirPath || targetPath.startsWith(dirPath + java.io.File.separator)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun createGuideWebView(): WebView {
         return WebView(context).apply {
@@ -199,14 +214,33 @@ internal class DualScreenGuideView(
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 textZoom = textZoomPct
-                allowFileAccess = true
+                allowFileAccess = false
+                allowContentAccess = false
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = false
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = false
                 mediaPlaybackRequiresUserGesture = true
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                    val scheme = request?.url?.scheme?.lowercase(java.util.Locale.ROOT) ?: return true
-                    return scheme != "http" && scheme != "https" && scheme != "file"
+                    val uri = request?.url ?: return true
+                    val scheme = uri.scheme?.lowercase(java.util.Locale.ROOT) ?: return true
+                    if (scheme == "http" || scheme == "https") {
+                        view?.settings?.allowFileAccess = false
+                        return false
+                    }
+                    if (scheme == "file") {
+                        val currentOriginIsFile = currentUrl.lowercase(java.util.Locale.ROOT).startsWith("file://")
+                        val allowed = currentOriginIsFile && isAllowedLocalManualUrl(uri.toString())
+                        if (allowed) {
+                            view?.settings?.allowFileAccess = true
+                            return false
+                        }
+                        return true
+                    }
+                    return true
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -285,9 +319,17 @@ internal class DualScreenGuideView(
     }
 
     fun loadGuideUrl(url: String) {
-        currentUrl = url
-        addressEdit.setText(url)
-        webView.loadUrl(url)
+        val lower = url.lowercase(java.util.Locale.ROOT)
+        val allowLocal = lower.startsWith("file://") && isAllowedLocalManualUrl(url)
+        val safeUrl = when {
+            lower.startsWith("http://") || lower.startsWith("https://") -> url
+            allowLocal -> url
+            else -> buildDefaultSearchUrl(DualScreenConfig.load(context).guideSearchEngine)
+        }
+        webView.settings.allowFileAccess = allowLocal
+        currentUrl = safeUrl
+        addressEdit.setText(safeUrl)
+        webView.loadUrl(safeUrl)
         updateBookmarkIcon()
     }
 
@@ -394,8 +436,11 @@ internal class DualScreenGuideView(
 
     fun destroyView() {
         try {
+            clearAddressFocus()
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.stopLoading()
+            webView.onPause()
+            webView.loadUrl("about:blank")
             webView.webChromeClient = null
             webView.destroy()
         } catch (_: Throwable) {

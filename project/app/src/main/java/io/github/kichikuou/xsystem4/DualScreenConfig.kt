@@ -5,6 +5,10 @@ import android.os.Process
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -109,7 +113,9 @@ data class DualScreenSettings(
  */
 object DualScreenConfig {
     private const val CONFIG_FILE_NAME = "dual_screen_config.json"
+    private const val CONFIG_LOCK_FILE_NAME = "dual_screen_config.lock"
     private const val GUIDE_STATE_FILE_NAME = "dual_screen_guide_state.json"
+    private const val GUIDE_LOCK_FILE_NAME = "dual_screen_guide_state.lock"
 
     const val MODE_AUTO_ACTIVITY = "auto_activity"
     const val MODE_PRESENTATION = "presentation"
@@ -141,85 +147,178 @@ object DualScreenConfig {
     @Volatile
     private var cachedFilePath: String? = null
     @Volatile
-    private var cachedLastModified: Long = -1L
+    private var cachedLastModifiedNs: Long = -1L
     @Volatile
     private var cachedLength: Long = -1L
+    @Volatile
+    private var cachedRawContent: String? = null
     @Volatile
     private var cachedSettings: DualScreenSettings? = null
 
     fun clampSensitivity(pct: Int): Int = pct.coerceIn(MIN_SENSITIVITY_PCT, MAX_SENSITIVITY_PCT)
 
+    fun withDisplayMode(settings: DualScreenSettings, mode: String): DualScreenSettings {
+        val normalized = if (mode == MODE_AUTO_ACTIVITY) MODE_AUTO_ACTIVITY else MODE_PRESENTATION
+        return settings.copy(
+            displayMode = normalized,
+            bindAudioToGameDisplay = if (normalized == MODE_AUTO_ACTIVITY) false else settings.bindAudioToGameDisplay
+        )
+    }
+
+    fun withBindAudio(settings: DualScreenSettings, bindAudio: Boolean): DualScreenSettings {
+        return settings.copy(
+            bindAudioToGameDisplay = bindAudio,
+            displayMode = if (bindAudio) MODE_PRESENTATION else settings.displayMode
+        )
+    }
+
     private fun configFile(context: Context): File = File(context.filesDir, CONFIG_FILE_NAME)
+
+    private fun configLockFile(context: Context): File = File(context.filesDir, CONFIG_LOCK_FILE_NAME)
 
     private fun guideStateFile(context: Context): File = File(context.filesDir, GUIDE_STATE_FILE_NAME)
 
-    fun load(context: Context): DualScreenSettings {
-        val file = configFile(context.applicationContext)
+    private fun guideLockFile(context: Context): File = File(context.filesDir, GUIDE_LOCK_FILE_NAME)
+
+    private fun readModifiedKey(file: File): Long {
+        return try {
+            Files.getLastModifiedTime(file.toPath()).toInstant().let { inst ->
+                inst.epochSecond * 1_000_000_000L + inst.nano.toLong()
+            }
+        } catch (_: Throwable) {
+            file.lastModified()
+        }
+    }
+
+    private inline fun <T> withCrossProcessLock(lockFile: File, block: () -> T): T {
         synchronized(ioLock) {
-            if (!file.isFile) {
-                cachedFilePath = file.path
-                cachedLastModified = -1L
-                cachedLength = -1L
-                cachedSettings = DualScreenSettings()
-                return cachedSettings!!
+            lockFile.parentFile?.mkdirs()
+            var raf: RandomAccessFile? = null
+            var fileLock: java.nio.channels.FileLock? = null
+            try {
+                raf = RandomAccessFile(lockFile, "rw")
+                fileLock = try {
+                    raf.channel.lock()
+                } catch (_: Throwable) {
+                    null
+                }
+                return block()
+            } finally {
+                try {
+                    fileLock?.release()
+                } catch (_: Throwable) {
+                }
+                try {
+                    raf?.close()
+                } catch (_: Throwable) {
+                }
             }
-            val lm = file.lastModified()
-            val len = file.length()
-            val existing = cachedSettings
-            if (existing != null && cachedFilePath == file.path && cachedLastModified == lm && cachedLength == len) {
-                return existing
-            }
-            val loaded = try {
-                val raw = file.readText(Charsets.UTF_8)
-                if (raw.isBlank()) DualScreenSettings() else DualScreenSettings.fromJson(JSONObject(raw))
-            } catch (_: Throwable) {
-                DualScreenSettings()
-            }
+        }
+    }
+
+    private fun loadLocked(file: File): DualScreenSettings {
+        if (!file.isFile) {
             cachedFilePath = file.path
-            cachedLastModified = lm
-            cachedLength = len
-            cachedSettings = loaded
-            return loaded
+            cachedLastModifiedNs = -1L
+            cachedLength = -1L
+            cachedRawContent = null
+            cachedSettings = DualScreenSettings()
+            return cachedSettings!!
+        }
+        val lm = readModifiedKey(file)
+        val len = file.length()
+        val raw = try {
+            file.readText(Charsets.UTF_8)
+        } catch (_: Throwable) {
+            null
+        }
+        val existing = cachedSettings
+        if (existing != null &&
+            cachedFilePath == file.path &&
+            cachedLastModifiedNs == lm &&
+            cachedLength == len &&
+            cachedRawContent == raw
+        ) {
+            return existing
+        }
+        val loaded = try {
+            if (raw.isNullOrBlank()) DualScreenSettings() else DualScreenSettings.fromJson(JSONObject(raw))
+        } catch (_: Throwable) {
+            DualScreenSettings()
+        }
+        cachedFilePath = file.path
+        cachedLastModifiedNs = lm
+        cachedLength = len
+        cachedRawContent = raw
+        cachedSettings = loaded
+        return loaded
+    }
+
+    fun load(context: Context): DualScreenSettings {
+        val appCtx = context.applicationContext
+        val file = configFile(appCtx)
+        return withCrossProcessLock(configLockFile(appCtx)) {
+            loadLocked(file)
         }
     }
 
     fun save(context: Context, settings: DualScreenSettings): DualScreenSettings {
+        val appCtx = context.applicationContext
         val sanitized = settings.copy(
             touchpadSensitivityPct = clampSensitivity(settings.touchpadSensitivityPct)
         )
-        val file = configFile(context.applicationContext)
-        synchronized(ioLock) {
-            writeAtomic(file, sanitized.toJson().toString())
+        val file = configFile(appCtx)
+        return withCrossProcessLock(configLockFile(appCtx)) {
+            val payload = sanitized.toJson().toString()
+            writeAtomic(file, payload)
             cachedFilePath = file.path
-            cachedLastModified = file.lastModified()
+            cachedLastModifiedNs = readModifiedKey(file)
             cachedLength = file.length()
+            cachedRawContent = payload
             cachedSettings = sanitized
+            sanitized
         }
-        return sanitized
     }
 
     fun update(context: Context, transform: (DualScreenSettings) -> DualScreenSettings): DualScreenSettings {
-        val current = load(context)
-        return save(context, transform(current))
+        val appCtx = context.applicationContext
+        val file = configFile(appCtx)
+        return withCrossProcessLock(configLockFile(appCtx)) {
+            val current = loadLocked(file)
+            val next = transform(current)
+            val sanitized = next.copy(
+                touchpadSensitivityPct = clampSensitivity(next.touchpadSensitivityPct)
+            )
+            val payload = sanitized.toJson().toString()
+            writeAtomic(file, payload)
+            cachedFilePath = file.path
+            cachedLastModifiedNs = readModifiedKey(file)
+            cachedLength = file.length()
+            cachedRawContent = payload
+            cachedSettings = sanitized
+            sanitized
+        }
     }
 
     fun getLastGuideUrl(context: Context, gameKey: String?): String? {
+        val appCtx = context.applicationContext
         val key = normalizeGuideKey(gameKey)
-        synchronized(ioLock) {
-            val root = readGuideStateLocked(context.applicationContext)
-            val lastMap = root.optJSONObject("lastUrls") ?: return null
+        return withCrossProcessLock(guideLockFile(appCtx)) {
+            val root = readGuideStateLocked(appCtx)
+            val lastMap = root.optJSONObject("lastUrls") ?: return@withCrossProcessLock null
             val url = lastMap.optString(key, "").trim()
-            return url.ifEmpty { null }
+            url.ifEmpty { null }
         }
     }
 
     fun setLastGuideUrl(context: Context, gameKey: String?, url: String?) {
         val clean = url?.trim().orEmpty()
         if (clean.isEmpty()) return
+        val appCtx = context.applicationContext
         val key = normalizeGuideKey(gameKey)
-        synchronized(ioLock) {
-            val file = guideStateFile(context.applicationContext)
-            val root = readGuideStateLocked(context.applicationContext)
+        withCrossProcessLock(guideLockFile(appCtx)) {
+            val file = guideStateFile(appCtx)
+            val root = readGuideStateLocked(appCtx)
             val lastMap = root.optJSONObject("lastUrls") ?: JSONObject().also { root.put("lastUrls", it) }
             lastMap.put(key, clean)
             writeAtomic(file, root.toString())
@@ -227,17 +326,18 @@ object DualScreenConfig {
     }
 
     fun getBookmarks(context: Context, gameKey: String?): List<DualScreenBookmark> {
+        val appCtx = context.applicationContext
         val key = normalizeGuideKey(gameKey)
-        synchronized(ioLock) {
-            val root = readGuideStateLocked(context.applicationContext)
-            val map = root.optJSONObject("bookmarks") ?: return emptyList()
-            val arr = map.optJSONArray(key) ?: return emptyList()
+        return withCrossProcessLock(guideLockFile(appCtx)) {
+            val root = readGuideStateLocked(appCtx)
+            val map = root.optJSONObject("bookmarks") ?: return@withCrossProcessLock emptyList()
+            val arr = map.optJSONArray(key) ?: return@withCrossProcessLock emptyList()
             val out = ArrayList<DualScreenBookmark>(arr.length())
             for (i in 0 until arr.length()) {
                 val item = DualScreenBookmark.fromJson(arr.optJSONObject(i))
                 if (item != null) out.add(item)
             }
-            return out
+            out
         }
     }
 
@@ -245,10 +345,11 @@ object DualScreenConfig {
         val cleanUrl = url.trim()
         if (cleanUrl.isEmpty()) return getBookmarks(context, gameKey)
         val cleanTitle = title.trim().ifEmpty { cleanUrl }.take(48)
+        val appCtx = context.applicationContext
         val key = normalizeGuideKey(gameKey)
-        synchronized(ioLock) {
-            val file = guideStateFile(context.applicationContext)
-            val root = readGuideStateLocked(context.applicationContext)
+        return withCrossProcessLock(guideLockFile(appCtx)) {
+            val file = guideStateFile(appCtx)
+            val root = readGuideStateLocked(appCtx)
             val map = root.optJSONObject("bookmarks") ?: JSONObject().also { root.put("bookmarks", it) }
             val existing = ArrayList<DualScreenBookmark>()
             val arr = map.optJSONArray(key)
@@ -266,18 +367,19 @@ object DualScreenConfig {
             for (bm in trimmed) newArr.put(bm.toJson())
             map.put(key, newArr)
             writeAtomic(file, root.toString())
-            return trimmed
+            trimmed
         }
     }
 
     fun removeBookmark(context: Context, gameKey: String?, url: String): List<DualScreenBookmark> {
         val cleanUrl = url.trim()
+        val appCtx = context.applicationContext
         val key = normalizeGuideKey(gameKey)
-        synchronized(ioLock) {
-            val file = guideStateFile(context.applicationContext)
-            val root = readGuideStateLocked(context.applicationContext)
-            val map = root.optJSONObject("bookmarks") ?: return emptyList()
-            val arr = map.optJSONArray(key) ?: return emptyList()
+        return withCrossProcessLock(guideLockFile(appCtx)) {
+            val file = guideStateFile(appCtx)
+            val root = readGuideStateLocked(appCtx)
+            val map = root.optJSONObject("bookmarks") ?: return@withCrossProcessLock emptyList()
+            val arr = map.optJSONArray(key) ?: return@withCrossProcessLock emptyList()
             val kept = ArrayList<DualScreenBookmark>()
             for (i in 0 until arr.length()) {
                 val item = DualScreenBookmark.fromJson(arr.optJSONObject(i))
@@ -289,7 +391,7 @@ object DualScreenConfig {
             for (bm in kept) newArr.put(bm.toJson())
             map.put(key, newArr)
             writeAtomic(file, root.toString())
-            return kept
+            kept
         }
     }
 
@@ -309,8 +411,12 @@ object DualScreenConfig {
         val input = rawInput.trim()
         if (input.isEmpty()) return buildGuideSearchUrl(defaultEngine, "AliceSoft 攻略")
         val lower = input.lowercase(java.util.Locale.ROOT)
-        if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("file://")) {
+        // 地址栏仅直接放行 http(s)，拒绝 file:// / javascript: / data: 等危险协议
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
             return input
+        }
+        if (lower.contains("://") || lower.startsWith("javascript:") || lower.startsWith("data:") || lower.startsWith("file:")) {
+            return buildGuideSearchUrl(defaultEngine, input)
         }
         val looksLikeDomain = !input.contains(' ') &&
             input.contains('.') &&
@@ -341,9 +447,27 @@ object DualScreenConfig {
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile, "${file.name}.${Process.myPid()}.${tmpSeq.incrementAndGet()}.tmp")
         try {
-            tmp.writeText(payload, Charsets.UTF_8)
-            if (!tmp.renameTo(file)) {
-                file.writeText(payload, Charsets.UTF_8)
+            FileOutputStream(tmp).use { fos ->
+                fos.write(payload.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                try {
+                    fos.fd.sync()
+                } catch (_: Throwable) {
+                }
+            }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            } catch (_: Throwable) {
+                try {
+                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: Throwable) {
+                    tmp.renameTo(file)
+                }
             }
         } finally {
             if (tmp.exists()) {

@@ -203,12 +203,7 @@ internal class DualScreenSettingsView(
             tr("游戏音频绑定主画面所在地（RP Duo 推荐）", "音声をゲーム主画面へ固定（推奨）", "Bind Game Audio to Main Display")
         ) { checked ->
             if (!syncingUi) {
-                saveAndNotify {
-                    it.copy(
-                        bindAudioToGameDisplay = checked,
-                        displayMode = if (checked) DualScreenConfig.MODE_PRESENTATION else it.displayMode
-                    )
-                }
+                saveAndNotify { DualScreenConfig.withBindAudio(it, checked) }
                 DualScreenSessionBridge.refreshCompanionBackend()
             }
         }
@@ -226,12 +221,7 @@ internal class DualScreenSettingsView(
             } else {
                 DualScreenConfig.MODE_PRESENTATION
             }
-            saveAndNotify {
-                it.copy(
-                    displayMode = next,
-                    bindAudioToGameDisplay = if (next == DualScreenConfig.MODE_AUTO_ACTIVITY) false else it.bindAudioToGameDisplay
-                )
-            }
+            saveAndNotify { DualScreenConfig.withDisplayMode(it, next) }
             DualScreenSessionBridge.refreshCompanionBackend()
         }
         val tabs = listOf(

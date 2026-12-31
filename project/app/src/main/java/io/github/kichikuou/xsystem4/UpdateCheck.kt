@@ -6,15 +6,18 @@ import java.net.URL
 import java.util.Locale
 
 object UpdateCheck {
-    private const val API = "https://api.github.com/repos/TomorrowX6/AliceHub"
-    private const val PACKAGE_ID = "io.github.alicehub"
+    private const val REPOSITORY = "Reve0221/AliceHub-Duo"
+    private const val API = "https://api.github.com/repos/$REPOSITORY"
+    private const val RELEASES = "https://github.com/$REPOSITORY/releases"
+    private const val RELEASE_APK = "AliceHub-Duo-arm64-v8a.apk"
+    private const val DEBUG_APK = "AliceHub-Duo-arm64-v8a-debug-signed.apk"
     const val STORE_FDROID_INDEX_URL = "https://store.000.moe/fdroid/repo/index-v1.json"
     private const val STORE_FDROID_REPO_BASE = "https://store.000.moe/fdroid/repo/"
-    private val releaseTag = Regex("[0-9a-fA-F]{7,40}")
-    // versionName of a published APK: "main-<sha>" (builds up to a44b391) or the plain "<sha>" (current CI).
-    // Both name the same release, so the prefix is optional here.
-    private val fdroidVersionTag = Regex("^(?:main-)?([0-9a-fA-F]{7,40})$", RegexOption.IGNORE_CASE)
-    private val fdroidApkTag = Regex("""^AliceHub-([0-9a-fA-F]{7,40})(?:-.+)?\.apk$""", RegexOption.IGNORE_CASE)
+    private val releaseTag = Regex(
+        """[0-9a-fA-F]{7,40}|v[0-9]+(?:\.[0-9]+){1,2}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"""
+    )
+    private val fdroidVersionTag = Regex("main-([0-9a-fA-F]{7,40})", RegexOption.IGNORE_CASE)
+    private val fdroidApkTag = Regex("""AliceHub-Duo-([0-9a-fA-F]{7,40})(?:-.+)?\.apk""", RegexOption.IGNORE_CASE)
     private val buildCommit = Regex("[0-9a-fA-F]{40}")
     private val sha256Pattern = Regex("[0-9a-fA-F]{64}")
     private val sha256SumsLine = Regex("""^([0-9a-fA-F]{64})\s+\*?(.+)$""")
@@ -22,6 +25,7 @@ object UpdateCheck {
     private const val MAX_SUMS_REDIRECTS = 6
 
     internal fun extractFdroidReleaseTag(versionName: String, apkName: String = ""): String? {
+        versionName.trim().takeIf(releaseTag::matches)?.let { return it }
         fdroidVersionTag.matchEntire(versionName.trim())?.groupValues?.get(1)?.let { return it }
         if (isSafeApkFilename(apkName.trim())) {
             fdroidApkTag.matchEntire(apkName.trim())?.groupValues?.get(1)?.let { return it }
@@ -46,7 +50,7 @@ object UpdateCheck {
         data class Failed(val reason: String?) : CheckResult()
     }
 
-    fun releaseUrl(tag: String) = "https://github.com/TomorrowX6/AliceHub/releases/tag/$tag"
+    fun releaseUrl(tag: String) = "$RELEASES/tag/$tag"
 
     fun compareUrl(commit: String, tag: String): String? =
         if (buildCommit.matches(commit) && releaseTag.matches(tag)) {
@@ -66,12 +70,8 @@ object UpdateCheck {
         val tag = json.optString("tag_name").trim()
         if (!releaseTag.matches(tag)) return null
 
-        val title = json.optString("name").trim().ifEmpty { "AliceHub $tag" }
+        val title = json.optString("name").trim().ifEmpty { "AliceHub-Duo $tag" }
         val notes = (json.opt("body") as? String).orEmpty().trim()
-        val htmlUrl = json.optString("html_url").trim()
-            .takeIf { it.startsWith("https://") }
-            ?: releaseUrl(tag)
-
         var chosenName = ""
         var chosenUrl = ""
         var chosenSize = 0L
@@ -82,13 +82,14 @@ object UpdateCheck {
                 val asset = assets.optJSONObject(i) ?: continue
                 val name = asset.optString("name").trim()
                 val url = asset.optString("browser_download_url").trim()
-                if (!isSafeApkFilename(name) || !url.startsWith("https://")) continue
+                if (name != RELEASE_APK && name != DEBUG_APK) continue
+                if (url != "$RELEASES/download/$tag/$name") continue
                 val size = asset.optLong("size", 0L).coerceAtLeast(0L)
                 val rawDigest = asset.optString("digest").trim()
                 val assetSha = rawDigest.removePrefix("sha256:").takeIf {
                     rawDigest.startsWith("sha256:", ignoreCase = true) && sha256Pattern.matches(it)
                 }?.lowercase(Locale.ROOT)
-                val isPreferred = name.contains("arm64", ignoreCase = true)
+                val isPreferred = name == RELEASE_APK
                 if (chosenUrl.isEmpty() || isPreferred) {
                     chosenName = name
                     chosenUrl = url
@@ -99,13 +100,13 @@ object UpdateCheck {
             }
         }
 
-        val apkName = chosenName.ifEmpty { "AliceHub-$tag-arm64-v8a.apk" }
+        val apkName = chosenName.ifEmpty { RELEASE_APK }
         val urls = if (chosenUrl.isNotEmpty()) listOf(chosenUrl) else emptyList()
         return ReleaseInfo(
             tag = tag,
             title = title,
             notes = notes,
-            releaseUrl = htmlUrl,
+            releaseUrl = releaseUrl(tag),
             downloadUrls = urls,
             apkName = apkName,
             apkSize = chosenSize,
@@ -116,7 +117,7 @@ object UpdateCheck {
     fun sha256SumsUrl(tag: String): String? {
         val clean = tag.trim()
         return if (releaseTag.matches(clean)) {
-            "https://github.com/TomorrowX6/AliceHub/releases/download/$clean/SHA256SUMS.txt"
+            "$RELEASES/download/$clean/SHA256SUMS.txt"
         } else null
     }
 
@@ -126,7 +127,7 @@ object UpdateCheck {
             val asset = assets.optJSONObject(i) ?: continue
             val name = asset.optString("name").trim()
             val url = asset.optString("browser_download_url").trim()
-            if (name.equals("SHA256SUMS.txt", ignoreCase = true) && url.startsWith("https://")) {
+            if (name == "SHA256SUMS.txt" && url == sha256SumsUrl(json.optString("tag_name"))) {
                 return url
             }
         }
@@ -169,7 +170,7 @@ object UpdateCheck {
                 conn.instanceFollowRedirects = false
                 conn.connectTimeout = timeoutMs
                 conn.readTimeout = timeoutMs
-                conn.setRequestProperty("User-Agent", "AliceHub")
+                conn.setRequestProperty("User-Agent", "AliceHub-Duo")
                 try {
                     val code = conn.responseCode
                     if (code == HttpURLConnection.HTTP_MOVED_PERM ||
@@ -214,7 +215,7 @@ object UpdateCheck {
         currentCommit: String,
         lang: String = "zh"
     ): ReleaseInfo? {
-        val pkgs = json.optJSONObject("packages")?.optJSONArray(PACKAGE_ID) ?: return null
+        val pkgs = json.optJSONObject("packages")?.optJSONArray(BuildConfig.APPLICATION_ID) ?: return null
         var best: JSONObject? = null
         var bestTag: String? = null
         var bestCode = -1
@@ -246,10 +247,10 @@ object UpdateCheck {
 
         val notes = extractFdroidWhatsNew(json, lang)
         val mirrorUrl = "$STORE_FDROID_REPO_BASE$apkName"
-        val githubUrl = "https://github.com/TomorrowX6/AliceHub/releases/download/$tag/$apkName"
+        val githubUrl = "$RELEASES/download/$tag/$apkName"
         return ReleaseInfo(
             tag = tag,
-            title = "AliceHub $tag",
+            title = "AliceHub-Duo $tag",
             notes = notes,
             releaseUrl = releaseUrl(tag),
             downloadUrls = listOf(mirrorUrl, githubUrl),
@@ -260,7 +261,7 @@ object UpdateCheck {
     }
 
     fun mergeFdroidMirror(release: ReleaseInfo, fdroidJson: JSONObject?): ReleaseInfo {
-        val pkgs = fdroidJson?.optJSONObject("packages")?.optJSONArray(PACKAGE_ID) ?: return release
+        val pkgs = fdroidJson?.optJSONObject("packages")?.optJSONArray(BuildConfig.APPLICATION_ID) ?: return release
         for (i in 0 until pkgs.length()) {
             val pkg = pkgs.optJSONObject(i) ?: continue
             val verName = pkg.optString("versionName").trim()
@@ -268,6 +269,7 @@ object UpdateCheck {
             if (!isSafeApkFilename(apkName)) continue
             val pkgTag = extractFdroidReleaseTag(verName, apkName) ?: continue
             if (!pkgTag.equals(release.tag, ignoreCase = true)) continue
+            if (apkName != release.apkName) continue
             val mirrorUrl = "$STORE_FDROID_REPO_BASE$apkName"
             val mergedUrls = LinkedHashSet<String>().apply {
                 add(mirrorUrl)
@@ -290,7 +292,8 @@ object UpdateCheck {
 
     private fun extractFdroidWhatsNew(json: JSONObject, lang: String): String {
         val apps = json.optJSONArray("apps") ?: return ""
-        val app = apps.optJSONObject(0) ?: return ""
+        val app = (0 until apps.length()).asSequence().mapNotNull { apps.optJSONObject(it) }
+            .firstOrNull { it.optString("packageName") == BuildConfig.APPLICATION_ID } ?: return ""
         val localized = app.optJSONObject("localized") ?: return ""
         val preferred = when {
             lang.startsWith("zh", ignoreCase = true) -> listOf("zh-CN", "en-US", "ja-JP")
@@ -309,7 +312,7 @@ object UpdateCheck {
         try {
             connection.connectTimeout = timeoutMs
             connection.readTimeout = timeoutMs
-            connection.setRequestProperty("User-Agent", "AliceHub")
+            connection.setRequestProperty("User-Agent", "AliceHub-Duo")
             connection.setRequestProperty("Accept", "application/vnd.github+json, application/json")
             if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
             return connection.inputStream.bufferedReader().use { JSONObject(it.readText()) }

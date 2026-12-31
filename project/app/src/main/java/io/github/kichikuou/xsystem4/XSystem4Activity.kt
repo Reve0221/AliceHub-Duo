@@ -1121,19 +1121,31 @@ class XSystem4Activity : SDLActivity() {
     }
 
     /**
-     * 将游戏音频焦点、音量键控制流与 SDL 音频上下文显式绑定到当前主画面 (XSystem4Activity) 所在屏幕。
+     * 将游戏音频焦点与音量键控制流绑定到当前主画面 (XSystem4Activity) 所在屏幕。
+     * 仅在启用双屏且开启音频绑定、并检测到物理副屏时生效，避免影响单屏用户与后台媒体。
      */
     internal fun rebindGameAudioToCurrentDisplay() {
         if (isFinishing || isDestroyed) return
+        val cfg = DualScreenConfig.load(this)
+        if (!cfg.enabled || !cfg.bindAudioToGameDisplay) {
+            releaseGameAudioFocus()
+            return
+        }
+        val curDisp = DualScreenDisplayDetector.getCurrentDisplayId(this)
+        val hasDualScreen = curDisp != Display.DEFAULT_DISPLAY ||
+            DualScreenDisplayDetector.findSecondaryDisplay(this, excludeDisplayId = curDisp) != null
+        if (!hasDualScreen) {
+            releaseGameAudioFocus()
+            return
+        }
         runOnUiThread {
-            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (isFinishing || isDestroyed || !isActivityResumed) return@runOnUiThread
             try {
                 volumeControlStream = AudioManager.STREAM_MUSIC
             } catch (_: Throwable) {
             }
-            try {
-                SDLAudioManager.setContext(this)
-            } catch (_: Throwable) {
+            if (gameAudioFocusRequest != null) {
+                return@runOnUiThread
             }
             try {
                 val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return@runOnUiThread
@@ -1141,14 +1153,22 @@ class XSystem4Activity : SDLActivity() {
                     .setUsage(AudioAttributes.USAGE_GAME)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
-                val req = gameAudioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                     .setAudioAttributes(attrs)
                     .setAcceptsDelayedFocusGain(true)
                     .setWillPauseWhenDucked(false)
-                    .setOnAudioFocusChangeListener { }
+                    .setOnAudioFocusChangeListener { change ->
+                        if (change == AudioManager.AUDIOFOCUS_LOSS) {
+                            releaseGameAudioFocus()
+                        }
+                    }
                     .build()
-                    .also { gameAudioFocusRequest = it }
-                am.requestAudioFocus(req)
+                val granted = am.requestAudioFocus(req)
+                if (granted == AudioManager.AUDIOFOCUS_REQUEST_GRANTED ||
+                    granted == AudioManager.AUDIOFOCUS_REQUEST_DELAYED
+                ) {
+                    gameAudioFocusRequest = req
+                }
             } catch (_: Throwable) {
             }
         }
@@ -1184,12 +1204,10 @@ class XSystem4Activity : SDLActivity() {
         val targetDisplayId = DualScreenDisplayDetector.findSecondaryDisplay(this, excludeDisplayId = currentDisplayId)?.displayId
             ?: if (currentDisplayId != Display.DEFAULT_DISPLAY) Display.DEFAULT_DISPLAY else return false
 
+        if (targetDisplayId == currentDisplayId) return false
+
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
-            // 记录新的上下屏位置偏好
-            DualScreenConfig.update(this) {
-                it.copy(preferGameOnSecondaryDisplay = targetDisplayId != Display.DEFAULT_DISPLAY)
-            }
             dualScreenController?.prepareForScreenSwap()
             window?.decorView?.postDelayed({
                 if (isFinishing || isDestroyed) return@postDelayed
@@ -1208,6 +1226,9 @@ class XSystem4Activity : SDLActivity() {
                     startActivity(swapIntent, opts)
                 } catch (t: Throwable) {
                     Log.w("XSystem4Activity", "Screen swap to display $targetDisplayId failed", t)
+                    DualScreenConfig.update(this) {
+                        it.copy(preferGameOnSecondaryDisplay = targetDisplayId != Display.DEFAULT_DISPLAY)
+                    }
                     Toast.makeText(
                         this,
                         GamepadBridge.tr(
@@ -2395,6 +2416,10 @@ class XSystem4Activity : SDLActivity() {
         super.onNewIntent(intent)
         modifierOverlay?.cancelPendingForceExit()
         if (intent.getBooleanExtra(EXTRA_DUAL_SCREEN_SWAP, false)) {
+            val landedDisplayId = DualScreenDisplayDetector.getCurrentDisplayId(this)
+            DualScreenConfig.update(this) {
+                it.copy(preferGameOnSecondaryDisplay = landedDisplayId != Display.DEFAULT_DISPLAY)
+            }
             applyImmersiveFullscreen()
             rebindGameAudioToCurrentDisplay()
             requestNativeRedrawSafely()
@@ -2477,6 +2502,7 @@ class XSystem4Activity : SDLActivity() {
         traceEditorReturn("onPause.begin")
         isActivityResumed = false
         dualScreenController?.onActivityPause()
+        releaseGameAudioFocus()
         developerDebugHud?.onPause()
         aiTranslatorOverlay?.onActivityPause()
         releaseActiveInputs()

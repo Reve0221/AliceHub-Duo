@@ -122,14 +122,14 @@ jobs:
           chmod +x ./build-shared-libs.sh ./collect-licenses.sh
           ./build-shared-libs.sh
 
-      - name: Run Dual-Screen Unit Tests
+      - name: Run Android Unit Tests
         run: |
           set -euo pipefail
           cd project
           sed -i 's/\r$//' ./gradlew
           chmod +x ./gradlew
           for attempt in 1 2 3; do
-            if ./gradlew testDebugUnitTest --tests "io.github.kichikuou.xsystem4.DualScreenSupportTest"; then
+            if ./gradlew testDebugUnitTest --tests "io.github.kichikuou.xsystem4.DualScreenSupportTest" --tests "io.github.kichikuou.xsystem4.PrivacySettingsTest" --tests "io.github.kichikuou.xsystem4.UpdateCheckTest"; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -248,3 +248,44 @@ jobs:
           name: ${{ steps.build_apk.outputs.signed == 'true' && 'AliceHub-Duo-arm64-v8a' || 'AliceHub-Duo-arm64-v8a-debug-signed' }}
           path: ${{ steps.build_apk.outputs.signed == 'true' && 'AliceHub-Duo-arm64-v8a.apk' || 'AliceHub-Duo-arm64-v8a-debug-signed.apk' }}
           if-no-files-found: error
+
+    outputs:
+      signed: ${{ steps.build_apk.outputs.signed }}
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download APK Artifact
+        uses: actions/download-artifact@v6
+        with:
+          name: ${{ needs.build.outputs.signed == 'true' && 'AliceHub-Duo-arm64-v8a' || 'AliceHub-Duo-arm64-v8a-debug-signed' }}
+          path: release-assets
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          APK_FILE=$(ls -1 AliceHub-Duo-*.apk | head -n 1)
+          if [ -z "${APK_FILE}" ] || [ ! -f "${APK_FILE}" ]; then
+            echo "::error::APK artifact not found in release-assets"
+            exit 1
+          fi
+          sha256sum "${APK_FILE}" > SHA256SUMS.txt
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" "${APK_FILE}" SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG_NAME}" "${APK_FILE}" SHA256SUMS.txt \
+              --title "AliceHub-Duo ${TAG_NAME}" \
+              --generate-notes
+          fi

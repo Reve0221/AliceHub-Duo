@@ -2,6 +2,8 @@
 
 Guidance for coding agents working in **AliceHub-Duo** (`Reve0221/AliceHub-Duo`), an Android-only fork of AliceHub for AliceSoft System 1–4 games with dedicated **dual-screen Android handheld support** (targeting **Retroid Pocket Duo / Duo Lite Plus** and compatible dual-screen Android devices).
 
+> **AI-Assisted Development Notice / AI 编程声明**: Dual-screen customizations, Android-only repository trimming, CI/build adjustments, and upstream merges in AliceHub-Duo are actively developed with AI coding assistance. All AI-authored changes must be verified against Android multi-process lifecycle safety, dual-screen focus/input isolation, unit tests, and release builds before shipping, and fork-specific issues must not be directed to upstream `TomorrowX6/AliceHub`.
+
 ## Repository Layout
 
 - `project/` — Android app (`arm64-v8a`, Kotlin/Java, Gradle, `minSdk 26`, `targetSdk 34`).

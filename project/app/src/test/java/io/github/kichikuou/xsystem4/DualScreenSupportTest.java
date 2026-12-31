@@ -300,4 +300,67 @@ public class DualScreenSupportTest {
         assertTrue(DualScreenDisplayDetector.INSTANCE.canHostPresentation(rpDuoBottom));
         assertFalse(DualScreenDisplayDetector.INSTANCE.canHostPresentation(rpDuoBottomNoFlag));
     }
+
+    @Test
+    public void addressBarRejectsDangerousFileAndJavascriptSchemes() {
+        String fileAttempt = DualScreenConfig.INSTANCE.resolveAddressBarInput(
+                "file:///data/data/io.github.alicehub.duo/files/dual_screen_config.json",
+                DualScreenConfig.SEARCH_BING
+        );
+        assertTrue(fileAttempt.startsWith("https://www.bing.com/search?q="));
+
+        String jsAttempt = DualScreenConfig.INSTANCE.resolveAddressBarInput(
+                "javascript:alert(1)",
+                DualScreenConfig.SEARCH_BING
+        );
+        assertTrue(jsAttempt.startsWith("https://www.bing.com/search?q="));
+    }
+
+    @Test
+    public void displayModeAndBindAudioTransitionsStayConsistent() {
+        DualScreenSettings initial = new DualScreenSettings();
+        assertEquals(DualScreenConfig.MODE_PRESENTATION, initial.getDisplayMode());
+        assertTrue(initial.getBindAudioToGameDisplay());
+
+        DualScreenSettings activityMode = DualScreenConfig.INSTANCE.withDisplayMode(
+                initial, DualScreenConfig.MODE_AUTO_ACTIVITY
+        );
+        assertEquals(DualScreenConfig.MODE_AUTO_ACTIVITY, activityMode.getDisplayMode());
+        assertFalse(activityMode.getBindAudioToGameDisplay());
+
+        DualScreenSettings rebound = DualScreenConfig.INSTANCE.withBindAudio(activityMode, true);
+        assertTrue(rebound.getBindAudioToGameDisplay());
+        assertEquals(DualScreenConfig.MODE_PRESENTATION, rebound.getDisplayMode());
+    }
+
+    @Test
+    public void rapidSameLengthSensitivityUpdatesNeverServeStaleCache() {
+        Context ctx = RuntimeEnvironment.getApplication();
+        DualScreenConfig.INSTANCE.save(ctx, new DualScreenSettings(
+                true, DualScreenConfig.MODE_PRESENTATION, true,
+                DualScreenConfig.TOUCHPAD_RELATIVE, 120, true,
+                DualScreenConfig.TAB_TOUCHPAD, DualScreenConfig.SEARCH_BING, true, true, false
+        ));
+        assertEquals(120, DualScreenConfig.INSTANCE.load(ctx).getTouchpadSensitivityPct());
+
+        DualScreenConfig.INSTANCE.save(ctx, new DualScreenSettings(
+                true, DualScreenConfig.MODE_PRESENTATION, true,
+                DualScreenConfig.TOUCHPAD_RELATIVE, 150, true,
+                DualScreenConfig.TAB_TOUCHPAD, DualScreenConfig.SEARCH_BING, true, true, false
+        ));
+        assertEquals(150, DualScreenConfig.INSTANCE.load(ctx).getTouchpadSensitivityPct());
+    }
+
+    @Test
+    public void newMouseButtonPressCancelsPendingDelayedClickRelease() {
+        DualScreenSessionBridge.INSTANCE.sendMouseClick(MotionEvent.BUTTON_PRIMARY, 60L);
+        assertTrue(DualScreenSessionBridge.INSTANCE.hasPendingMouseReleaseForTest(MotionEvent.BUTTON_PRIMARY));
+
+        // 模拟 35ms 后第二次按下进入拖动：必须立刻取消前一次点击的延迟抬起任务
+        DualScreenSessionBridge.INSTANCE.sendMouseButton(MotionEvent.BUTTON_PRIMARY, true);
+        assertFalse(DualScreenSessionBridge.INSTANCE.hasPendingMouseReleaseForTest(MotionEvent.BUTTON_PRIMARY));
+
+        DualScreenSessionBridge.INSTANCE.releaseAllMouseButtons();
+        assertFalse(DualScreenSessionBridge.INSTANCE.hasPendingMouseReleaseForTest(MotionEvent.BUTTON_PRIMARY));
+    }
 }

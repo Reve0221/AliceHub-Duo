@@ -36,7 +36,10 @@ internal class DualScreenPresentation(
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window?.let { w ->
+            PrivacyPreferences.applySecureScreen(context, w)
+            GameScreenOn.applyFromSettings(context, w)
+        }
         setWindowInputFocusable(false)
 
         val console = DualScreenConsoleView(
@@ -52,12 +55,17 @@ internal class DualScreenPresentation(
 
     override fun onStart() {
         super.onStart()
+        window?.let { w ->
+            PrivacyPreferences.applySecureScreen(context, w)
+            GameScreenOn.applyFromSettings(context, w)
+        }
         applyImmersiveFullscreen()
         DualScreenSessionBridge.registerCompanionCloser(display.displayId, closer)
         consoleView?.startMonitoring()
     }
 
     override fun onStop() {
+        setWindowInputFocusable(false)
         consoleView?.releaseResources()
         consoleView = null
         DualScreenSessionBridge.unregisterCompanionCloser(closer)
@@ -102,13 +110,13 @@ internal class DualScreenPresentation(
         }
     }
 
-    private fun isGamepadEventSource(source: Int): Boolean =
+    private fun isGamepadMotionSource(source: Int): Boolean =
         (source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
             (source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
             (source and InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (isGamepadEventSource(event.source)) {
+        if (GamepadBridge.isGamepadKeyEvent(event) || isGamepadMotionSource(event.source)) {
             if (DualScreenSessionBridge.forwardGamepadKeyEvent(event)) {
                 return true
             }
@@ -117,7 +125,7 @@ internal class DualScreenPresentation(
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-        if (isGamepadEventSource(ev.source)) {
+        if (isGamepadMotionSource(ev.source)) {
             if (DualScreenSessionBridge.forwardGamepadMotionEvent(ev)) {
                 return true
             }

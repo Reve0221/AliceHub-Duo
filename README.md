@@ -8,6 +8,11 @@
 
 **AliceHub-Duo** 是基于 [TomorrowX6/AliceHub](https://github.com/TomorrowX6/AliceHub) 精简并深度定制的 **Android 专用分支**，移除了 iOS / macOS / Switch / Linux 等非安卓开发内容，并针对 **Retroid Pocket Duo / Duo Lite Plus** 等双屏 Android 掌机加入了参考 **DroidDeck** 风格的原生下屏伴侣控制台。
 
+> **AI 编程声明（AI-Assisted Development Notice）**
+> 本分支（AliceHub-Duo）的双屏掌机伴侣控制台、非 Android 平台精简、构建/CI 适配及上游合并维护等定制内容，均深度借助 AI 编程工具辅助完成（AI-Assisted Coding）。尽管每次改动都会经过编译、单元测试与人工核验，但受限于双屏 Android 硬件碎片化及 AI 生成代码的潜在边界问题，仍可能存在未覆盖的兼容性缺陷。
+> - 使用前建议定期备份本地与云端游戏存档；
+> - 如遇本分支定制功能（尤其是双屏控制台、切屏、签名包名等）相关问题，请在本仓库提交 Issue，**切勿向上游 `TomorrowX6/AliceHub` 或各底层引擎仓库反馈本分支引入的问题**。
+
 > 应用不包含任何游戏本体，请自行准备合法取得的游戏文件。
 
 ## 核心特性

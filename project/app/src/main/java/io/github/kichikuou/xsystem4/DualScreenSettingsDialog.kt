@@ -100,7 +100,7 @@ internal object DualScreenSettingsDialog {
             return sw
         }
 
-        fun addChoiceRow(title: String, currentLabel: () -> String, onClick: (TextView) -> Unit) {
+        fun addChoiceRow(title: String, currentLabel: () -> String, onClick: (TextView) -> Unit): TextView {
             val row = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -128,6 +128,7 @@ internal object DualScreenSettingsDialog {
             row.addView(label)
             row.addView(valBtn)
             root.addView(row)
+            return valBtn
         }
 
         addSwitchRow(
@@ -138,17 +139,24 @@ internal object DualScreenSettingsDialog {
             onConfigChanged()
         }
 
-        addSwitchRow(
+        var bindAudioSwitch: Switch? = null
+        var displayModeBadge: TextView? = null
+        var syncingControls = false
+
+        fun displayModeLabel(m: String): String = when (m) {
+            DualScreenConfig.MODE_AUTO_ACTIVITY -> tr("独立副屏窗口", "独立サブ画面", "Secondary Activity")
+            else -> tr("Presentation（音频绑主屏）", "Presentation（音声固定）", "Presentation (Audio Bound)")
+        }
+
+        bindAudioSwitch = addSwitchRow(
             tr("游戏音频绑定主画面所在地（RP Duo 推荐）", "音声をゲーム主画面へ固定（推奨）", "Bind Game Audio to Main Display"),
             cfg.bindAudioToGameDisplay
         ) { checked ->
-            cfg = DualScreenConfig.save(
-                activity,
-                cfg.copy(
-                    bindAudioToGameDisplay = checked,
-                    displayMode = if (checked) DualScreenConfig.MODE_PRESENTATION else cfg.displayMode
-                )
-            )
+            if (syncingControls) return@addSwitchRow
+            cfg = DualScreenConfig.save(activity, DualScreenConfig.withBindAudio(cfg, checked))
+            syncingControls = true
+            displayModeBadge?.text = displayModeLabel(cfg.displayMode)
+            syncingControls = false
             onConfigChanged()
         }
 
@@ -184,12 +192,7 @@ internal object DualScreenSettingsDialog {
             onConfigChanged()
         }
 
-        fun displayModeLabel(m: String): String = when (m) {
-            DualScreenConfig.MODE_AUTO_ACTIVITY -> tr("独立副屏窗口", "独立サブ画面", "Secondary Activity")
-            else -> tr("Presentation（音频绑主屏）", "Presentation（音声固定）", "Presentation (Audio Bound)")
-        }
-
-        addChoiceRow(
+        displayModeBadge = addChoiceRow(
             tr("副屏承载方式", "サブ画面モード", "Display Backend"),
             { displayModeLabel(cfg.displayMode) }
         ) { badge ->
@@ -198,8 +201,11 @@ internal object DualScreenSettingsDialog {
             } else {
                 DualScreenConfig.MODE_AUTO_ACTIVITY
             }
-            cfg = DualScreenConfig.save(activity, cfg.copy(displayMode = next))
-            badge.text = displayModeLabel(next)
+            cfg = DualScreenConfig.save(activity, DualScreenConfig.withDisplayMode(cfg, next))
+            syncingControls = true
+            badge.text = displayModeLabel(cfg.displayMode)
+            bindAudioSwitch?.isChecked = cfg.bindAudioToGameDisplay
+            syncingControls = false
             onConfigChanged()
         }
 

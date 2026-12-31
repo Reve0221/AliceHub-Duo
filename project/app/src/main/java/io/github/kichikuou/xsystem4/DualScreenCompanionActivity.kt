@@ -1,6 +1,7 @@
 package io.github.kichikuou.xsystem4
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.Display
@@ -40,10 +41,20 @@ class DualScreenCompanionActivity : Activity() {
             DualScreenDisplayDetector.getCurrentDisplayId(this)
         ) ?: Display.INVALID_DISPLAY
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        PrivacyPreferences.applySecureScreen(this)
+        GameScreenOn.applyFromSettings(this, window)
         if (!isPreviewMode) {
             setWindowInputFocusable(false)
         }
+
+        mountConsole()
+    }
+
+    private fun mountConsole() {
+        closerCallback?.let { DualScreenSessionBridge.unregisterCompanionCloser(it) }
+        closerCallback = null
+        consoleView?.releaseResources()
+        consoleView = null
 
         val console = DualScreenConsoleView(
             context = this,
@@ -76,18 +87,44 @@ class DualScreenCompanionActivity : Activity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val nextPreview = intent.getBooleanExtra(EXTRA_PREVIEW_MODE, false)
+        val nextDisplayId = intent.getIntExtra(
+            EXTRA_TARGET_DISPLAY_ID,
+            DualScreenDisplayDetector.getCurrentDisplayId(this)
+        )
+        if (nextPreview != isPreviewMode || nextDisplayId != targetDisplayId) {
+            isPreviewMode = nextPreview
+            targetDisplayId = nextDisplayId
+            setWindowInputFocusable(isPreviewMode)
+            mountConsole()
+            consoleView?.startMonitoring()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        PrivacyPreferences.applySecureScreen(this)
+        GameScreenOn.applyFromSettings(this, window)
         applyImmersiveFullscreen()
         consoleView?.startMonitoring()
     }
 
     override fun onPause() {
+        if (!isPreviewMode) {
+            setWindowInputFocusable(false)
+        }
+        consoleView?.clearAllInputFocus()
         consoleView?.stopMonitoring()
         super.onPause()
     }
 
     override fun onDestroy() {
+        if (!isPreviewMode) {
+            setWindowInputFocusable(false)
+        }
         closerCallback?.let { DualScreenSessionBridge.unregisterCompanionCloser(it) }
         closerCallback = null
         consoleView?.releaseResources()
@@ -131,13 +168,13 @@ class DualScreenCompanionActivity : Activity() {
         }
     }
 
-    private fun isGamepadEventSource(source: Int): Boolean =
+    private fun isGamepadMotionSource(source: Int): Boolean =
         (source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
             (source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
             (source and InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (!isPreviewMode && isGamepadEventSource(event.source)) {
+        if (!isPreviewMode && (GamepadBridge.isGamepadKeyEvent(event) || isGamepadMotionSource(event.source))) {
             if (DualScreenSessionBridge.forwardGamepadKeyEvent(event)) {
                 return true
             }
@@ -146,7 +183,7 @@ class DualScreenCompanionActivity : Activity() {
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-        if (!isPreviewMode && isGamepadEventSource(ev.source)) {
+        if (!isPreviewMode && isGamepadMotionSource(ev.source)) {
             if (DualScreenSessionBridge.forwardGamepadMotionEvent(ev)) {
                 return true
             }

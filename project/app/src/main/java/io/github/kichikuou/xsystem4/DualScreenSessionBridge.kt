@@ -21,6 +21,8 @@ import org.libsdl.app.SDLActivity
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 下屏性能监控瞬时快照。
@@ -87,8 +89,36 @@ object DualScreenSessionBridge {
 
     private val mouseStateLock = Any()
     private var pressedMouseButtonsMask: Int = 0
+    private val pendingMouseReleases = mutableMapOf<Int, Runnable>()
+    private val keyStateLock = Any()
+    private val pendingKeyReleases = mutableMapOf<Int, Runnable>()
     @Volatile
     private var legacyCtrlKeyLatched: Boolean = false
+
+    private val telemetryExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "DualScreenTelemetry").apply { isDaemon = true }
+    }
+    private val telemetrySampling = AtomicBoolean(false)
+    @Volatile
+    private var lastHeavySampleElapsedMs: Long = 0L
+    @Volatile
+    private var cachedAvailRamMb: Long = 0L
+    @Volatile
+    private var cachedTotalRamMb: Long = 0L
+    @Volatile
+    private var cachedCpuMaxMhz: Int = 0
+    @Volatile
+    private var cachedCpuAvgMhz: Int = 0
+    @Volatile
+    private var cachedCpuCores: Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+    @Volatile
+    private var cachedBatteryPct: Int = -1
+    @Volatile
+    private var cachedBatteryCharging: Boolean = false
+    @Volatile
+    private var cachedBatteryTempC: Float = 0f
+    @Volatile
+    private var cachedBatteryCurrentMa: Int? = null
 
     /**
      * 计算 SDL2 Android_OnMouse 所需的最新按钮位掩码（与 SDL_androidmouse.c 保持严格一致）：
@@ -189,6 +219,8 @@ object DualScreenSessionBridge {
         if (companionCloser === closer) {
             companionCloser = null
             activeSecondaryDisplayId = Display.INVALID_DISPLAY
+            releaseAllMouseButtons()
+            currentGameActivity()?.updateDualScreenCursor(cursorNormX, cursorNormY, false)
             currentGameActivity()?.onDualScreenCompanionStateChanged(active = false)
         }
     }
@@ -210,6 +242,8 @@ object DualScreenSessionBridge {
         val closer = companionCloser
         companionCloser = null
         activeSecondaryDisplayId = Display.INVALID_DISPLAY
+        releaseAllMouseButtons()
+        currentGameActivity()?.updateDualScreenCursor(cursorNormX, cursorNormY, false)
         if (closer != null) {
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 try {
@@ -314,6 +348,12 @@ object DualScreenSessionBridge {
     }
 
     fun sendMouseButton(button: Int, down: Boolean) {
+        val canceledRunnable = synchronized(mouseStateLock) {
+            pendingMouseReleases.remove(button)
+        }
+        if (canceledRunnable != null) {
+            mainHandler.removeCallbacks(canceledRunnable)
+        }
         val act = currentGameActivity() ?: return
         val (changed, nextMask) = synchronized(mouseStateLock) {
             val res = computeNextMouseButtonMask(pressedMouseButtonsMask, button, down)
@@ -337,10 +377,16 @@ object DualScreenSessionBridge {
     }
 
     fun releaseAllMouseButtons() {
+        val pendingList = mutableListOf<Runnable>()
         val prevMask = synchronized(mouseStateLock) {
+            pendingList.addAll(pendingMouseReleases.values)
+            pendingMouseReleases.clear()
             val old = pressedMouseButtonsMask
             pressedMouseButtonsMask = 0
             old
+        }
+        for (r in pendingList) {
+            mainHandler.removeCallbacks(r)
         }
         if (prevMask == 0 || !isGameSessionLive()) return
         val (sw, sh) = resolveSurfaceDimensions()
@@ -365,9 +411,32 @@ object DualScreenSessionBridge {
 
     fun sendMouseClick(button: Int, holdMs: Long = 60L) {
         sendMouseButton(button, true)
-        mainHandler.postDelayed({
-            sendMouseButton(button, false)
-        }, holdMs)
+        val releaseRunnable = object : Runnable {
+            override fun run() {
+                val shouldRelease = synchronized(mouseStateLock) {
+                    if (pendingMouseReleases[button] === this) {
+                        pendingMouseReleases.remove(button)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldRelease) {
+                    sendMouseButton(button, false)
+                }
+            }
+        }
+        val prev = synchronized(mouseStateLock) {
+            pendingMouseReleases.put(button, releaseRunnable)
+        }
+        if (prev != null) {
+            mainHandler.removeCallbacks(prev)
+        }
+        mainHandler.postDelayed(releaseRunnable, holdMs)
+    }
+
+    fun hasPendingMouseReleaseForTest(button: Int): Boolean = synchronized(mouseStateLock) {
+        pendingMouseReleases.containsKey(button)
     }
 
     fun sendMouseWheel(deltaY: Float) {
@@ -381,6 +450,12 @@ object DualScreenSessionBridge {
     // ==================== 键盘 & 文本注入 ====================
 
     fun sendKey(keyCode: Int, down: Boolean) {
+        val canceled = synchronized(keyStateLock) {
+            pendingKeyReleases.remove(keyCode)
+        }
+        if (canceled != null) {
+            mainHandler.removeCallbacks(canceled)
+        }
         if (!isGameSessionLive()) return
         try {
             if (down) {
@@ -394,9 +469,28 @@ object DualScreenSessionBridge {
 
     fun sendKeyTap(keyCode: Int, holdMs: Long = 36L) {
         sendKey(keyCode, true)
-        mainHandler.postDelayed({
-            sendKey(keyCode, false)
-        }, holdMs)
+        val releaseRunnable = object : Runnable {
+            override fun run() {
+                val shouldRelease = synchronized(keyStateLock) {
+                    if (pendingKeyReleases[keyCode] === this) {
+                        pendingKeyReleases.remove(keyCode)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldRelease) {
+                    sendKey(keyCode, false)
+                }
+            }
+        }
+        val prev = synchronized(keyStateLock) {
+            pendingKeyReleases.put(keyCode, releaseRunnable)
+        }
+        if (prev != null) {
+            mainHandler.removeCallbacks(prev)
+        }
+        mainHandler.postDelayed(releaseRunnable, holdMs)
     }
 
     fun commitTextToGame(text: String) {
@@ -511,7 +605,30 @@ object DualScreenSessionBridge {
 
     // ==================== 硬件与渲染性能遥测采样 ====================
 
-    fun sampleTelemetry(context: Context, isPreviewMode: Boolean): DualScreenTelemetrySnapshot {
+    fun sampleTelemetryAsync(
+        context: Context,
+        isPreviewMode: Boolean,
+        includeHeavyMetrics: Boolean,
+        onResult: (DualScreenTelemetrySnapshot) -> Unit
+    ) {
+        if (!telemetrySampling.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext
+        telemetryExecutor.execute {
+            try {
+                val snap = sampleTelemetry(appCtx, isPreviewMode, includeHeavyMetrics)
+                mainHandler.post { onResult(snap) }
+            } catch (_: Throwable) {
+            } finally {
+                telemetrySampling.set(false)
+            }
+        }
+    }
+
+    fun sampleTelemetry(
+        context: Context,
+        isPreviewMode: Boolean,
+        includeHeavyMetrics: Boolean = true
+    ): DualScreenTelemetrySnapshot {
         val act = currentGameActivity()
         val nativeCount = if (act != null) DeveloperDebugHud.readNativeRenderedFrameCount() else -1L
         val nowNs = System.nanoTime()
@@ -540,55 +657,62 @@ object DualScreenSessionBridge {
             usingNativeFrameCounter = false
         }
 
-        val nativeMb = Debug.getNativeHeapAllocatedSize() / (1024.0 * 1024.0)
+        val nowMs = SystemClock.elapsedRealtime()
+        val shouldRefreshHeavy = (nowMs - lastHeavySampleElapsedMs) >= if (includeHeavyMetrics) 1500L else 3000L
+        if (shouldRefreshHeavy) {
+            lastHeavySampleElapsedMs = nowMs
+            try {
+                val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                if (intent != null) {
+                    val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                    val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+                    if (level >= 0) cachedBatteryPct = (level * 100) / scale
+                    val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                    cachedBatteryCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                        status == BatteryManager.BATTERY_STATUS_FULL
+                    val rawTemp = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+                    if (rawTemp > 0) cachedBatteryTempC = rawTemp / 10f
+                }
+                val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+                val uA = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: Int.MIN_VALUE
+                if (uA != Int.MIN_VALUE && uA != 0) {
+                    cachedBatteryCurrentMa = if (kotlin.math.abs(uA) > 10_000) uA / 1000 else uA
+                }
+            } catch (_: Throwable) {
+            }
+
+            if (includeHeavyMetrics) {
+                try {
+                    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                    if (am != null) {
+                        val mi = ActivityManager.MemoryInfo()
+                        am.getMemoryInfo(mi)
+                        cachedAvailRamMb = mi.availMem / (1024L * 1024L)
+                        cachedTotalRamMb = mi.totalMem / (1024L * 1024L)
+                    }
+                } catch (_: Throwable) {
+                }
+                val (cpuMax, cpuAvg, cpuCores) = readCpuFrequenciesMhz()
+                cachedCpuMaxMhz = cpuMax
+                cachedCpuAvgMhz = cpuAvg
+                cachedCpuCores = cpuCores
+            }
+        }
+
+        val nativeMb = if (includeHeavyMetrics) Debug.getNativeHeapAllocatedSize() / (1024.0 * 1024.0) else 0.0
         val rt = Runtime.getRuntime()
-        val jvmMb = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0)
-
-        var availRamMb = 0L
-        var totalRamMb = 0L
-        try {
-            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-            if (am != null) {
-                val mi = ActivityManager.MemoryInfo()
-                am.getMemoryInfo(mi)
-                availRamMb = mi.availMem / (1024L * 1024L)
-                totalRamMb = mi.totalMem / (1024L * 1024L)
-            }
-        } catch (_: Throwable) {
-        }
-
-        var batteryPct = -1
-        var charging = false
-        var tempC = 0f
-        var currentMa: Int? = null
-        try {
-            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            if (intent != null) {
-                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-                if (level >= 0) batteryPct = (level * 100) / scale
-                val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-                charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                    status == BatteryManager.BATTERY_STATUS_FULL
-                val rawTemp = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
-                if (rawTemp > 0) tempC = rawTemp / 10f
-            }
-            val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-            val uA = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: Int.MIN_VALUE
-            if (uA != Int.MIN_VALUE && uA != 0) {
-                currentMa = if (kotlin.math.abs(uA) > 10_000) uA / 1000 else uA
-            }
-        } catch (_: Throwable) {
-        }
-
-        val (cpuMaxMhz, cpuAvgMhz, cpuCores) = readCpuFrequenciesMhz()
+        val jvmMb = if (includeHeavyMetrics) (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0) else 0.0
 
         val (sw, sh) = resolveSurfaceDimensions()
         val primaryRes = if (act != null) "${sw.toInt()}×${sh.toInt()}" else "Preview"
-        val secondaryDesc = DualScreenDisplayDetector.listDisplays(context)
-            .firstOrNull { it.displayId == activeSecondaryDisplayId }
-            ?.shortSummary()
-            ?: if (isPreviewMode) "Single-Screen Preview" else "Display #$activeSecondaryDisplayId"
+        val secondaryDesc = if (includeHeavyMetrics) {
+            DualScreenDisplayDetector.listDisplays(context)
+                .firstOrNull { it.displayId == activeSecondaryDisplayId }
+                ?.shortSummary()
+                ?: if (isPreviewMode) "Single-Screen Preview" else "Display #$activeSecondaryDisplayId"
+        } else {
+            "Display #$activeSecondaryDisplayId"
+        }
 
         return DualScreenTelemetrySnapshot(
             fps = lastMeasuredFps,
@@ -598,15 +722,15 @@ object DualScreenSessionBridge {
             gameSpeedPct = getGameSpeedPercent(context),
             nativeHeapMb = nativeMb,
             jvmHeapMb = jvmMb,
-            sysAvailRamMb = availRamMb,
-            sysTotalRamMb = totalRamMb,
-            batteryPct = batteryPct,
-            batteryCharging = charging,
-            batteryTempC = tempC,
-            batteryCurrentMa = currentMa,
-            cpuMaxMhz = cpuMaxMhz,
-            cpuAvgMhz = cpuAvgMhz,
-            cpuCoresOnline = cpuCores,
+            sysAvailRamMb = cachedAvailRamMb,
+            sysTotalRamMb = cachedTotalRamMb,
+            batteryPct = cachedBatteryPct,
+            batteryCharging = cachedBatteryCharging,
+            batteryTempC = cachedBatteryTempC,
+            batteryCurrentMa = cachedBatteryCurrentMa,
+            cpuMaxMhz = cachedCpuMaxMhz,
+            cpuAvgMhz = cachedCpuAvgMhz,
+            cpuCoresOnline = cachedCpuCores,
             primaryResolution = primaryRes,
             secondaryDisplaySummary = secondaryDesc,
             isPreviewMode = isPreviewMode
@@ -690,20 +814,26 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
         val delayMs = if (swapInProgress) 280L else 160L
         mainHandler.postDelayed({
             swapInProgress = false
-            activity.rebindGameAudioToCurrentDisplay()
             syncSecondaryScreen()
+            activity.rebindGameAudioToCurrentDisplay()
         }, delayMs)
     }
 
     fun onActivityPause() {
         resumed = false
-        // 当玩家切到多任务或退出桌面时关闭 Presentation，避免残留占用副屏
-        dismissPresentationOnly()
+        mainHandler.removeCallbacksAndMessages(null)
+        // 当玩家切到多任务或退出桌面时关闭副屏承载（含 Presentation 与非预览伴侣 Activity），避免残留占用副屏
+        if (!swapInProgress) {
+            dismissSecondaryScreen()
+        } else {
+            dismissPresentationOnly()
+        }
     }
 
     fun onActivityDestroy() {
         resumed = false
         swapInProgress = false
+        mainHandler.removeCallbacksAndMessages(null)
         unregisterDisplayListener()
         dismissSecondaryScreen()
         DualScreenSessionBridge.detachGameActivity(activity)
@@ -715,11 +845,21 @@ internal class DualScreenHostController(private val activity: XSystem4Activity) 
 
     fun prepareForScreenSwap() {
         swapInProgress = true
+        mainHandler.removeCallbacksAndMessages(null)
         dismissSecondaryScreen()
+        // 防御超时：若 ROM 静默忽略了 setLaunchDisplayId，1.5 秒后自动解除 swapInProgress 避免伴侣屏永久卡死
+        mainHandler.postDelayed({
+            if (swapInProgress) {
+                swapInProgress = false
+                syncSecondaryScreen()
+                DualScreenSessionBridge.notifyCompanionStateChanged()
+            }
+        }, 1500L)
     }
 
     fun onScreenSwapArrived() {
         swapInProgress = false
+        mainHandler.removeCallbacksAndMessages(null)
         activity.rebindGameAudioToCurrentDisplay()
         mainHandler.postDelayed({
             activity.rebindGameAudioToCurrentDisplay()

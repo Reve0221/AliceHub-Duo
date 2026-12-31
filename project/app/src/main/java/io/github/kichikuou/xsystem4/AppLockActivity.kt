@@ -148,6 +148,12 @@ class AppLockActivity : ThemedActivity() {
     override fun onResume() {
         super.onResume()
         PrivacyPreferences.setWindowSecure(window, true)
+        // 另一任务栈的锁屏可能已完成验证，避免再次要求输入。
+        if (isFinishing || isDestroyed) return
+        if (!PrivacySessionController.isLocked(this)) {
+            finish()
+            return
+        }
         updateCooldownState()
     }
 

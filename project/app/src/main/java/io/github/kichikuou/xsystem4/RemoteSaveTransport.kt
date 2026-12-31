@@ -65,7 +65,6 @@ internal object NativeSyncClient {
         if (loadAttempted) return
         synchronized(this) {
             if (loadAttempted) return
-            loadAttempted = true
             try {
                 System.loadLibrary("sync_jni")
                 knownHostsFile?.let { nativeSetKnownHostsFile(it.path) }
@@ -73,6 +72,9 @@ internal object NativeSyncClient {
             } catch (t: Throwable) {
                 loaded = false
                 loadError = t
+            } finally {
+                // 完成加载和主机密钥路径配置后，才向其他线程发布结果。
+                loadAttempted = true
             }
         }
     }

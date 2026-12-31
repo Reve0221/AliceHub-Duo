@@ -1,12 +1,13 @@
 package io.github.kichikuou.xsystem4
 
-import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Typeface
+import android.os.SystemClock
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -263,6 +264,20 @@ internal class DualScreenModifierView(
         refreshModifierPanel()
     }
 
+    private var currentGenericSpec: GenericModifierSpec? = null
+    private var armedHighRiskCheatId: String? = null
+    private var armedHighRiskUntilMs: Long = 0L
+
+    fun clearCustomInputFocus() {
+        cheatCodeInput.clearFocus()
+        try {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(cheatCodeInput.windowToken, 0)
+        } catch (_: Throwable) {
+        }
+        onInputFocusRequested(false)
+    }
+
     private fun readLiveJson(): JSONObject {
         if (isPreviewMode || !DualScreenSessionBridge.isGameSessionLive()) return JSONObject()
         return try {
@@ -282,7 +297,15 @@ internal class DualScreenModifierView(
             return
         }
         try {
-            val payload = if (raw.startsWith("{")) raw else JSONObject().put("cheat", raw).toString()
+            val usesString = currentGenericSpec?.usesStringActions == true ||
+                (DualScreenSessionBridge.currentGameActivity()?.let {
+                    !it.isLegacySystem3GameCached() && it.isSystem3xGame()
+                } == true)
+            val payload = when {
+                raw.startsWith("{") -> raw
+                usesString -> raw
+                else -> JSONObject().put("cheat", raw).toString()
+            }
             GameModifierBridge.nativeApplyLiveAction(payload)
             Toast.makeText(context, tr("已发送修改指令", "適用しました", "Action applied"), Toast.LENGTH_SHORT).show()
             refreshModifierPanel()
@@ -294,6 +317,9 @@ internal class DualScreenModifierView(
     fun refreshModifierPanel() {
         val liveJson = readLiveJson()
         val profile = resolveProfile(liveJson)
+        currentGenericSpec = profile?.genericSpec
+        armedHighRiskCheatId = null
+        armedHighRiskUntilMs = 0L
 
         if (profile == null) {
             headerTitle.text = if (isPreviewMode) {
@@ -500,20 +526,28 @@ internal class DualScreenModifierView(
                 }
             }
             if (cheat.highRisk) {
-                try {
-                    AlertDialog.Builder(context)
-                        .setTitle(tr("确认高危修改", "高リスク変更の確認", "Confirm High-Risk Action"))
-                        .setMessage(
-                            "$labelText\n\n" + tr(
-                                "此操作会直接修改当前游戏进度状态，执行后无法直接撤销。",
-                                "この操作はゲーム状態を直接変更します。元に戻せません。",
-                                "This directly modifies live game state and cannot be directly undone."
-                            )
-                        )
-                        .setPositiveButton(tr("确认执行", "実行する", "Confirm")) { _, _ -> exec() }
-                        .setNegativeButton(tr("取消", "キャンセル", "Cancel"), null)
-                        .show()
-                } catch (_: Throwable) {
+                val cheatKey = "${spec.id}:${cheat.s35Action ?: cheat.toJsonString()}:$labelText"
+                val now = SystemClock.elapsedRealtime()
+                if (armedHighRiskCheatId == cheatKey && now < armedHighRiskUntilMs) {
+                    armedHighRiskCheatId = null
+                    armedHighRiskUntilMs = 0L
+                    btn.text = "⚠ $labelText"
+                    DualScreenDeckPalette.stylePill(btn, DualScreenDeckPalette.STATUS_WARN, false)
+                    exec()
+                } else {
+                    armedHighRiskCheatId = cheatKey
+                    armedHighRiskUntilMs = now + 4000L
+                    btn.text = tr("⚠ 再点确认：$labelText", "⚠ 再タップで実行：$labelText", "⚠ Tap again: $labelText")
+                    DualScreenDeckPalette.stylePill(btn, DualScreenDeckPalette.STATUS_DANGER, true)
+                    Toast.makeText(
+                        context,
+                        tr(
+                            "高危操作：4 秒内再次点击按钮确认执行（不可直接撤销）",
+                            "高リスク操作：4秒以内にもう一度押すと実行します",
+                            "High-risk action: tap again within 4s to confirm"
+                        ),
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             } else {
                 exec()
@@ -603,7 +637,7 @@ internal class DualScreenModifierView(
             )
         }
 
-        if (xsAct.isEvenicleGame()) {
+        if (xsAct.isEvenicleFamilyGame()) {
             return ResolvedModifierProfile(
                 displayName = tr("夏娃年代记 修改器", "イブニクル 改造", "Evenicle Modifier"),
                 locks = listOf(

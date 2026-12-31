@@ -39,10 +39,13 @@ internal class DualScreenConsoleView(
     private val liveStatusChip: TextView
     private val topCtrlBtn: TextView
     private val topSwapBtn: TextView
+    private val topExitGameBtn: TextView
     private val contentHost: FrameLayout
 
     private val navItems = linkedMapOf<String, LinearLayout>()
     private var currentTab: String = DualScreenConfig.load(context).defaultTab
+    private var quitArmedUntilMs: Long = 0L
+    private val disarmQuitRunnable = Runnable { disarmQuitConfirmation() }
 
     private var touchpadView: DualScreenTouchpadView? = null
     private var keyboardView: DualScreenKeyboardView? = null
@@ -56,10 +59,16 @@ internal class DualScreenConsoleView(
     private val telemetryTicker = object : Runnable {
         override fun run() {
             if (!tickerRunning) return
-            val snap = DualScreenSessionBridge.sampleTelemetry(context, isPreviewMode)
-            updateTopTelemetry(snap)
-            performanceView?.updateTelemetry(snap)
-            mainHandler.postDelayed(this, 500L)
+            val fullMetrics = currentTab == DualScreenConfig.TAB_PERFORMANCE
+            DualScreenSessionBridge.sampleTelemetryAsync(context, isPreviewMode, fullMetrics) { snap ->
+                if (!tickerRunning) return@sampleTelemetryAsync
+                updateTopTelemetry(snap)
+                if (currentTab == DualScreenConfig.TAB_PERFORMANCE) {
+                    performanceView?.updateTelemetry(snap)
+                }
+            }
+            val nextDelayMs = if (fullMetrics) 600L else 1500L
+            mainHandler.postDelayed(this, nextDelayMs)
         }
     }
 
@@ -193,7 +202,7 @@ internal class DualScreenConsoleView(
             }
         }
 
-        val topExitGameBtn = DualScreenDeckPalette.makePillButton(
+        topExitGameBtn = DualScreenDeckPalette.makePillButton(
             context,
             label = DualScreenDeckPalette.tr(context, "退出", "終了", "Exit"),
             accent = DualScreenDeckPalette.STATUS_DANGER,
@@ -320,12 +329,22 @@ internal class DualScreenConsoleView(
         return box
     }
 
+    fun clearAllInputFocus() {
+        keyboardView?.clearDirectInputFocus()
+        guideView?.clearAddressFocus()
+        modifierView?.clearCustomInputFocus()
+        onInputFocusRequested(false)
+    }
+
     fun selectTab(tabId: String) {
         if (currentTab == DualScreenConfig.TAB_KEYBOARD && tabId != DualScreenConfig.TAB_KEYBOARD) {
             keyboardView?.clearDirectInputFocus()
         }
         if (currentTab == DualScreenConfig.TAB_GUIDE && tabId != DualScreenConfig.TAB_GUIDE) {
             guideView?.clearAddressFocus()
+        }
+        if (currentTab == DualScreenConfig.TAB_MODIFIER && tabId != DualScreenConfig.TAB_MODIFIER) {
+            modifierView?.clearCustomInputFocus()
         }
         currentTab = tabId
 
@@ -460,30 +479,40 @@ internal class DualScreenConsoleView(
         liveStatusChip.text = "$fpsPart$speedPart$batPart$tempPart"
     }
 
+    private fun disarmQuitConfirmation() {
+        quitArmedUntilMs = 0L
+        mainHandler.removeCallbacks(disarmQuitRunnable)
+        topExitGameBtn.text = DualScreenDeckPalette.tr(context, "退出", "終了", "Exit")
+        DualScreenDeckPalette.stylePill(topExitGameBtn, DualScreenDeckPalette.STATUS_DANGER, false)
+    }
+
     private fun confirmAndQuitGame() {
         if (isPreviewMode || !DualScreenSessionBridge.isGameSessionLive()) {
             onCloseRequested()
             return
         }
-        try {
-            AlertDialog.Builder(context)
-                .setTitle(DualScreenDeckPalette.tr(context, "退出游戏", "ゲーム終了", "Exit Game"))
-                .setMessage(
-                    DualScreenDeckPalette.tr(
-                        context,
-                        "确定要退出当前正在运行的游戏吗？请确认游戏进度已保存。",
-                        "実行中のゲームを終了しますか？セーブ済みかご確認ください。",
-                        "Exit the running game now? Make sure your progress is saved."
-                    )
-                )
-                .setPositiveButton(DualScreenDeckPalette.tr(context, "退出游戏", "終了する", "Exit")) { _, _ ->
-                    DualScreenSessionBridge.requestQuitGame()
-                }
-                .setNegativeButton(DualScreenDeckPalette.tr(context, "取消", "キャンセル", "Cancel"), null)
-                .show()
-        } catch (_: Throwable) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < quitArmedUntilMs) {
+            disarmQuitConfirmation()
             DualScreenSessionBridge.requestQuitGame()
+            return
         }
+        // 使用内嵌 4 秒二次确认，避免 Presentation 窗口弹窗 BadTokenException 导致误退游戏
+        quitArmedUntilMs = now + 4000L
+        topExitGameBtn.text = DualScreenDeckPalette.tr(context, "再按退出", "再押で終了", "Confirm?")
+        DualScreenDeckPalette.stylePill(topExitGameBtn, DualScreenDeckPalette.STATUS_DANGER, true)
+        mainHandler.removeCallbacks(disarmQuitRunnable)
+        mainHandler.postDelayed(disarmQuitRunnable, 4000L)
+        android.widget.Toast.makeText(
+            context,
+            DualScreenDeckPalette.tr(
+                context,
+                "再次点击「再按退出」确认退出游戏（请确认已保存）",
+                "もう一度押すとゲームを終了します",
+                "Tap again within 4s to exit the game"
+            ),
+            android.widget.Toast.LENGTH_SHORT
+        ).show()
     }
 
     fun handleBackPressed(): Boolean {
@@ -495,6 +524,8 @@ internal class DualScreenConsoleView(
 
     fun releaseResources() {
         stopMonitoring()
+        disarmQuitConfirmation()
+        clearAllInputFocus()
         DualScreenSessionBridge.releaseAllMouseButtons()
         keyboardView?.releaseLatchedModifiers()
         guideView?.destroyView()

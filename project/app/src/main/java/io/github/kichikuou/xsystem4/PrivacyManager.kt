@@ -8,10 +8,118 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.Window
 import android.view.WindowManager
+import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.lang.ref.WeakReference
+import java.nio.channels.FileLock
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.security.SecureRandom
+
+internal data class PrivacyState(
+    val secure: Boolean = false,
+    val enabled: Boolean = false,
+    val salt: String = "",
+    val hash: String = "",
+    val needsUnlock: Boolean = true,
+    val failures: Int = 0,
+    val cooldownUntil: Long = 0L
+) {
+    val hasPattern get() = salt.isNotEmpty() && hash.isNotEmpty()
+    val lockEnabled get() = enabled && hasPattern
+}
+
+/** 所有进程在同一独立锁文件上串行读改写，替换数据文件不会改变锁的 inode。 */
+internal class PrivacyStore(val context: Context) {
+    private val dir = context.filesDir
+    private val file = File(dir, "privacy.json")
+
+    fun read(): PrivacyState = update { it }
+
+    fun update(change: (PrivacyState) -> PrivacyState): PrivacyState = synchronized(monitor) {
+        RandomAccessFile(File(dir, "privacy.lock"), "rw").use { guard ->
+            guard.channel.lock().use {
+                val migrate = Files.notExists(file.toPath())
+                val old = if (migrate) migratePreferences() else decode(JSONObject(file.readText()))
+                val next = change(old)
+                if (migrate || next != old) {
+                    write(next)
+                    if (migrate) legacy().edit().clear().commit()
+                }
+                next
+            }
+        }
+    }
+
+    private fun legacy() = context.getSharedPreferences("alicehub_privacy", Context.MODE_PRIVATE)
+
+    private fun migratePreferences(): PrivacyState = legacy().let {
+        PrivacyState(
+            secure = it.getBoolean("secure_screen", false),
+            enabled = it.getBoolean("app_lock_enabled", false),
+            salt = it.getString("pattern_salt", null).orEmpty(),
+            hash = it.getString("pattern_hash", null).orEmpty()
+        )
+    }
+
+    private fun decode(json: JSONObject) = PrivacyState(
+        secure = json.getBoolean("secure_screen"),
+        enabled = json.getBoolean("app_lock_enabled"),
+        salt = json.getString("pattern_salt"),
+        hash = json.getString("pattern_hash"),
+        needsUnlock = json.getBoolean("needs_unlock"),
+        failures = json.getInt("failed_attempts"),
+        cooldownUntil = json.getLong("cooldown_until")
+    )
+
+    private fun write(state: PrivacyState) {
+        val json = JSONObject()
+            .put("secure_screen", state.secure)
+            .put("app_lock_enabled", state.enabled)
+            .put("pattern_salt", state.salt)
+            .put("pattern_hash", state.hash)
+            .put("needs_unlock", state.needsUnlock)
+            .put("failed_attempts", state.failures)
+            .put("cooldown_until", state.cooldownUntil)
+        val tmp = File(dir, "privacy.json.tmp")
+        FileOutputStream(tmp).use {
+            it.write(json.toString().toByteArray(Charsets.UTF_8))
+            it.fd.sync()
+        }
+        Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    }
+
+    private companion object {
+        val monitor = Any()
+    }
+}
+
+/**
+ * 每个有可见 Activity 的进程持有一把共享锁，进程死亡时由系统自动释放。
+ * 首个进程启动和最后一个进程停止时才可取得独占锁。必须在 PrivacyStore.update 内切换。
+ */
+private class ForegroundLock(dir: File) {
+    private val handle = RandomAccessFile(File(dir, "privacy.foreground"), "rw")
+    private lateinit var shared: FileLock
+
+    private fun isAlone(): Boolean = handle.channel.tryLock(0, 1, false)?.use { true } ?: false
+
+    fun enter(): Boolean {
+        val first = isAlone()
+        shared = handle.channel.lock(0, 1, true)
+        return first
+    }
+
+    fun leave(): Boolean = handle.use {
+        shared.release()
+        isAlone()
+    }
+
+    fun close() = handle.close()
+}
 
 /**
  * Persistent preferences and cryptographic helpers for mobile privacy settings:
@@ -23,62 +131,39 @@ object PrivacyPreferences {
     const val MAX_FAILED_ATTEMPTS = 5
     const val COOLDOWN_DURATION_MS = 30_000L
 
-    private const val PREFS_NAME = "alicehub_privacy"
-    private const val KEY_SECURE_SCREEN = "secure_screen"
-    private const val KEY_APP_LOCK_ENABLED = "app_lock_enabled"
-    private const val KEY_PATTERN_SALT = "pattern_salt"
-    private const val KEY_PATTERN_HASH = "pattern_hash"
-
-    private fun prefs(context: Context) =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-    fun isSecureScreenEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_SECURE_SCREEN, false)
+    fun isSecureScreenEnabled(context: Context): Boolean = PrivacyStore(context).read().secure
 
     fun setSecureScreenEnabled(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_SECURE_SCREEN, enabled).apply()
+        PrivacyStore(context).update { it.copy(secure = enabled) }
         PrivacySessionController.refreshSecureScreenOnLiveActivities(context)
     }
 
-    fun hasPattern(context: Context): Boolean {
-        val p = prefs(context)
-        return !p.getString(KEY_PATTERN_SALT, null).isNullOrEmpty() &&
-            !p.getString(KEY_PATTERN_HASH, null).isNullOrEmpty()
-    }
+    fun hasPattern(context: Context): Boolean = PrivacyStore(context).read().hasPattern
 
-    fun isAppLockEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_APP_LOCK_ENABLED, false) && hasPattern(context)
+    fun isAppLockEnabled(context: Context): Boolean = PrivacyStore(context).read().lockEnabled
 
     fun savePatternAndEnable(context: Context, pattern: List<Int>): Boolean {
         val normalized = normalizePattern(pattern)
         if (normalized.size < MIN_PATTERN_LENGTH) return false
         val salt = generateSaltHex()
         val digest = hashPattern(normalized, salt)
-        prefs(context).edit()
-            .putString(KEY_PATTERN_SALT, salt)
-            .putString(KEY_PATTERN_HASH, digest)
-            .putBoolean(KEY_APP_LOCK_ENABLED, true)
-            .apply()
+        PrivacyStore(context).update {
+            it.copy(enabled = true, salt = salt, hash = digest, needsUnlock = true)
+        }
         return true
     }
 
     fun verifyPattern(context: Context, pattern: List<Int>): Boolean {
-        val p = prefs(context)
-        val salt = p.getString(KEY_PATTERN_SALT, null) ?: return false
-        val expected = p.getString(KEY_PATTERN_HASH, null) ?: return false
-        if (salt.isEmpty() || expected.isEmpty()) return false
+        val state = PrivacyStore(context).read()
+        if (!state.hasPattern) return false
         val normalized = normalizePattern(pattern)
         if (normalized.size < MIN_PATTERN_LENGTH) return false
-        val actual = hashPattern(normalized, salt)
-        return constantTimeEquals(expected, actual)
+        val actual = hashPattern(normalized, state.salt)
+        return constantTimeEquals(state.hash, actual)
     }
 
     fun disableAppLock(context: Context) {
-        prefs(context).edit()
-            .putBoolean(KEY_APP_LOCK_ENABLED, false)
-            .remove(KEY_PATTERN_SALT)
-            .remove(KEY_PATTERN_HASH)
-            .apply()
+        PrivacyStore(context).update { PrivacyState(secure = it.secure) }
     }
 
     fun applySecureScreen(activity: Activity) {
@@ -193,16 +278,14 @@ object PrivacyPreferences {
  */
 object PrivacySessionController {
     private val liveActivities = ArrayList<WeakReference<Activity>>()
-    private var installed = false
+    private lateinit var store: PrivacyStore
     private var startedCount = 0
-    private var configChangeInProgress = false
-    private var needsUnlock = true
-    private var failedAttempts = 0
-    private var cooldownUntilElapsedMs = 0L
+    private var foreground: ForegroundLock? = null
 
     fun install(app: Application) {
-        if (installed) return
-        installed = true
+        if (::store.isInitialized && store.context === app) return
+        clearActivities()
+        store = PrivacyStore(app)
         app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
                 trackActivity(activity)
@@ -210,10 +293,15 @@ object PrivacySessionController {
             }
 
             override fun onActivityStarted(activity: Activity) {
-                if (!configChangeInProgress) {
-                    startedCount += 1
+                startedCount++
+                if (foreground == null) {
+                    store.update { state ->
+                        val lock = ForegroundLock(activity.filesDir)
+                        val first = lock.enter()
+                        foreground = lock
+                        if (first && state.lockEnabled) state.copy(needsUnlock = true) else state
+                    }
                 }
-                configChangeInProgress = false
             }
 
             override fun onActivityResumed(activity: Activity) {
@@ -231,11 +319,12 @@ object PrivacySessionController {
             override fun onActivityPaused(activity: Activity) {}
 
             override fun onActivityStopped(activity: Activity) {
-                configChangeInProgress = activity.isChangingConfigurations
-                if (!configChangeInProgress) {
-                    startedCount = (startedCount - 1).coerceAtLeast(0)
-                    if (startedCount == 0 && PrivacyPreferences.isAppLockEnabled(activity)) {
-                        needsUnlock = true
+                startedCount = (startedCount - 1).coerceAtLeast(0)
+                if (startedCount == 0 && !activity.isChangingConfigurations) {
+                    store.update { state ->
+                        val last = foreground?.leave() == true
+                        foreground = null
+                        if (last && state.lockEnabled) state.copy(needsUnlock = true) else state
                     }
                 }
             }
@@ -250,39 +339,41 @@ object PrivacySessionController {
 
     fun shouldLaunchLockScreen(activity: Activity): Boolean {
         if (activity is AppLockActivity || activity is System4RenderActivity) return false
-        if (!PrivacyPreferences.isAppLockEnabled(activity)) {
-            needsUnlock = false
-            return false
-        }
-        return needsUnlock
+        return isLocked(activity)
     }
 
     fun markUnlocked() {
-        needsUnlock = false
-        failedAttempts = 0
-        cooldownUntilElapsedMs = 0L
+        store.update { it.copy(needsUnlock = false, failures = 0, cooldownUntil = 0L) }
     }
 
     fun markLocked() {
-        needsUnlock = true
+        store.update { it.copy(needsUnlock = true) }
     }
 
     fun isLocked(context: Context): Boolean =
-        PrivacyPreferences.isAppLockEnabled(context) && needsUnlock
+        PrivacyStore(context).read().let { it.lockEnabled && it.needsUnlock }
 
-    fun remainingCooldownSeconds(): Int {
-        val remaining = cooldownUntilElapsedMs - SystemClock.elapsedRealtime()
-        if (remaining <= 0L) return 0
+    fun remainingCooldownSeconds(): Int = remainingSeconds(store.read())
+
+    private fun remainingSeconds(state: PrivacyState): Int {
+        val remaining = state.cooldownUntil - SystemClock.elapsedRealtime()
+        // 重启后 elapsedRealtime 从零开始，旧时间戳不能产生超长冷却。
+        if (remaining !in 1L..PrivacyPreferences.COOLDOWN_DURATION_MS) return 0
         return ((remaining + 999L) / 1000L).toInt()
     }
 
     fun recordFailedAttempt(): Int {
-        failedAttempts += 1
-        if (failedAttempts >= PrivacyPreferences.MAX_FAILED_ATTEMPTS) {
-            cooldownUntilElapsedMs = SystemClock.elapsedRealtime() + PrivacyPreferences.COOLDOWN_DURATION_MS
-            failedAttempts = 0
+        val result = store.update { state ->
+            when {
+                remainingSeconds(state) > 0 -> state
+                state.failures + 1 >= PrivacyPreferences.MAX_FAILED_ATTEMPTS -> state.copy(
+                    failures = 0,
+                    cooldownUntil = SystemClock.elapsedRealtime() + PrivacyPreferences.COOLDOWN_DURATION_MS
+                )
+                else -> state.copy(failures = state.failures + 1, cooldownUntil = 0L)
+            }
         }
-        return remainingCooldownSeconds()
+        return remainingSeconds(result)
     }
 
     fun refreshSecureScreenOnLiveActivities(context: Context) {
@@ -311,13 +402,16 @@ object PrivacySessionController {
         liveActivities.removeAll { it.get() == null || it.get() === activity }
     }
 
-    fun resetForTesting() {
+    private fun clearActivities() {
         liveActivities.clear()
         startedCount = 0
-        configChangeInProgress = false
-        needsUnlock = true
-        failedAttempts = 0
-        cooldownUntilElapsedMs = 0L
+        foreground?.close()
+        foreground = null
+    }
+
+    fun resetForTesting() {
+        clearActivities()
+        store.update { it.copy(needsUnlock = true, failures = 0, cooldownUntil = 0L) }
     }
 }
 

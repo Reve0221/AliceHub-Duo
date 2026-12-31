@@ -179,7 +179,7 @@ object AppUpdater {
                 checkManually(activity, onUpdateFound)
             }
             .setNeutralButton(R.string.update_action_release_page) { _, _ ->
-                openUrl(activity, "https://github.com/TomorrowX6/AliceHub/releases/latest")
+                openUrl(activity, "https://github.com/Reve0221/AliceHub-Duo/releases/latest")
             }
             .setNegativeButton(R.string.cancel, null)
             .show()

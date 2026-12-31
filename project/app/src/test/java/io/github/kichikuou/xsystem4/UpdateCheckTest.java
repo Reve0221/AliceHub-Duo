@@ -84,10 +84,18 @@ public class UpdateCheckTest {
     @Test
     public void comparesReleaseTagWithBuildCommit() throws Exception {
         String commit = "abcdef0123456789abcdef0123456789abcdef01";
-        assertEquals("https://api.github.com/repos/TomorrowX6/AliceHub/compare/1234567..."
+        assertEquals("https://api.github.com/repos/Reve0221/AliceHub-Duo/compare/1234567..."
                         + commit + "?per_page=1",
                 UpdateCheck.INSTANCE.compareUrl(commit, "1234567"));
-        assertNull(UpdateCheck.INSTANCE.compareUrl(commit, "v0.1"));
+        for (String tag : new String[]{"v0.1", "v1.2.3", "v1.2.3-rc.1+build.5"}) {
+            assertEquals("https://api.github.com/repos/Reve0221/AliceHub-Duo/compare/" + tag
+                    + "..." + commit + "?per_page=1", UpdateCheck.INSTANCE.compareUrl(commit, tag));
+        }
+        for (String tag : new String[]{"v", "v1..2", "123456", "v1.2.3/../bad", "v1.2?query"}) {
+            assertNull(UpdateCheck.INSTANCE.compareUrl(commit, tag));
+            assertNull(UpdateCheck.INSTANCE.sha256SumsUrl(tag));
+            assertNull(UpdateCheck.INSTANCE.parseGitHubRelease(new JSONObject().put("tag_name", tag)));
+        }
         assertNull(UpdateCheck.INSTANCE.compareUrl("unknown", "1234567"));
         assertTrue(UpdateCheck.INSTANCE.isBehind(new JSONObject().put("status", "behind")));
         for (String status : new String[]{"identical", "ahead", "diverged", ""}) {
@@ -97,26 +105,62 @@ public class UpdateCheckTest {
     }
 
     @Test
+    public void duoSemanticReleasePrefersProductionAndRejectsUpstream() throws Exception {
+        String tag = "v1.2.3-rc.1";
+        String releases = "https://github.com/Reve0221/AliceHub-Duo/releases";
+        String base = releases + "/download/" + tag + "/";
+        String prod = "AliceHub-Duo-arm64-v8a.apk";
+        String debug = "AliceHub-Duo-arm64-v8a-debug-signed.apk";
+        JSONArray assets = new JSONArray()
+                .put(new JSONObject().put("name", prod).put("browser_download_url",
+                        "https://github.com/TomorrowX6/AliceHub/releases/download/" + tag + "/" + prod))
+                .put(new JSONObject().put("name", "other.apk").put("browser_download_url", base + "other.apk"));
+        JSONObject gh = new JSONObject().put("tag_name", tag).put("assets", assets)
+                .put("html_url", "https://github.com/TomorrowX6/AliceHub/releases/latest");
+        UpdateCheck.ReleaseInfo pageOnly = UpdateCheck.INSTANCE.parseGitHubRelease(gh);
+        assertNotNull(pageOnly);
+        assertTrue(pageOnly.getDownloadUrls().isEmpty());
+        assertEquals(releases + "/tag/" + tag, pageOnly.getReleaseUrl());
+        assertEquals(base + "SHA256SUMS.txt", UpdateCheck.INSTANCE.sha256SumsUrl(tag));
+
+        assets.put(new JSONObject().put("name", debug).put("browser_download_url", base + debug));
+        assertEquals(debug, UpdateCheck.INSTANCE.parseGitHubRelease(gh).getApkName());
+        assets.put(new JSONObject().put("name", prod).put("browser_download_url", base + prod));
+        UpdateCheck.ReleaseInfo release = UpdateCheck.INSTANCE.parseGitHubRelease(gh);
+        assertEquals(prod, release.getApkName());
+        assertEquals(Collections.singletonList(base + prod), release.getDownloadUrls());
+
+        JSONObject upstream = new JSONObject().put("packages", new JSONObject().put("io.github.alicehub",
+                new JSONArray().put(fdroidPkg(tag, 999, prod))));
+        assertNull(UpdateCheck.INSTANCE.parseFdroidIndex(upstream, 1, "unknown", "zh"));
+        assertEquals(release, UpdateCheck.INSTANCE.mergeFdroidMirror(release, upstream));
+        JSONObject duo = fdroidIndex("", fdroidPkg(tag, 999, prod));
+        assertEquals(tag, UpdateCheck.INSTANCE.parseFdroidIndex(duo, 1, "unknown", "zh").getTag());
+        assertEquals(release, UpdateCheck.INSTANCE.mergeFdroidMirror(release,
+                fdroidIndex("", fdroidPkg(tag, 999, debug))));
+    }
+
+    @Test
     public void parseGitHubReleaseSelectsArm64ApkAndMergesStoreMirror() throws Exception {
         JSONObject gh = new JSONObject()
                 .put("tag_name", "c351b0c")
-                .put("name", "AliceHub c351b0c")
+                .put("name", "AliceHub-Duo c351b0c")
                 .put("body", "Fixes GLES3 world map rendering.")
-                .put("html_url", "https://github.com/TomorrowX6/AliceHub/releases/tag/c351b0c")
+                .put("html_url", "https://github.com/Reve0221/AliceHub-Duo/releases/tag/c351b0c")
                 .put("assets", new JSONArray()
                         .put(new JSONObject()
                                 .put("name", "AliceHub-c351b0c-universal.apk")
                                 .put("size", 50_000_000L)
-                                .put("browser_download_url", "https://github.com/TomorrowX6/AliceHub/releases/download/c351b0c/AliceHub-c351b0c-universal.apk"))
+                                .put("browser_download_url", "https://github.com/Reve0221/AliceHub-Duo/releases/download/c351b0c/AliceHub-c351b0c-universal.apk"))
                         .put(new JSONObject()
-                                .put("name", "AliceHub-c351b0c-arm64-v8a.apk")
+                                .put("name", "AliceHub-Duo-arm64-v8a.apk")
                                 .put("size", 31_013_917L)
-                                .put("browser_download_url", "https://github.com/TomorrowX6/AliceHub/releases/download/c351b0c/AliceHub-c351b0c-arm64-v8a.apk")));
+                                .put("browser_download_url", "https://github.com/Reve0221/AliceHub-Duo/releases/download/c351b0c/AliceHub-Duo-arm64-v8a.apk")));
 
         UpdateCheck.ReleaseInfo parsed = UpdateCheck.INSTANCE.parseGitHubRelease(gh);
         assertNotNull(parsed);
         assertEquals("c351b0c", parsed.getTag());
-        assertEquals("AliceHub-c351b0c-arm64-v8a.apk", parsed.getApkName());
+        assertEquals("AliceHub-Duo-arm64-v8a.apk", parsed.getApkName());
         assertEquals(31_013_917L, parsed.getApkSize());
         assertEquals(1, parsed.getDownloadUrls().size());
         assertTrue(parsed.getDownloadUrls().get(0).contains("arm64-v8a.apk"));
@@ -124,12 +168,12 @@ public class UpdateCheckTest {
 
         String sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         JSONObject fdroid = new JSONObject()
-                .put("apps", new JSONArray().put(new JSONObject().put("localized", new JSONObject()
+                .put("apps", new JSONArray().put(new JSONObject().put("packageName", "io.github.alicehub.duo").put("localized", new JSONObject()
                         .put("zh-CN", new JSONObject().put("whatsNew", "修复地图渲染"))
                         .put("en-US", new JSONObject().put("whatsNew", "Fix map rendering")))))
-                .put("packages", new JSONObject().put("io.github.alicehub", new JSONArray()
+                .put("packages", new JSONObject().put("io.github.alicehub.duo", new JSONArray()
                         .put(new JSONObject()
-                                .put("apkName", "AliceHub-c351b0c-arm64-v8a.apk")
+                                .put("apkName", "AliceHub-Duo-arm64-v8a.apk")
                                 .put("versionName", "c351b0c")
                                 .put("versionCode", 500)
                                 .put("size", 31_013_917L)
@@ -138,7 +182,7 @@ public class UpdateCheckTest {
 
         UpdateCheck.ReleaseInfo merged = UpdateCheck.INSTANCE.mergeFdroidMirror(parsed, fdroid);
         assertEquals(2, merged.getDownloadUrls().size());
-        assertEquals("https://store.000.moe/fdroid/repo/AliceHub-c351b0c-arm64-v8a.apk",
+        assertEquals("https://store.000.moe/fdroid/repo/AliceHub-Duo-arm64-v8a.apk",
                 merged.getDownloadUrls().get(0));
         assertTrue(merged.getDownloadUrls().get(1).startsWith("https://github.com/"));
         assertEquals(sha, merged.getSha256());
@@ -162,23 +206,23 @@ public class UpdateCheckTest {
         // (see mainPrefixedAndPlainVersionNamesAreEquivalent)
         JSONObject ghMain = new JSONObject()
                 .put("tag_name", "fded17b")
-                .put("name", "AliceHub fded17b")
+                .put("name", "AliceHub-Duo fded17b")
                 .put("body", "Release notes")
-                .put("html_url", "https://github.com/TomorrowX6/AliceHub/releases/tag/fded17b")
+                .put("html_url", "https://github.com/Reve0221/AliceHub-Duo/releases/tag/fded17b")
                 .put("assets", new JSONArray()
                         .put(new JSONObject()
-                                .put("name", "AliceHub-fded17b-arm64-v8a.apk")
+                                .put("name", "AliceHub-Duo-arm64-v8a.apk")
                                 .put("size", 31_063_765L)
-                                .put("browser_download_url", "https://github.com/TomorrowX6/AliceHub/releases/download/fded17b/AliceHub-fded17b-arm64-v8a.apk")));
+                                .put("browser_download_url", "https://github.com/Reve0221/AliceHub-Duo/releases/download/fded17b/AliceHub-Duo-arm64-v8a.apk")));
         UpdateCheck.ReleaseInfo parsedMain = UpdateCheck.INSTANCE.parseGitHubRelease(ghMain);
         assertNotNull(parsedMain);
 
         JSONObject fdroidMain = new JSONObject()
-                .put("apps", new JSONArray().put(new JSONObject().put("localized", new JSONObject()
+                .put("apps", new JSONArray().put(new JSONObject().put("packageName", "io.github.alicehub.duo").put("localized", new JSONObject()
                         .put("zh-CN", new JSONObject().put("whatsNew", "修复更新匹配")))))
-                .put("packages", new JSONObject().put("io.github.alicehub", new JSONArray()
+                .put("packages", new JSONObject().put("io.github.alicehub.duo", new JSONArray()
                         .put(new JSONObject()
-                                .put("apkName", "AliceHub-fded17b-arm64-v8a.apk")
+                                .put("apkName", "AliceHub-Duo-arm64-v8a.apk")
                                 .put("versionName", "main-fded17b")
                                 .put("versionCode", 977)
                                 .put("size", 31_063_765L)
@@ -187,7 +231,7 @@ public class UpdateCheckTest {
 
         UpdateCheck.ReleaseInfo mergedMain = UpdateCheck.INSTANCE.mergeFdroidMirror(parsedMain, fdroidMain);
         assertEquals(2, mergedMain.getDownloadUrls().size());
-        assertEquals("https://store.000.moe/fdroid/repo/AliceHub-fded17b-arm64-v8a.apk",
+        assertEquals("https://store.000.moe/fdroid/repo/AliceHub-Duo-arm64-v8a.apk",
                 mergedMain.getDownloadUrls().get(0));
         assertEquals(sha, mergedMain.getSha256());
 
@@ -195,31 +239,30 @@ public class UpdateCheckTest {
                 fdroidMain, 900, "1111111222222233333334444444555555566666", "zh");
         assertNotNull(fromStoreMain);
         assertEquals("fded17b", fromStoreMain.getTag());
-        assertEquals("AliceHub fded17b", fromStoreMain.getTitle());
-        assertEquals("https://github.com/TomorrowX6/AliceHub/releases/tag/fded17b", fromStoreMain.getReleaseUrl());
-        assertEquals("https://store.000.moe/fdroid/repo/AliceHub-fded17b-arm64-v8a.apk",
+        assertEquals("AliceHub-Duo fded17b", fromStoreMain.getTitle());
+        assertEquals("https://github.com/Reve0221/AliceHub-Duo/releases/tag/fded17b", fromStoreMain.getReleaseUrl());
+        assertEquals("https://store.000.moe/fdroid/repo/AliceHub-Duo-arm64-v8a.apk",
                 fromStoreMain.getDownloadUrls().get(0));
-        assertEquals("https://github.com/TomorrowX6/AliceHub/releases/download/fded17b/AliceHub-fded17b-arm64-v8a.apk",
+        assertEquals("https://github.com/Reve0221/AliceHub-Duo/releases/download/fded17b/AliceHub-Duo-arm64-v8a.apk",
                 fromStoreMain.getDownloadUrls().get(1));
         assertNull(UpdateCheck.INSTANCE.parseFdroidIndex(
                 fdroidMain, 900, "fded17bd504d26338a020548a929f1d3d730fd11", "zh"));
 
-        // Unrecognized versionName falls back to extracting commit tag from AliceHub-<tag>-*.apk
+        // Unrecognized versionName falls back to extracting commit tag from AliceHub-Duo-<tag>-*.apk
         JSONObject fdroidFilenameFallback = new JSONObject()
-                .put("apps", new JSONArray().put(new JSONObject().put("localized", new JSONObject()
+                .put("apps", new JSONArray().put(new JSONObject().put("packageName", "io.github.alicehub.duo").put("localized", new JSONObject()
                         .put("zh-CN", new JSONObject().put("whatsNew", "文件名兜底")))))
-                .put("packages", new JSONObject().put("io.github.alicehub", new JSONArray()
+                .put("packages", new JSONObject().put("io.github.alicehub.duo", new JSONArray()
                         .put(new JSONObject()
-                                .put("apkName", "AliceHub-fded17b-arm64-v8a.apk")
+                                .put("apkName", "AliceHub-Duo-fded17b-arm64-v8a.apk")
                                 .put("versionName", "2.0.0-custom")
                                 .put("versionCode", 980)
                                 .put("size", 31_063_765L)
                                 .put("hashType", "sha256")
                                 .put("hash", sha))));
         UpdateCheck.ReleaseInfo mergedFallback = UpdateCheck.INSTANCE.mergeFdroidMirror(parsedMain, fdroidFilenameFallback);
-        assertEquals(2, mergedFallback.getDownloadUrls().size());
-        assertEquals("https://store.000.moe/fdroid/repo/AliceHub-fded17b-arm64-v8a.apk",
-                mergedFallback.getDownloadUrls().get(0));
+        // 文件名与发布包不同，不能把镜像的校验值用于 GitHub 包。
+        assertEquals(parsedMain, mergedFallback);
         UpdateCheck.ReleaseInfo fromStoreFallback = UpdateCheck.INSTANCE.parseFdroidIndex(
                 fdroidFilenameFallback, 900, "1111111222222233333334444444555555566666", "zh");
         assertNotNull(fromStoreFallback);
@@ -227,9 +270,9 @@ public class UpdateCheckTest {
 
         // Non-dot suffix before "apk" must not match the APK filename fallback
         JSONObject fdroidBadSuffix = new JSONObject()
-                .put("packages", new JSONObject().put("io.github.alicehub", new JSONArray()
+                .put("packages", new JSONObject().put("io.github.alicehub.duo", new JSONArray()
                         .put(new JSONObject()
-                                .put("apkName", "AliceHub-fded17b-arm64-v8aXapk")
+                                .put("apkName", "AliceHub-Duo-fded17b-arm64-v8aXapk")
                                 .put("versionName", "2.0.0-custom")
                                 .put("versionCode", 981)
                                 .put("size", 31_063_765L)
@@ -245,9 +288,9 @@ public class UpdateCheckTest {
         JSONArray arr = new JSONArray();
         for (JSONObject p : pkgs) arr.put(p.put("size", 31_063_765L).put("hashType", "sha256").put("hash", sha256));
         return new JSONObject()
-                .put("apps", new JSONArray().put(new JSONObject().put("localized", new JSONObject()
+                .put("apps", new JSONArray().put(new JSONObject().put("packageName", "io.github.alicehub.duo").put("localized", new JSONObject()
                         .put("zh-CN", new JSONObject().put("whatsNew", "notes")))))
-                .put("packages", new JSONObject().put("io.github.alicehub", arr));
+                .put("packages", new JSONObject().put("io.github.alicehub.duo", arr));
     }
 
     private static JSONObject fdroidPkg(String versionName, int versionCode, String apkName) throws Exception {
@@ -258,7 +301,7 @@ public class UpdateCheckTest {
     public void mainPrefixedAndPlainVersionNamesAreEquivalent() throws Exception {
         String sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         String other = "1111111222222233333334444444555555566666";
-        String apk = "AliceHub-a44b391-arm64-v8a.apk";
+        String apk = "AliceHub-Duo-arm64-v8a.apk";
         // Same release published as "main-a44b391" (old CI) and "a44b391" (new CI), also with an
         // apkName that carries no tag, so the tag has to come from versionName alone.
         for (String versionName : new String[]{"main-a44b391", "a44b391", "MAIN-A44B391"}) {
@@ -278,7 +321,7 @@ public class UpdateCheckTest {
         // An index that still lists the old "main-5690699" build next to the new plain "a44b391" one:
         // the highest versionCode wins, independent of the naming scheme (versionCode stays monotonic).
         JSONObject both = fdroidIndex(sha,
-                fdroidPkg("main-5690699", 1328, "AliceHub-5690699-arm64-v8a.apk"),
+                fdroidPkg("main-5690699", 1328, "AliceHub-Duo-5690699-arm64-v8a.apk"),
                 fdroidPkg("a44b391", 1400, apk));
         UpdateCheck.ReleaseInfo newest = UpdateCheck.INSTANCE.parseFdroidIndex(both, 1328, other, "zh");
         assertNotNull(newest);
@@ -291,12 +334,12 @@ public class UpdateCheckTest {
         // Mirror merge matches the GitHub release tag against either naming scheme
         JSONObject gh = new JSONObject()
                 .put("tag_name", "a44b391")
-                .put("name", "AliceHub a44b391")
+                .put("name", "AliceHub-Duo a44b391")
                 .put("body", "notes")
-                .put("html_url", "https://github.com/TomorrowX6/AliceHub/releases/tag/a44b391")
+                .put("html_url", "https://github.com/Reve0221/AliceHub-Duo/releases/tag/a44b391")
                 .put("assets", new JSONArray().put(new JSONObject()
                         .put("name", apk).put("size", 31_063_765L)
-                        .put("browser_download_url", "https://github.com/TomorrowX6/AliceHub/releases/download/a44b391/" + apk)));
+                        .put("browser_download_url", "https://github.com/Reve0221/AliceHub-Duo/releases/download/a44b391/" + apk)));
         UpdateCheck.ReleaseInfo parsed = UpdateCheck.INSTANCE.parseGitHubRelease(gh);
         assertNotNull(parsed);
         for (String versionName : new String[]{"main-a44b391", "a44b391"}) {
@@ -422,13 +465,13 @@ public class UpdateCheckTest {
     @Test
     public void updateUrlAllowlistEnforcesHttpsAndTrustedHosts() throws Exception {
         assertTrue(AppUpdater.isAllowedUpdateUrl(
-                new URL("https://github.com/TomorrowX6/AliceHub/releases/download/c351b0c/AliceHub-c351b0c-arm64-v8a.apk")));
+                new URL("https://github.com/Reve0221/AliceHub-Duo/releases/download/c351b0c/AliceHub-Duo-arm64-v8a.apk")));
         assertTrue(AppUpdater.isAllowedUpdateUrl(
                 new URL("https://objects.githubusercontent.com/github-production-release-asset/foo.apk"), "github.com"));
         assertTrue(AppUpdater.isAllowedUpdateUrl(
                 new URL("https://release-assets.githubusercontent.com/foo.apk"), "github.com"));
         assertTrue(AppUpdater.isAllowedUpdateUrl(
-                new URL("https://store.000.moe/fdroid/repo/AliceHub-c351b0c-arm64-v8a.apk")));
+                new URL("https://store.000.moe/fdroid/repo/AliceHub-Duo-arm64-v8a.apk")));
         assertTrue(AppUpdater.isAllowedUpdateUrl(
                 new URL("https://cdn.000.moe/AliceHub.apk"), "store.000.moe"));
         assertTrue(AppUpdater.isAllowedUpdateUrl(
@@ -436,7 +479,7 @@ public class UpdateCheckTest {
 
         // Reject HTTP downgrades, non-HTTPS schemes, userinfo tricks, and untrusted hosts
         assertFalse(AppUpdater.isAllowedUpdateUrl(
-                new URL("http://github.com/TomorrowX6/AliceHub/releases/download/c351b0c/a.apk"), "github.com"));
+                new URL("http://github.com/Reve0221/AliceHub-Duo/releases/download/c351b0c/a.apk"), "github.com"));
         assertFalse(AppUpdater.isAllowedUpdateUrl(
                 new URL("http://store.000.moe/fdroid/repo/a.apk"), "store.000.moe"));
         assertFalse(AppUpdater.isAllowedUpdateUrl(
@@ -556,31 +599,31 @@ public class UpdateCheckTest {
         String shaArm64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         String shaHap   = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         String sums = "# checksums\n"
-                + shaArm64.toUpperCase(java.util.Locale.ROOT) + "  AliceHub-c351b0c-arm64-v8a.apk\n"
+                + shaArm64.toUpperCase(java.util.Locale.ROOT) + "  AliceHub-Duo-arm64-v8a.apk\n"
                 + shaHap + " *./AliceHub-c351b0c-ohos-unsigned.hap\n";
 
-        assertEquals(shaArm64, UpdateCheck.parseSha256Sums(sums, "AliceHub-c351b0c-arm64-v8a.apk"));
+        assertEquals(shaArm64, UpdateCheck.parseSha256Sums(sums, "AliceHub-Duo-arm64-v8a.apk"));
         assertEquals(shaHap, UpdateCheck.parseSha256Sums(sums, "AliceHub-c351b0c-ohos-unsigned.hap"));
         assertNull(UpdateCheck.parseSha256Sums(sums, "Missing.apk"));
 
         JSONObject ghWithDigest = new JSONObject()
                 .put("tag_name", "c351b0c")
-                .put("name", "AliceHub c351b0c")
+                .put("name", "AliceHub-Duo c351b0c")
                 .put("body", "Notes")
-                .put("html_url", "https://github.com/TomorrowX6/AliceHub/releases/tag/c351b0c")
+                .put("html_url", "https://github.com/Reve0221/AliceHub-Duo/releases/tag/c351b0c")
                 .put("assets", new JSONArray()
                         .put(new JSONObject()
-                                .put("name", "AliceHub-c351b0c-arm64-v8a.apk")
+                                .put("name", "AliceHub-Duo-arm64-v8a.apk")
                                 .put("size", 31_013_917L)
                                 .put("digest", "sha256:" + shaArm64.toUpperCase(java.util.Locale.ROOT))
-                                .put("browser_download_url", "https://github.com/TomorrowX6/AliceHub/releases/download/c351b0c/AliceHub-c351b0c-arm64-v8a.apk"))
+                                .put("browser_download_url", "https://github.com/Reve0221/AliceHub-Duo/releases/download/c351b0c/AliceHub-Duo-arm64-v8a.apk"))
                         .put(new JSONObject()
                                 .put("name", "SHA256SUMS.txt")
-                                .put("browser_download_url", "https://github.com/TomorrowX6/AliceHub/releases/download/c351b0c/SHA256SUMS.txt")));
+                                .put("browser_download_url", "https://github.com/Reve0221/AliceHub-Duo/releases/download/c351b0c/SHA256SUMS.txt")));
         UpdateCheck.ReleaseInfo parsed = UpdateCheck.INSTANCE.parseGitHubRelease(ghWithDigest);
         assertNotNull(parsed);
         assertEquals(shaArm64, parsed.getSha256());
-        assertEquals("https://github.com/TomorrowX6/AliceHub/releases/download/c351b0c/SHA256SUMS.txt",
+        assertEquals("https://github.com/Reve0221/AliceHub-Duo/releases/download/c351b0c/SHA256SUMS.txt",
                 UpdateCheck.INSTANCE.extractSha256SumsUrl(ghWithDigest));
     }
 }

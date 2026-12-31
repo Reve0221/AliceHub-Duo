@@ -15,8 +15,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <pthread.h>
+#include <sys/file.h>
+#include <unistd.h>
 #endif
 
 #define KNOWN_HOSTS_LINE 512
@@ -49,9 +53,12 @@ static wchar_t *wide(const char *utf8)
 static FILE *open_utf8(const char *path, const char *mode)
 {
     wchar_t *wpath = wide(path), *wmode = wide(mode);
+    errno = EINVAL;
     FILE *fp = wpath && wmode ? _wfopen(wpath, wmode) : NULL;
+    int saved_errno = errno;
     free(wpath);
     free(wmode);
+    errno = saved_errno;
     return fp;
 }
 
@@ -71,10 +78,46 @@ static FILE *open_utf8(const char *path, const char *mode) { return fopen(path, 
 
 static bool replace_utf8(const char *from, const char *to)
 {
-    /* Consoles refuse to rename over an existing file. */
-    return !rename(from, to) || (!remove(to) && !rename(from, to));
+    return rename(from, to) == 0;
 }
 #endif
+
+/* 锁文件不参与替换，锁覆盖首次信任检查、读取旧条目和提交新文件。 */
+static FILE *lock_database(void)
+{
+    size_t size = strlen(known_hosts_path) + sizeof(".lock");
+    char *path = malloc(size);
+    if (!path)
+        return NULL;
+    snprintf(path, size, "%s.lock", known_hosts_path);
+    FILE *guard = open_utf8(path, "a+b");
+    free(path);
+    if (!guard)
+        return NULL;
+#ifdef _WIN32
+    OVERLAPPED offset = {0};
+    if (LockFileEx((HANDLE)_get_osfhandle(_fileno(guard)), LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &offset))
+        return guard;
+#else
+    do {
+        if (!flock(fileno(guard), LOCK_EX))
+            return guard;
+    } while (errno == EINTR);
+#endif
+    fclose(guard);
+    return NULL;
+}
+
+static bool flush_to_disk(FILE *fp)
+{
+    if (fflush(fp))
+        return false;
+#ifdef _WIN32
+    return !_commit(_fileno(fp));
+#else
+    return !fsync(fileno(fp));
+#endif
+}
 
 void alice_sync_set_known_hosts_file(const char *path)
 {
@@ -110,53 +153,79 @@ static bool same_server(const KnownHost *entry, const char *host, int port)
     return entry->port == port && !alice_sync_strcasecmp(entry->host, host);
 }
 
-static bool find_locked(const char *host, int port, KnownHost *out)
+typedef enum { HOST_IO_ERROR, HOST_ABSENT, HOST_FOUND } HostLookup;
+
+static HostLookup find_locked(const char *host, int port, KnownHost *out)
 {
-    FILE *fp = known_hosts_path ? open_utf8(known_hosts_path, "r") : NULL;
+    if (!known_hosts_path)
+        return HOST_ABSENT;
+    FILE *fp = open_utf8(known_hosts_path, "r");
     if (!fp)
-        return false;
+        return errno == ENOENT ? HOST_ABSENT : HOST_IO_ERROR;
     char line[KNOWN_HOSTS_LINE];
-    bool found = false;
-    while (!found && fgets(line, sizeof(line), fp))
-        found = parse_line(line, out) && same_server(out, host, port);
-    fclose(fp);
-    return found;
+    HostLookup result = HOST_ABSENT;
+    while (fgets(line, sizeof(line), fp)) {
+        if (!parse_line(line, out)) {
+            result = HOST_IO_ERROR;
+            break;
+        }
+        if (same_server(out, host, port)) {
+            result = HOST_FOUND;
+            break;
+        }
+    }
+    bool failed = ferror(fp);
+    return fclose(fp) || failed ? HOST_IO_ERROR : result;
 }
 
-/* Failing to store a key only means that the next connection trusts the server anew. */
-static void store_locked(const char *host, int port, const char *type, const char *fingerprint)
+static bool store_locked(const char *host, int port, const char *type, const char *fingerprint)
 {
-    size_t size = strlen(known_hosts_path) + sizeof(".tmp");
+    static unsigned long sequence; /* 受 hostkey_mutex 保护。 */
+#ifdef _WIN32
+    unsigned long pid = GetCurrentProcessId();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    size_t size = strlen(known_hosts_path) + sizeof(".tmp.") + 2 * 20 + 1;
     char *staged = malloc(size);
     if (!staged)
-        return;
-    snprintf(staged, size, "%s.tmp", known_hosts_path);
-    FILE *out = open_utf8(staged, "w");
-    if (out) {
-        bool ok = true;
-        FILE *in = open_utf8(known_hosts_path, "r");
-        if (in) {
-            char line[KNOWN_HOSTS_LINE];
-            KnownHost entry;
-            while (ok && fgets(line, sizeof(line), in))
-                if (parse_line(line, &entry) && !same_server(&entry, host, port))
-                    ok = fprintf(out, "%s %d %s %s\n", entry.host, entry.port, entry.type, entry.fingerprint) > 0;
-            ok = ok && !ferror(in);
-            fclose(in);
-        }
-        ok = ok && fprintf(out, "%s %d %s %s\n", host, port, type, fingerprint) > 0;
-        ok = !fclose(out) && ok;
-        if (!ok || !replace_utf8(staged, known_hosts_path))
-            remove(staged);
+        return false;
+    FILE *out;
+    do {
+        snprintf(staged, size, "%s.tmp.%lu.%lu", known_hosts_path, pid, ++sequence);
+        out = open_utf8(staged, "wx");
+    } while (!out && errno == EEXIST);
+    if (!out) {
+        free(staged);
+        return false;
     }
+
+    FILE *in = open_utf8(known_hosts_path, "r");
+    bool ok = in || errno == ENOENT;
+    if (in) {
+        char line[KNOWN_HOSTS_LINE];
+        KnownHost entry;
+        while (ok && fgets(line, sizeof(line), in)) {
+            ok = parse_line(line, &entry);
+            if (ok && !same_server(&entry, host, port))
+                ok = fprintf(out, "%s %d %s %s\n", entry.host, entry.port, entry.type, entry.fingerprint) > 0;
+        }
+        ok = ok && !ferror(in);
+        ok = !fclose(in) && ok;
+    }
+    ok = ok && fprintf(out, "%s %d %s %s\n", host, port, type, fingerprint) > 0 && flush_to_disk(out);
+    ok = !fclose(out) && ok && replace_utf8(staged, known_hosts_path);
+    if (!ok)
+        remove(staged);
     free(staged);
+    return ok;
 }
 
 bool alice_sync_known_host_type(const char *host, int port, char out[ALICE_SYNC_HOSTKEY_TYPE_SIZE])
 {
     KnownHost entry;
     hostkey_lock();
-    bool found = find_locked(host, port, &entry);
+    bool found = find_locked(host, port, &entry) == HOST_FOUND;
     hostkey_unlock();
     if (found)
         memcpy(out, entry.type, sizeof(entry.type));
@@ -170,17 +239,26 @@ AliceSyncResult alice_sync_check_host_key(const char *host, int port, const char
     KnownHost entry;
     hostkey_lock();
     if (!known_hosts_path) {
-        /* This client does not store keys. */
-    } else if (!find_locked(host, port, &entry)) {
-        store_locked(host, port, type, fingerprint);
+        hostkey_unlock();
+        return ALICE_SYNC_OK;
+    }
+    FILE *guard = lock_database();
+    HostLookup status = guard ? find_locked(host, port, &entry) : HOST_IO_ERROR;
+    if (status == HOST_IO_ERROR) {
+        rc = ALICE_SYNC_ERR_IO;
+    } else if (status == HOST_ABSENT) {
+        if (!store_locked(host, port, type, fingerprint))
+            rc = ALICE_SYNC_ERR_IO;
     } else if (strcmp(entry.fingerprint, fingerprint) != 0) {
         time_t now = time(NULL);
         bool shown = unconfirmed.port == port && !alice_sync_strcasecmp(unconfirmed.host, host) &&
                      !strcmp(unconfirmed.fingerprint, fingerprint) &&
                      now >= unconfirmed.shown_at && now - unconfirmed.shown_at <= CONFIRM_SECONDS;
         if (user_test && shown) {
-            store_locked(host, port, type, fingerprint);
-            memset(&unconfirmed, 0, sizeof(unconfirmed));
+            if (store_locked(host, port, type, fingerprint))
+                memset(&unconfirmed, 0, sizeof(unconfirmed));
+            else
+                rc = ALICE_SYNC_ERR_IO;
         } else {
             rc = ALICE_SYNC_ERR_HOST_KEY;
             if (user_test) {
@@ -196,6 +274,10 @@ AliceSyncResult alice_sync_check_host_key(const char *host, int port, const char
                                fingerprint);
         }
     }
+    if (rc == ALICE_SYNC_ERR_IO)
+        alice_sync_set_err(err, err_cap, "Cannot access the SSH known hosts file. Connection stopped.");
+    if (guard)
+        fclose(guard);
     hostkey_unlock();
     return rc;
 }

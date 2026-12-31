@@ -1,5 +1,6 @@
 package io.github.kichikuou.xsystem4;
 
+import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.view.View;
@@ -19,6 +20,7 @@ import org.robolectric.annotation.ConscryptMode;
 import org.robolectric.shadows.ShadowAlertDialog;
 import org.robolectric.shadows.ShadowLooper;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -73,6 +75,66 @@ public class PrivacySettingsTest {
         PrivacyPreferences.INSTANCE.disableAppLock(context);
         assertFalse(PrivacyPreferences.INSTANCE.isAppLockEnabled(context));
         assertFalse(PrivacyPreferences.INSTANCE.hasPattern(context));
+    }
+
+    @Test
+    public void legacyPreferencesMigrateOnceWithoutChangingThePattern() {
+        List<Integer> pattern = Arrays.asList(0, 1, 2, 5);
+        assertTrue(PrivacyPreferences.INSTANCE.savePatternAndEnable(context, pattern));
+        PrivacyState original = new PrivacyStore(context).read();
+        assertTrue(context.getSharedPreferences("alicehub_privacy", Context.MODE_PRIVATE).edit()
+                .putBoolean("secure_screen", true)
+                .putBoolean("app_lock_enabled", true)
+                .putString("pattern_salt", original.getSalt())
+                .putString("pattern_hash", original.getHash()).commit());
+        assertTrue(new File(context.getFilesDir(), "privacy.json").delete());
+
+        assertTrue(PrivacyPreferences.INSTANCE.isSecureScreenEnabled(context));
+        assertTrue(PrivacyPreferences.INSTANCE.verifyPattern(context, pattern));
+        assertTrue(PrivacySessionController.INSTANCE.isLocked(context));
+        PrivacyPreferences.INSTANCE.disableAppLock(context);
+        assertFalse(new PrivacyStore(context).read().getLockEnabled());
+    }
+
+    @Test
+    public void independentStoresSeeUnlockRelockAndCooldownImmediately() {
+        PrivacyStore game = new PrivacyStore(context);
+        PrivacySessionController session = PrivacySessionController.INSTANCE;
+        assertTrue(PrivacyPreferences.INSTANCE.savePatternAndEnable(context, Arrays.asList(0, 1, 2, 5)));
+        assertTrue(game.read().getNeedsUnlock());
+        for (int i = 1; i < PrivacyPreferences.MAX_FAILED_ATTEMPTS; i++) {
+            assertEquals(0, session.recordFailedAttempt());
+            assertEquals(i, game.read().getFailures());
+        }
+        assertTrue(session.recordFailedAttempt() > 0);
+        assertTrue(new PrivacyStore(context).read().getCooldownUntil() > 0L);
+
+        session.markUnlocked();
+        assertFalse(game.read().getNeedsUnlock());
+        assertEquals(0L, game.read().getCooldownUntil());
+        assertEquals(0, session.remainingCooldownSeconds());
+        session.markLocked();
+        assertTrue(game.read().getNeedsUnlock());
+    }
+
+    @Test
+    public void onlyLastStoppedActivityRelocksAndDuplicateLockScreenFinishes() {
+        PrivacySessionController session = PrivacySessionController.INSTANCE;
+        try (ActivityController<Activity> game = Robolectric.buildActivity(Activity.class).create().start();
+             ActivityController<AppLockActivity> lock = Robolectric.buildActivity(AppLockActivity.class)) {
+            assertTrue(PrivacyPreferences.INSTANCE.savePatternAndEnable(context, Arrays.asList(0, 1, 2, 5)));
+            assertTrue(session.shouldLaunchLockScreen(game.get()));
+            lock.create().start();
+            session.markUnlocked();
+            lock.resume();
+            assertTrue(lock.get().isFinishing());
+            lock.pause().stop();
+            assertFalse(session.shouldLaunchLockScreen(game.get()));
+            game.resume().pause().stop();
+            assertTrue(session.isLocked(context));
+            game.restart().start();
+            assertTrue(session.shouldLaunchLockScreen(game.get()));
+        }
     }
 
     @Test
