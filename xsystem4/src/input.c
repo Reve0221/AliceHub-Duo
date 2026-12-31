@@ -25,6 +25,9 @@
 #include <TargetConditionals.h>
 #endif
 #include <SDL.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #ifdef __ANDROID__
 #include <jni.h>
 #include <SDL_system.h>
@@ -37,8 +40,10 @@
 #include "input.h"
 #include "movie.h"
 #include "parts.h"
+#include "quicksave.h"
 #include "savedata.h"
 #include "scene.h"
+#include "sprite.h"
 #include "mixer.h"
 #include "vm.h"
 #include "xsystem4.h"
@@ -49,12 +54,17 @@
 #if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 #include "hub/controller_runtime.h"
 #endif
+#ifdef ALICEHUB_VITA
+#include "hub/platform.h"
+#endif
 #if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 #include "hub/runtime_menu.h"
 #include "hub/runtime_menu_engines.h"
 #endif
 #ifdef ALICEHUB_IOS
 #include "EnginePlatform.h"
+#elif defined(ALICEHUB_OHOS)
+#include <dlfcn.h>
 #endif
 
 #ifndef M_PI
@@ -63,6 +73,7 @@
 
 bool key_state[VK_NR_KEYCODES];
 static atomic_bool hook_close_app = false;
+static atomic_bool force_quit_requested = false;
 static unsigned pending_close_requests = 0;
 static uint32_t first_unpopped_close_tick = 0;
 static bool kbd_ctrl_down = false;
@@ -75,6 +86,7 @@ static bool long_touch_ctrl_down = false;
 static uint64_t next_touch_press_id;
 static uint64_t touch_press_id;
 static uint64_t long_touch_click_cancel;
+static bool pointer_focus_lost;
 #define LONG_TOUCH_DURATION 1000
 
 #define MOVIE_HOLD_SKIP_MS 800
@@ -128,6 +140,12 @@ struct vpad_rt_slot_state {
 };
 
 static pthread_mutex_t gp_mutex = PTHREAD_MUTEX_INITIALIZER;
+static atomic_bool gp_active_or_dirty = true;
+
+static inline void gp_mark_dirty(void)
+{
+	atomic_store_explicit(&gp_active_or_dirty, true, memory_order_release);
+}
 static struct vpad_ui_slot_state vpad_ui_slots[MAX_VPAD_SLOTS];
 static struct vpad_rt_slot_state vpad_rt_slots[MAX_VPAD_SLOTS];
 static uint32_t vpad_latch_reset_gen = 0;
@@ -170,7 +188,7 @@ static void sync_gamepad_cursor_from_window(int wx, int wy)
 	gamepad_cursor_visible = false;
 }
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 static bool prev_switch_cursor_visible = false;
 static int prev_switch_cursor_x = -1;
 static int prev_switch_cursor_y = -1;
@@ -214,6 +232,9 @@ static uint32_t movie_key_hold_start_tick = 0;
 static bool suppressed_movie_keys[VK_NR_KEYCODES];
 static uint32_t movie_hold_token = 0;
 static bool movie_early_release_hint = false;
+static atomic_bool movie_active_cached = false;
+static atomic_uint_fast32_t movie_seq_cached = 0;
+static atomic_bool movie_skip_requested = false;
 
 static bool is_movie_skip_suppressed_key(enum sact_keycode code)
 {
@@ -297,6 +318,35 @@ bool input_get_close_hook(void)
 	return atomic_load(&hook_close_app);
 }
 
+void input_request_force_quit(void)
+{
+	atomic_store(&force_quit_requested, true);
+	atomic_store(&touch_ctrl_skip, false);
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+	extern bool gfx_is_sdl_video_active(void) __attribute__((weak));
+	if (gfx_is_sdl_video_active && !gfx_is_sdl_video_active())
+		return;
+#else
+	extern bool gfx_is_sdl_video_active(void);
+	if (!gfx_is_sdl_video_active())
+		return;
+#endif
+	SDL_Event ev;
+	memset(&ev, 0, sizeof(ev));
+	ev.type = SDL_QUIT;
+	SDL_PushEvent(&ev);
+}
+
+bool input_is_force_quit_requested(void)
+{
+	return atomic_load(&force_quit_requested);
+}
+
+void input_clear_force_quit_request(void)
+{
+	atomic_store(&force_quit_requested, false);
+}
+
 bool input_has_system_message(void)
 {
 	return pending_close_requests != 0;
@@ -328,30 +378,36 @@ static bool input_hook_close_request(void)
 
 static void handle_quit_event(void)
 {
-	if (input_hook_close_request())
-		return;
+	bool force_quit = atomic_exchange(&force_quit_requested, false);
+	if (!force_quit) {
+		if (input_hook_close_request())
+			return;
 #ifdef __ANDROID__
-	static const SDL_MessageBoxButtonData quit_buttons[] = {
-		{ SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "OK" },
-		{ SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Cancel" },
-	};
-	const SDL_MessageBoxData mbox = {
-		SDL_MESSAGEBOX_INFORMATION,
-		NULL,
-		"__ALICEHUB_QUIT__",
-		"",
-		SDL_arraysize(quit_buttons),
-		quit_buttons,
-		NULL
-	};
-	int result = 0;
-	if (SDL_ShowMessageBox(&mbox, &result) == 0 && result != 1) {
-		pending_close_requests = 0;
-		first_unpopped_close_tick = 0;
-		gfx_reset_frame_pacer();
-		return;
-	}
+		static const SDL_MessageBoxButtonData quit_buttons[] = {
+			{ SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "OK" },
+			{ SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Cancel" },
+		};
+		const SDL_MessageBoxData mbox = {
+			SDL_MESSAGEBOX_INFORMATION,
+			NULL,
+			"__ALICEHUB_QUIT__",
+			"",
+			SDL_arraysize(quit_buttons),
+			quit_buttons,
+			NULL
+		};
+		int result = 0;
+		if (SDL_ShowMessageBox(&mbox, &result) == 0 && result != 1) {
+			pending_close_requests = 0;
+			first_unpopped_close_tick = 0;
+			gfx_reset_frame_pacer();
+			return;
+		}
 #endif
+	} else {
+		atomic_store(&touch_ctrl_skip, false);
+	}
+	mixer_flush_state(true);
 	savedata_flush_on_background();
 	vm_exit(0);
 }
@@ -372,6 +428,24 @@ void input_set_touch_ctrl_skip(bool enabled)
 bool input_get_touch_ctrl_skip(void)
 {
 	return atomic_load(&touch_ctrl_skip);
+}
+
+bool input_is_movie_playing(void)
+{
+	return atomic_load(&movie_active_cached);
+}
+
+uint32_t input_get_movie_playback_seq(void)
+{
+	return (uint32_t)atomic_load(&movie_seq_cached);
+}
+
+bool input_request_movie_skip(void)
+{
+	if (!atomic_load(&movie_active_cached))
+		return false;
+	atomic_store(&movie_skip_requested, true);
+	return true;
 }
 
 void input_set_long_press_ctrl(bool enabled)
@@ -529,6 +603,7 @@ struct pad_device_slot {
 	uint16_t vendor_id;
 	uint16_t product_id;
 	bool btn_down[NR_PAD_SLOTS];
+	uint32_t pending_presses;
 #ifdef __SWITCH__
 	bool face_swapped_at_press[2];
 #endif
@@ -541,6 +616,7 @@ struct android_fallback_pad {
 	bool active;
 	int device_id;
 	bool btn_down[NR_PAD_SLOTS];
+	uint32_t pending_presses;
 	float axes[6];
 	bool trigger_latched[2];
 	float hat_x;
@@ -571,6 +647,7 @@ static bool phys_slot_movie_suppressed[NR_PAD_SLOTS];
 static bool prev_mapped_joybtn[NR_PAD_SLOTS];
 static bool prev_mapped_joyaxis_active = false;
 static bool prev_raw_joyaxis_suppressed = false;
+static bool prev_raw_joybtns_suppressed = false;
 static bool phys_pad_had_any_down = false;
 static uint32_t phys_slot_wheel_tick[NR_PAD_SLOTS];
 static uint32_t stick_wheel_tick = 0;
@@ -582,7 +659,7 @@ static uint32_t movie_pad_hold_start_tick = 0;
 
 static void ensure_gamepad_config_defaults_locked(void);
 static void process_gamepad_frame(void);
-static void reset_gamepad_transient_state(void);
+static void reset_gamepad_transient_state(bool focus_lost);
 
 #ifdef __ANDROID__
 struct deferred_keyevent {
@@ -613,6 +690,15 @@ static uint32_t synthetic_mouse_release_pos_tick = 0;
 static int synthetic_mouse_press_x = 0;
 static int synthetic_mouse_press_y = 0;
 static bool has_synthetic_mouse_pos = false;
+enum touch_hover_clear_mode {
+	TOUCH_HOVER_ACTIVE = 0,
+	TOUCH_HOVER_PARTS_SUPPRESSED = 1,
+	TOUCH_HOVER_CLEARED = 2,
+};
+static enum touch_hover_clear_mode touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+static enum touch_hover_clear_mode pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+static enum touch_hover_clear_mode touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+static bool touch_scroll_wheel_unobserved = false;
 static int synthetic_mouse_x = 0;
 static int synthetic_mouse_y = 0;
 static bool synthetic_mouse_warped = false;
@@ -620,6 +706,13 @@ static int synthetic_mouse_warp_raw_x = 0;
 static int synthetic_mouse_warp_raw_y = 0;
 static bool has_last_touch_down_pos = false;
 static SDL_Point last_touch_down_pos = {0, 0};
+#ifdef __ANDROID__
+#define BLACK_EDGE_TAP_MAX_MS 400
+static bool black_edge_touch_active = false;
+static bool black_edge_tap_pending = false;
+static SDL_Point black_edge_tap_down_pos = {0, 0};
+static uint32_t black_edge_tap_down_tick = 0;
+#endif
 static uint32_t last_parts_poll_timestamp = 0;
 static bool in_parts_poll = false;
 static bool mouse_down_unobserved[VK_NR_KEYCODES];
@@ -635,6 +728,7 @@ static bool deferred_mouse_release[VK_NR_KEYCODES];
 
 static void fire_deferred_events(bool from_parts_poll, bool allow_press);
 static void update_long_touch_ctrl(void);
+static void maybe_apply_pending_touch_hover_clear(void);
 
 void input_parts_poll_begin(bool allow_press)
 {
@@ -650,9 +744,11 @@ void input_notify_parts_poll(bool allow_press, bool clicking)
 {
 	in_parts_poll = false;
 	if (allow_press && clicking) {
+		touch_scroll_wheel_unobserved = false;
 		if (!synthetic_mouse_down_observed) {
 			synthetic_mouse_down_observed = true;
 			synthetic_mouse_down_observed_tick = SDL_GetTicks();
+			touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
 		}
 		if (key_state[VK_LBUTTON])
 			mouse_down_unobserved[VK_LBUTTON] = false;
@@ -661,6 +757,7 @@ void input_notify_parts_poll(bool allow_press, bool clicking)
 		if (key_state[VK_MBUTTON])
 			mouse_down_unobserved[VK_MBUTTON] = false;
 	} else if (!clicking) {
+		touch_scroll_wheel_unobserved = false;
 		synthetic_mouse_up_observed = true;
 		if (allow_press && nr_deferred_synthetic_mouse_events > 0 &&
 		    deferred_synthetic_mouse_events[0].state == SDL_PRESSED) {
@@ -669,6 +766,12 @@ void input_notify_parts_poll(bool allow_press, bool clicking)
 			has_synthetic_mouse_pos = true;
 			synthetic_mouse_warped = false;
 			synthetic_mouse_hover_observed = true;
+			if (deferred_synthetic_mouse_events[0].button == SDL_BUTTON_LEFT) {
+				touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+				pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+			}
+		} else {
+			maybe_apply_pending_touch_hover_clear();
 		}
 	}
 }
@@ -681,6 +784,13 @@ void input_cancel_long_touch(void)
 uint64_t input_get_touch_press_id(void)
 {
 	return touch_press_id;
+}
+
+bool input_take_pointer_focus_loss(void)
+{
+	bool lost = pointer_focus_lost;
+	pointer_focus_lost = false;
+	return lost;
 }
 
 uint64_t input_take_long_touch_click_cancel(void)
@@ -790,8 +900,73 @@ static void reconcile_stale_touch_fingers(void)
 			two_finger_tap_candidate = false;
 			two_finger_scrolled = false;
 			scroll_gesture_y = -1.0f;
+			touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+			maybe_apply_pending_touch_hover_clear();
 		}
 	}
+}
+
+static bool is_touch_pointer_idle(void)
+{
+	return !single_touch_down &&
+		nr_active_touch_fingers == 0 &&
+		!multi_touch_active &&
+		!touch_scroll_wheel_unobserved &&
+		nr_deferred_synthetic_mouse_events == 0 &&
+		synthetic_mouse_up_observed &&
+		!sdl_mouse_down[VK_LBUTTON] &&
+		!sdl_mouse_down[VK_RBUTTON] &&
+		!sdl_mouse_down[VK_MBUTTON] &&
+		!key_state[VK_LBUTTON] &&
+		!key_state[VK_RBUTTON] &&
+		!key_state[VK_MBUTTON];
+}
+
+static void maybe_apply_pending_touch_hover_clear(void)
+{
+	if (pending_touch_hover_clear == TOUCH_HOVER_ACTIVE)
+		return;
+	if (!has_synthetic_mouse_pos || gamepad_cursor_active) {
+		pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+		return;
+	}
+	if (is_touch_pointer_idle()) {
+		if (touch_hover_cleared < pending_touch_hover_clear)
+			touch_hover_cleared = pending_touch_hover_clear;
+		pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+	}
+}
+
+static void request_idle_touch_hover_mode(enum touch_hover_clear_mode mode)
+{
+	if (!has_synthetic_mouse_pos || gamepad_cursor_active) {
+		pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+		return;
+	}
+	if (is_touch_pointer_idle()) {
+		if (touch_hover_cleared < mode)
+			touch_hover_cleared = mode;
+		if (pending_touch_hover_clear <= touch_hover_cleared)
+			pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+	} else if (pending_touch_hover_clear < mode) {
+		pending_touch_hover_clear = mode;
+	}
+}
+
+void input_clear_idle_touch_hover(void)
+{
+	request_idle_touch_hover_mode(TOUCH_HOVER_CLEARED);
+}
+
+void input_suppress_idle_touch_parts_hover(void)
+{
+	request_idle_touch_hover_mode(TOUCH_HOVER_PARTS_SUPPRESSED);
+}
+
+bool input_is_touch_hover_suppressed(void)
+{
+	return has_synthetic_mouse_pos && !gamepad_cursor_active &&
+		touch_hover_cleared != TOUCH_HOVER_ACTIVE;
 }
 
 static enum sact_keycode sdl_to_sact_button(int button)
@@ -829,6 +1004,7 @@ bool key_is_down(enum sact_keycode code)
 		if ((code == VK_LBUTTON || code == VK_RBUTTON) && !synthetic_mouse_down_observed) {
 			synthetic_mouse_down_observed = true;
 			synthetic_mouse_down_observed_tick = SDL_GetTicks();
+			touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
 		}
 	}
 	return key_state[code];
@@ -860,12 +1036,58 @@ void key_clear_flag(bool no_ctrl)
 		key_state[VK_CONTROL] = true;
 }
 
+#ifdef ALICEHUB_MACOS
+static void macos_window_to_drawable(int wx, int wy, int *dx_out, int *dy_out)
+{
+	int win_w = 0, win_h = 0, draw_w = 0, draw_h = 0;
+	if (sdl.window) {
+		SDL_GetWindowSize(sdl.window, &win_w, &win_h);
+		SDL_GL_GetDrawableSize(sdl.window, &draw_w, &draw_h);
+	}
+	if (win_w > 0 && win_h > 0 && draw_w > 0 && draw_h > 0 &&
+	    (draw_w != win_w || draw_h != win_h)) {
+		*dx_out = (int)(((int64_t)wx * draw_w + (wx >= 0 ? win_w / 2 : -win_w / 2)) / win_w);
+		*dy_out = (int)(((int64_t)wy * draw_h + (wy >= 0 ? win_h / 2 : -win_h / 2)) / win_h);
+		return;
+	}
+	*dx_out = wx;
+	*dy_out = wy;
+}
+
+static void macos_drawable_to_window(int dx, int dy, int *wx_out, int *wy_out)
+{
+	int win_w = 0, win_h = 0, draw_w = 0, draw_h = 0;
+	if (sdl.window) {
+		SDL_GetWindowSize(sdl.window, &win_w, &win_h);
+		SDL_GL_GetDrawableSize(sdl.window, &draw_w, &draw_h);
+	}
+	if (win_w > 0 && win_h > 0 && draw_w > 0 && draw_h > 0 &&
+	    (draw_w != win_w || draw_h != win_h)) {
+		int wx = (int)(((int64_t)dx * win_w + (dx >= 0 ? draw_w / 2 : -draw_w / 2)) / draw_w);
+		int wy = (int)(((int64_t)dy * win_h + (dy >= 0 ? draw_h / 2 : -draw_h / 2)) / draw_h);
+		if (dx >= 0 && dx < draw_w && wx >= win_w)
+			wx = win_w - 1;
+		if (dy >= 0 && dy < draw_h && wy >= win_h)
+			wy = win_h - 1;
+		*wx_out = wx;
+		*wy_out = wy;
+		return;
+	}
+	*wx_out = dx;
+	*wy_out = dy;
+}
+#endif
+
 void mouse_get_pos(int *x, int *y)
 {
-	int wx, wy;
+	int raw_wx, raw_wy;
 	fire_deferred_events(false, false);
 	SDL_PumpEvents();
-	SDL_GetMouseState(&wx, &wy);
+	SDL_GetMouseState(&raw_wx, &raw_wy);
+	int wx = raw_wx, wy = raw_wy;
+#ifdef ALICEHUB_MACOS
+	macos_window_to_drawable(raw_wx, raw_wy, &wx, &wy);
+#endif
 	if (has_synthetic_mouse_pos) {
 		if (!gamepad_cursor_active && !vpad_cursor_btn_down &&
 		    nr_deferred_synthetic_mouse_events == 0 &&
@@ -873,7 +1095,7 @@ void mouse_get_pos(int *x, int *y)
 		    ((key_state[VK_LBUTTON] && sdl_mouse_down[VK_LBUTTON]) ||
 		     (key_state[VK_RBUTTON] && sdl_mouse_down[VK_RBUTTON]))) {
 			if (synthetic_mouse_warped &&
-			    (wx != synthetic_mouse_warp_raw_x || wy != synthetic_mouse_warp_raw_y)) {
+			    (raw_wx != synthetic_mouse_warp_raw_x || raw_wy != synthetic_mouse_warp_raw_y)) {
 				synthetic_mouse_warped = false;
 			}
 			if (!synthetic_mouse_warped) {
@@ -911,6 +1133,11 @@ void mouse_get_pos(int *x, int *y)
 			}
 		}
 	}
+	if (has_synthetic_mouse_pos && touch_hover_cleared == TOUCH_HOVER_CLEARED && !gamepad_cursor_active) {
+		*x = -1;
+		*y = -1;
+		return;
+	}
 	*x = (wx - sdl.viewport.x) * sdl.w / sdl.viewport.w;
 	*y = (wy - sdl.viewport.y) * sdl.h / sdl.viewport.h;
 }
@@ -919,6 +1146,10 @@ void mouse_set_pos(int x, int y)
 {
 	int wx = x * sdl.viewport.w / sdl.w + sdl.viewport.x;
 	int wy = y * sdl.viewport.h / sdl.h + sdl.viewport.y;
+	touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+	pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+	touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+	touch_scroll_wheel_unobserved = false;
 	sync_gamepad_cursor_norm_from_window(wx, wy);
 	if (has_synthetic_mouse_pos) {
 		synthetic_mouse_x = wx;
@@ -927,7 +1158,11 @@ void mouse_set_pos(int x, int y)
 		synthetic_mouse_warped = true;
 		return;
 	}
-	SDL_WarpMouseInWindow(sdl.window, wx, wy);
+	int warp_x = wx, warp_y = wy;
+#ifdef ALICEHUB_MACOS
+	macos_drawable_to_window(wx, wy, &warp_x, &warp_y);
+#endif
+	SDL_WarpMouseInWindow(sdl.window, warp_x, warp_y);
 }
 
 static int wheel_dir = 0;
@@ -941,6 +1176,10 @@ void mouse_get_wheel(int *forward, int *back)
 void mouse_clear_wheel(void)
 {
 	wheel_dir = 0;
+	if (touch_scroll_wheel_unobserved) {
+		touch_scroll_wheel_unobserved = false;
+		maybe_apply_pending_touch_hover_clear();
+	}
 }
 
 bool mouse_show_cursor(bool show)
@@ -1098,14 +1337,12 @@ static void synthetic_mouse_event(SDL_MouseButtonEvent *e)
 		}
 		SDL_Point p = { .x = e->x, .y = e->y };
 		if (SDL_PointInRect(&p, &sdl.viewport)) {
-			if (atomic_load(&long_press_ctrl_enabled))
-				touch_press_id = ++next_touch_press_id;
+			// Parts also needs to cancel a captured touch if focus is lost mid-drag.
+			touch_press_id = ++next_touch_press_id;
 			sdl_mouse_down[VK_LBUTTON] = true;
 			key_state[VK_LBUTTON] = true;
 		} else {
-#ifdef __ANDROID__
-			SDL_AndroidSendMessage(COMMAND_TOGGLE_CTRL_OVERLAY, 0);
-#else
+#ifndef __ANDROID__
 			release_long_touch_ctrl();
 			sdl_mouse_down[VK_RBUTTON] = true;
 			key_state[VK_RBUTTON] = true;
@@ -1313,6 +1550,40 @@ static bool raw_android_pad_btn_locked(int pad_slot)
 	return android_pad.btn_down[pad_slot];
 }
 
+static bool phys_remapping_active_locked(void)
+{
+#if defined(__SWITCH__) || defined(__vita__)
+	return true;
+#elif defined(ALICEHUB_WINDOWS) && defined(ALICEHUB_CONTROLS)
+	return (gp_cfg.initialized && gp_cfg.phys_enabled) || windows_controls_profile();
+#else
+	return gp_cfg.initialized && gp_cfg.phys_enabled;
+#endif
+}
+
+static bool raw_left_stick_drives_joyaxis_locked(void)
+{
+#if defined(__SWITCH__) || defined(__vita__)
+	return gp_cfg.initialized && gp_cfg.phys_enabled && gp_cfg.phys_left_stick_mode == STICK_MODE_JOYPAD;
+#else
+	return !phys_remapping_active_locked() || gp_cfg.phys_left_stick_mode == STICK_MODE_JOYPAD;
+#endif
+}
+
+static bool raw_right_stick_drives_joyaxis_locked(void)
+{
+#if defined(__SWITCH__) || defined(__vita__)
+	return gp_cfg.initialized && gp_cfg.phys_enabled && gp_cfg.phys_right_stick_mode == STICK_MODE_JOYPAD;
+#else
+	return !phys_remapping_active_locked() || gp_cfg.phys_right_stick_mode == STICK_MODE_JOYPAD;
+#endif
+}
+
+static bool raw_buttons_drive_joypad_locked(void)
+{
+	return !phys_remapping_active_locked();
+}
+
 bool joy_is_button_down(int controller, int code)
 {
 	if (controller < 0)
@@ -1323,32 +1594,37 @@ bool joy_is_button_down(int controller, int code)
 	bool down = false;
 	const float axis_thresh = (float)JOYAXIS_DEADZONE / 32767.0f;
 	pthread_mutex_lock(&gp_mutex);
-	struct pad_device_slot *slot = get_active_pad_slot_locked(controller);
-	if (slot) {
-		switch (code) {
-		case 1: down = slot->axes[0] < -axis_thresh; break;
-		case 2: down = slot->axes[0] >  axis_thresh; break;
-		case 3: down = slot->axes[1] < -axis_thresh; break;
-		case 4: down = slot->axes[1] >  axis_thresh; break;
-		default: {
-			int pad_slot = sact_joy_code_to_pad_slot(code);
-			if (pad_slot >= 0)
-				down = raw_joy_btn_slot_locked(slot, pad_slot);
-			break;
-		}
-		}
-	} else if (controller == 0 && android_pad.active) {
-		switch (code) {
-		case 1: down = android_pad.axes[0] < -axis_thresh; break;
-		case 2: down = android_pad.axes[0] >  axis_thresh; break;
-		case 3: down = android_pad.axes[1] < -axis_thresh; break;
-		case 4: down = android_pad.axes[1] >  axis_thresh; break;
-		default: {
-			int pad_slot = sact_joy_code_to_pad_slot(code);
-			if (pad_slot >= 0)
-				down = raw_android_pad_btn_locked(pad_slot);
-			break;
-		}
+	bool allow_raw = (code >= 1 && code <= 4)
+		? raw_left_stick_drives_joyaxis_locked()
+		: raw_buttons_drive_joypad_locked();
+	if (allow_raw) {
+		struct pad_device_slot *slot = get_active_pad_slot_locked(controller);
+		if (slot) {
+			switch (code) {
+			case 1: down = slot->axes[0] < -axis_thresh; break;
+			case 2: down = slot->axes[0] >  axis_thresh; break;
+			case 3: down = slot->axes[1] < -axis_thresh; break;
+			case 4: down = slot->axes[1] >  axis_thresh; break;
+			default: {
+				int pad_slot = sact_joy_code_to_pad_slot(code);
+				if (pad_slot >= 0)
+					down = raw_joy_btn_slot_locked(slot, pad_slot);
+				break;
+			}
+			}
+		} else if (controller == 0 && android_pad.active) {
+			switch (code) {
+			case 1: down = android_pad.axes[0] < -axis_thresh; break;
+			case 2: down = android_pad.axes[0] >  axis_thresh; break;
+			case 3: down = android_pad.axes[1] < -axis_thresh; break;
+			case 4: down = android_pad.axes[1] >  axis_thresh; break;
+			default: {
+				int pad_slot = sact_joy_code_to_pad_slot(code);
+				if (pad_slot >= 0)
+					down = raw_android_pad_btn_locked(pad_slot);
+				break;
+			}
+			}
 		}
 	}
 	pthread_mutex_unlock(&gp_mutex);
@@ -1361,11 +1637,16 @@ float joy_get_axis_value(int controller, int axis)
 		return 0.0f;
 	float v = 0.0f;
 	pthread_mutex_lock(&gp_mutex);
-	struct pad_device_slot *slot = get_active_pad_slot_locked(controller);
-	if (slot) {
-		v = slot->axes[axis];
-	} else if (controller == 0 && android_pad.active) {
-		v = android_pad.axes[axis];
+	bool allow_raw = (axis <= 1) ? raw_left_stick_drives_joyaxis_locked()
+		: (axis <= 3) ? raw_right_stick_drives_joyaxis_locked()
+		: raw_buttons_drive_joypad_locked();
+	if (allow_raw) {
+		struct pad_device_slot *slot = get_active_pad_slot_locked(controller);
+		if (slot) {
+			v = slot->axes[axis];
+		} else if (controller == 0 && android_pad.active) {
+			v = android_pad.axes[axis];
+		}
 	}
 	pthread_mutex_unlock(&gp_mutex);
 	return v;
@@ -1375,7 +1656,11 @@ bool joy_get_stick_status(int controller, int type, float *deg, float *pow)
 {
 	float ax[6] = { 0 };
 	bool valid = false;
+	bool allow_left = false;
+	bool allow_trig = false;
 	pthread_mutex_lock(&gp_mutex);
+	allow_left = raw_left_stick_drives_joyaxis_locked();
+	allow_trig = raw_buttons_drive_joypad_locked();
 	struct pad_device_slot *slot = get_active_pad_slot_locked(controller);
 	if (slot) {
 		memcpy(ax, slot->axes, sizeof(ax));
@@ -1388,6 +1673,11 @@ bool joy_get_stick_status(int controller, int type, float *deg, float *pow)
 	if (!valid)
 		goto invalid;
 	if (type == 0) {
+		if (!allow_left) {
+			*pow = 0.0f;
+			*deg = 0.0f;
+			return true;
+		}
 		int x = (int)(ax[0] * 32767.0f);
 		int y = (int)(ax[1] * 32767.0f);
 		if (abs(x) < JOYAXIS_DEADZONE && abs(y) < JOYAXIS_DEADZONE) {
@@ -1400,6 +1690,10 @@ bool joy_get_stick_status(int controller, int type, float *deg, float *pow)
 		return true;
 	}
 	if (type == 1) {
+		if (!allow_trig) {
+			ax[4] = 0.0f;
+			ax[5] = 0.0f;
+		}
 		int left = (int)(ax[4] * 32767.0f);
 		int right = (int)(ax[5] * 32767.0f);
 		*pow = 1.0f;
@@ -1418,14 +1712,21 @@ bool joy_get_digital_stick_status(int controller, int type, int *left, int *righ
 	bool valid = false;
 	int base = (type == 1) ? 2 : 0;
 	pthread_mutex_lock(&gp_mutex);
+	bool allow_raw = (type == 1)
+		? raw_right_stick_drives_joyaxis_locked()
+		: raw_left_stick_drives_joyaxis_locked();
 	struct pad_device_slot *slot = get_active_pad_slot_locked(controller);
 	if (slot) {
-		ax = slot->axes[base];
-		ay = slot->axes[base + 1];
+		if (allow_raw) {
+			ax = slot->axes[base];
+			ay = slot->axes[base + 1];
+		}
 		valid = true;
 	} else if (controller == 0 && android_pad.active) {
-		ax = android_pad.axes[base];
-		ay = android_pad.axes[base + 1];
+		if (allow_raw) {
+			ax = android_pad.axes[base];
+			ay = android_pad.axes[base + 1];
+		}
 		valid = true;
 	}
 	pthread_mutex_unlock(&gp_mutex);
@@ -1639,6 +1940,7 @@ static void open_game_controller_index(int device_index)
 	pthread_mutex_unlock(&gp_mutex);
 
 	if (inserted) {
+		gp_mark_dirty();
 		notify_android_controller_count();
 		return;
 	}
@@ -1693,6 +1995,7 @@ static void open_generic_joystick_index(int device_index)
 	pthread_mutex_unlock(&gp_mutex);
 
 	if (inserted) {
+		gp_mark_dirty();
 		notify_android_controller_count();
 		return;
 	}
@@ -1719,6 +2022,7 @@ static void close_controller_instance(SDL_JoystickID id)
 
 	if (!found)
 		return;
+	gp_mark_dirty();
 	if (was_gc && ctrl) {
 		SDL_GameControllerClose(ctrl);
 	} else if (joy) {
@@ -1727,24 +2031,25 @@ static void close_controller_instance(SDL_JoystickID id)
 	notify_android_controller_count();
 }
 
-static bool raw_left_stick_drives_joyaxis_locked(void)
+// Native and virtual controls can hold the same SACT button. Only the
+// last release clears it. Avoid reasserting a held button after Joypad_ClearFlag.
+static inline void update_raw_joybutton(int slot, bool pressed)
 {
-#ifdef __SWITCH__
-	return gp_cfg.initialized && gp_cfg.phys_enabled && gp_cfg.phys_left_stick_mode == STICK_MODE_JOYPAD;
-#else
-	return !gp_cfg.initialized || !gp_cfg.phys_enabled || gp_cfg.phys_left_stick_mode == STICK_MODE_JOYPAD;
-#endif
+	if (pressed || slot >= NR_PAD_SLOTS || !prev_mapped_joybtn[slot])
+		joybutton_state[slot] = pressed;
 }
 
 static void controller_axis_event(SDL_ControllerAxisEvent *e)
 {
 	bool update_raw_joyaxis = false;
+	bool update_raw_joybtns = false;
 	bool trig_edge = false;
 	int trig_slot = -1;
 	bool trig_state = false;
 
 	pthread_mutex_lock(&gp_mutex);
 	update_raw_joyaxis = raw_left_stick_drives_joyaxis_locked();
+	update_raw_joybtns = raw_buttons_drive_joypad_locked();
 	struct pad_device_slot *s = find_pad_by_instance_locked(e->which);
 	switch (e->axis) {
 	case SDL_CONTROLLER_AXIS_LEFTX:
@@ -1793,6 +2098,7 @@ static void controller_axis_event(SDL_ControllerAxisEvent *e)
 		break;
 	}
 	pthread_mutex_unlock(&gp_mutex);
+	gp_mark_dirty();
 
 	if (update_raw_joyaxis) {
 		if (e->axis == SDL_CONTROLLER_AXIS_LEFTX)
@@ -1800,8 +2106,8 @@ static void controller_axis_event(SDL_ControllerAxisEvent *e)
 		else if (e->axis == SDL_CONTROLLER_AXIS_LEFTY)
 			joyaxis_update(JOYAXIS_Y, e->value);
 	}
-	if (trig_edge && trig_slot >= 0 && trig_slot < NR_JOYBUTTON_STATES)
-		joybutton_state[trig_slot] = trig_state;
+	if (update_raw_joybtns && trig_edge && trig_slot >= 0 && trig_slot < NR_JOYBUTTON_STATES)
+		update_raw_joybutton(trig_slot, trig_state);
 }
 
 static void controller_button_event(SDL_ControllerButtonEvent *e)
@@ -1811,26 +2117,34 @@ static void controller_button_event(SDL_ControllerButtonEvent *e)
 	// correspond to PAD_SLOT_A .. PAD_SLOT_DPAD_RIGHT; 15/16 are MISC1/PADDLE1, not LT/RT.
 	if (e->button < 15) {
 		int button = e->button;
+		bool update_raw_joybtns = false;
 		pthread_mutex_lock(&gp_mutex);
+		update_raw_joybtns = raw_buttons_drive_joypad_locked();
 		struct pad_device_slot *s = find_pad_by_instance_locked(e->which);
 #ifdef __SWITCH__
 		if (s && (button == SDL_CONTROLLER_BUTTON_A || button == SDL_CONTROLLER_BUTTON_B)) {
 			if (pressed)
-				s->face_swapped_at_press[button] = alicehub_switch_face_button(e->which, button) != button;
+				s->face_swapped_at_press[button] = alicehub_switch_face_button(s->ctrl, e->which, button) != button;
 			if (s->face_swapped_at_press[button])
 				button = button == SDL_CONTROLLER_BUTTON_A ? SDL_CONTROLLER_BUTTON_B : SDL_CONTROLLER_BUTTON_A;
 		}
 #endif
-		joybutton_state[button] = pressed;
-		if (s)
+		if (s) {
+			if (pressed && !s->btn_down[button])
+				s->pending_presses |= 1u << button;
 			s->btn_down[button] = pressed;
+		}
 		pthread_mutex_unlock(&gp_mutex);
+		if (update_raw_joybtns)
+			update_raw_joybutton(button, pressed);
+		gp_mark_dirty();
 	}
 }
 
 static void generic_joy_axis_event(SDL_JoyAxisEvent *e)
 {
 	bool update_raw_joyaxis = false;
+	bool update_raw_joybtns = false;
 	bool valid_generic = false;
 	bool trig_edge = false;
 	int trig_slot = -1;
@@ -1838,6 +2152,7 @@ static void generic_joy_axis_event(SDL_JoyAxisEvent *e)
 
 	pthread_mutex_lock(&gp_mutex);
 	update_raw_joyaxis = raw_left_stick_drives_joyaxis_locked();
+	update_raw_joybtns = raw_buttons_drive_joypad_locked();
 	struct pad_device_slot *s = find_pad_by_instance_locked(e->which);
 	if (s && !s->is_game_controller) {
 		valid_generic = true;
@@ -1862,12 +2177,13 @@ static void generic_joy_axis_event(SDL_JoyAxisEvent *e)
 
 	if (!valid_generic)
 		return;
+	gp_mark_dirty();
 	if (update_raw_joyaxis) {
 		if (e->axis == 0) joyaxis_update(JOYAXIS_X, e->value);
 		else if (e->axis == 1) joyaxis_update(JOYAXIS_Y, e->value);
 	}
-	if (trig_edge && trig_slot >= 0 && trig_slot < NR_JOYBUTTON_STATES)
-		joybutton_state[trig_slot] = trig_state;
+	if (update_raw_joybtns && trig_edge && trig_slot >= 0 && trig_slot < NR_JOYBUTTON_STATES)
+		update_raw_joybutton(trig_slot, trig_state);
 }
 
 static void generic_joy_hat_event(SDL_JoyHatEvent *e)
@@ -1885,7 +2201,7 @@ static void generic_joy_hat_event(SDL_JoyHatEvent *e)
 	bool sync_raw_btns = false;
 
 	pthread_mutex_lock(&gp_mutex);
-	sync_raw_btns = !gp_cfg.initialized || !gp_cfg.phys_enabled;
+	sync_raw_btns = raw_buttons_drive_joypad_locked();
 	struct pad_device_slot *s = find_pad_by_instance_locked(e->which);
 	if (s && !s->is_game_controller) {
 		memcpy(prev_hat, s->hat_dir, sizeof(prev_hat));
@@ -1894,10 +2210,12 @@ static void generic_joy_hat_event(SDL_JoyHatEvent *e)
 	}
 	pthread_mutex_unlock(&gp_mutex);
 
+	if (valid_generic)
+		gp_mark_dirty();
 	if (valid_generic && sync_raw_btns) {
 		for (int d = 0; d < 4; d++) {
 			if (next_hat[d] != prev_hat[d])
-				joybutton_state[PAD_SLOT_DPAD_UP + d] = next_hat[d];
+				update_raw_joybutton(PAD_SLOT_DPAD_UP + d, next_hat[d]);
 		}
 	}
 }
@@ -1914,17 +2232,23 @@ static void generic_joy_button_event(SDL_JoyButtonEvent *e)
 	int slot = fallback_map[e->button];
 	bool pressed = e->state == SDL_PRESSED;
 	bool valid_generic = false;
+	bool update_raw_joybtns = false;
 
 	pthread_mutex_lock(&gp_mutex);
+	update_raw_joybtns = raw_buttons_drive_joypad_locked();
 	struct pad_device_slot *s = find_pad_by_instance_locked(e->which);
 	if (s && !s->is_game_controller) {
+		if (pressed && !s->btn_down[slot])
+			s->pending_presses |= 1u << slot;
 		s->btn_down[slot] = pressed;
 		valid_generic = true;
 	}
 	pthread_mutex_unlock(&gp_mutex);
 
-	if (valid_generic && slot >= 0 && slot < NR_JOYBUTTON_STATES)
-		joybutton_state[slot] = pressed;
+	if (valid_generic)
+		gp_mark_dirty();
+	if (valid_generic && update_raw_joybtns && slot >= 0 && slot < NR_JOYBUTTON_STATES)
+		update_raw_joybutton(slot, pressed);
 }
 
 static void ensure_gamepad_config_defaults_locked(void)
@@ -1983,18 +2307,125 @@ static bool is_movie_skip_action(const struct input_action_spec *act)
 	return false;
 }
 
+#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && defined(SYSTEM4_INPUT_H) && !defined(ALICEHUB_OHOS)
+static bool direct_quicksave_pending = false;
+#if !defined(__SWITCH__) && !defined(__vita__)
+#define INPUT_TITLE_FLASH_MS 2000
+static bool title_flash_active = false;
+static uint32_t title_flash_expire_tick = 0;
+static char title_flash_saved[256] = {0};
+static char title_flash_shown[320] = {0};
+
+static void input_flash_window_title(const char *tag)
+{
+	if (!sdl.window || !tag || !tag[0])
+		return;
+	if (!title_flash_active) {
+		const char *cur = SDL_GetWindowTitle(sdl.window);
+		snprintf(title_flash_saved, sizeof(title_flash_saved), "%s", cur ? cur : "");
+	}
+	if (title_flash_saved[0])
+		snprintf(title_flash_shown, sizeof(title_flash_shown), "[%s] %s", tag, title_flash_saved);
+	else
+		snprintf(title_flash_shown, sizeof(title_flash_shown), "%s", tag);
+	SDL_SetWindowTitle(sdl.window, title_flash_shown);
+	title_flash_active = true;
+	title_flash_expire_tick = SDL_GetTicks() + INPUT_TITLE_FLASH_MS;
+}
+
+static void input_service_title_flash(void)
+{
+	if (!title_flash_active)
+		return;
+	if ((int32_t)(SDL_GetTicks() - title_flash_expire_tick) < 0)
+		return;
+	if (sdl.window) {
+		const char *cur = SDL_GetWindowTitle(sdl.window);
+		if (cur && strcmp(cur, title_flash_shown) == 0)
+			SDL_SetWindowTitle(sdl.window, title_flash_saved);
+	}
+	title_flash_active = false;
+	title_flash_saved[0] = '\0';
+	title_flash_shown[0] = '\0';
+}
+#endif
+
+static void input_report_direct_quicksave_feedback(bool is_load, bool ok, int slot, const char *err)
+{
+	char tag[96];
+	if (ok) {
+		NOTICE("quicksave: %s slot %d succeeded", is_load ? "quickload" : "quicksave", slot);
+		snprintf(tag, sizeof(tag), is_load ? "Quick Loaded (Slot %d)" : "Quick Saved (Slot %d)", slot);
+	} else {
+		const char *reason = (err && err[0]) ? err : "failed";
+		WARNING("quicksave: %s slot %d failed (%s)", is_load ? "quickload" : "quicksave", slot, reason);
+		if (is_load && strcmp(reason, "slot_empty") == 0)
+			snprintf(tag, sizeof(tag), "Quick Load: Slot %d Empty", slot);
+		else if (strcmp(reason, "movie_playing") == 0)
+			snprintf(tag, sizeof(tag), "%s Unavailable (Movie)", is_load ? "Quick Load" : "Quick Save");
+		else if (strcmp(reason, "ain_mismatch") == 0)
+			snprintf(tag, sizeof(tag), "Quick Load: Version Mismatch");
+		else
+			snprintf(tag, sizeof(tag), "%s Failed", is_load ? "Quick Load" : "Quick Save");
+	}
+#if !defined(__SWITCH__) && !defined(__vita__)
+	input_flash_window_title(tag);
+#else
+	(void)tag;
+#endif
+}
+
+static void input_trigger_direct_quicksave(bool is_load)
+{
+	char err[128] = {0};
+	if (quicksave_enqueue_async(is_load, QUICKSAVE_DEFAULT_SLOT, err, sizeof(err))) {
+		direct_quicksave_pending = true;
+	} else {
+		input_report_direct_quicksave_feedback(is_load, false, QUICKSAVE_DEFAULT_SLOT, err);
+	}
+}
+
+static void input_poll_direct_quicksave_result(void)
+{
+	if (!direct_quicksave_pending)
+		return;
+	bool ok = false;
+	bool is_load = false;
+	int slot = QUICKSAVE_DEFAULT_SLOT;
+	char err[128] = {0};
+	if (quicksave_take_async_result(&ok, &is_load, &slot, err, sizeof(err))) {
+		direct_quicksave_pending = false;
+		input_report_direct_quicksave_feedback(is_load, ok, slot, err);
+	}
+}
+#endif
+
 static void emit_emu_cmd_to_ui(int cmd)
 {
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && !defined(ALICEHUB_OHOS)
 	if (cmd == INPUT_EMU_SCREENSHOT) {
 		screenshot_save();
 		return;
 	}
+#ifdef SYSTEM4_INPUT_H
+	if (cmd == INPUT_EMU_QUICKSAVE) {
+		input_trigger_direct_quicksave(false);
+		return;
+	}
+	if (cmd == INPUT_EMU_QUICKLOAD) {
+		input_trigger_direct_quicksave(true);
+		return;
+	}
+#endif
 #endif
 	if (cmd == INPUT_EMU_TOGGLE_CURSOR) {
 		gamepad_cursor_visible = !gamepad_cursor_visible;
 		if (gamepad_cursor_visible) {
 			has_synthetic_mouse_pos = true;
+			touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+			pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+			touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+			touch_scroll_wheel_unobserved = false;
 			gamepad_cursor_active = true;
 			last_cursor_move_tick = SDL_GetTicks();
 			if (sdl.viewport.w > 0 && sdl.viewport.h > 0) {
@@ -2026,6 +2457,10 @@ static void apply_action_output(const struct input_action_spec *act, bool active
 		if (active) {
 			vk_down_arr[vk] = true;
 			has_synthetic_mouse_pos = true;
+			touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+			pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+			touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+			touch_scroll_wheel_unobserved = false;
 			if (sdl.viewport.w > 0 && sdl.viewport.h > 0) {
 				synthetic_mouse_x = sdl.viewport.x + (int)(gamepad_cursor_norm_x * max(1, sdl.viewport.w - 1));
 				synthetic_mouse_y = sdl.viewport.y + (int)(gamepad_cursor_norm_y * max(1, sdl.viewport.h - 1));
@@ -2204,7 +2639,15 @@ static void rebuild_effective_keys(uint32_t now)
 		|| pad_vk_down[VK_LBUTTON] || pad_vk_down[VK_RBUTTON];
 }
 
-static void reset_gamepad_transient_state(void)
+static void reset_physical_latches_locked(void)
+{
+	phys_latch_reset_gen++;
+	android_pad.pending_presses = 0;
+	for (int i = 0; i < MAX_CONTROLLERS; i++)
+		pad_slots[i].pending_presses = 0;
+}
+
+static void reset_gamepad_transient_state(bool focus_lost)
 {
 	pthread_mutex_lock(&gp_mutex);
 	for (int i = 0; i < MAX_VPAD_SLOTS; i++) {
@@ -2215,15 +2658,35 @@ static void reset_gamepad_transient_state(void)
 	vpad_stick_x[1] = vpad_stick_y[1] = 0.0f;
 	memset(vpad_dpad_dir, 0, sizeof(vpad_dpad_dir));
 	vpad_latch_reset_gen++;
-	phys_latch_reset_gen++;
+	reset_physical_latches_locked();
 	seen_vpad_latch_reset_gen = vpad_latch_reset_gen;
 	seen_phys_latch_reset_gen = phys_latch_reset_gen;
+	memset(phys_slot_movie_suppressed, 0, sizeof(phys_slot_movie_suppressed));
+	if (focus_lost && gp_cfg.phys_enabled) {
+		// Reuse the movie hold guard: leave physical state intact, but don't
+		// map an already-held button to a fresh click until its release.
+		bool fallback = !get_active_pad_slot_locked(0) && android_pad.active;
+		for (int b = 0; b < NR_PAD_SLOTS; b++) {
+			int slot = remap_abxy_slot(b, gp_cfg.swap_ab_xy);
+			const struct input_action_spec *act = &gp_cfg.phys_bindings[slot];
+			bool mouse_key = act->type == INPUT_ACTION_VK && (act->code == VK_LBUTTON ||
+					act->code == VK_RBUTTON || act->code == VK_MBUTTON);
+			if (act->type != INPUT_ACTION_MOUSE_BTN && !mouse_key)
+				continue;
+			bool held = fallback ? raw_android_pad_btn_locked(b)
+				: android_pad.active && android_pad.btn_down[b];
+			if (fallback && (b == PAD_SLOT_LT || b == PAD_SLOT_RT))
+				held |= android_pad.trigger_latched[b - PAD_SLOT_LT];
+			for (int i = 0; i < MAX_CONTROLLERS && !held; i++)
+				held = raw_joy_btn_slot_locked(&pad_slots[i], b);
+			phys_slot_movie_suppressed[slot] = held;
+		}
+	}
 	pthread_mutex_unlock(&gp_mutex);
 
 	memset(vpad_rt_slots, 0, sizeof(vpad_rt_slots));
 	memset(phys_slot_latched, 0, sizeof(phys_slot_latched));
 	memset(phys_slot_prev_raw, 0, sizeof(phys_slot_prev_raw));
-	memset(phys_slot_movie_suppressed, 0, sizeof(phys_slot_movie_suppressed));
 	for (int b = 0; b < NR_PAD_SLOTS; b++) {
 		if (prev_mapped_joybtn[b]) {
 			joybutton_state[b] = false;
@@ -2240,11 +2703,29 @@ static void reset_gamepad_transient_state(void)
 	memset(prev_gamepad_mouse, 0, sizeof(prev_gamepad_mouse));
 	movie_pad_holding = false;
 	vpad_cursor_btn_down = false;
+	gp_mark_dirty();
 }
 
 static void process_gamepad_frame(void)
 {
 	uint32_t now = SDL_GetTicks();
+	if (!atomic_load_explicit(&gp_active_or_dirty, memory_order_acquire)) {
+		last_cursor_step_tick = now;
+		rebuild_effective_keys(now);
+#ifdef ALICEHUB_IOS
+		if (sdl.window) {
+			bool in_movie = movie_has_active_playback();
+			uint8_t flags = (uint8_t)((in_movie ? 2 : 0) | (key_state[VK_CONTROL] ? 8 : 0));
+			if (!s_ios_frame_valid || flags != s_ios_last_flags) {
+				s_ios_frame_valid = true;
+				s_ios_last_flags = flags;
+				alicehub_ios_gamepad_frame(0.0f, 0.0f, false, in_movie, false, key_state[VK_CONTROL]);
+			}
+		}
+#endif
+		return;
+	}
+	atomic_exchange_explicit(&gp_active_or_dirty, false, memory_order_acq_rel);
 	memset(vpad_vk_down, 0, sizeof(vpad_vk_down));
 	memset(pad_vk_down, 0, sizeof(pad_vk_down));
 
@@ -2256,6 +2737,7 @@ static void process_gamepad_frame(void)
 
 	bool raw_phys[NR_PAD_SLOTS];
 	memset(raw_phys, 0, sizeof(raw_phys));
+	uint32_t pending_presses = 0;
 	float phys_lx = 0.0f, phys_ly = 0.0f, phys_rx = 0.0f, phys_ry = 0.0f;
 	float phys_lt = 0.0f, phys_rt = 0.0f;
 	bool has_sdl_pad = false;
@@ -2274,13 +2756,19 @@ static void process_gamepad_frame(void)
 	uint32_t cur_phys_gen = 0;
 	bool do_cursor_reset = false;
 	bool cursor_reset_vis = false;
+	bool suppress_raw_joybtns = false;
 
 	pthread_mutex_lock(&gp_mutex);
 	ensure_gamepad_config_defaults_locked();
+	suppress_raw_joybtns = !raw_buttons_drive_joypad_locked();
 	for (int i = 0; i < MAX_CONTROLLERS; i++) {
 		if (!pad_slots[i].active)
 			continue;
 		has_sdl_pad = true;
+		// A down/up pair can arrive during one SDL event drain. Keep the
+		// press for this poll without changing the physical held state.
+		pending_presses |= pad_slots[i].pending_presses;
+		pad_slots[i].pending_presses = 0;
 		for (int b = 0; b < NR_PAD_SLOTS; b++) {
 			if (pad_slots[i].btn_down[b])
 				raw_phys[b] = true;
@@ -2297,6 +2785,12 @@ static void process_gamepad_frame(void)
 				for (unsigned b = 0; b < CP_BUTTONS; ++b)
 					if (pad_slots[i].btn_down[switch_slots[b]])
 						switch_physical |= 1u << b;
+#ifdef ALICEHUB_WINDOWS
+				if (windows_controls_profile())
+					for (unsigned b = CP_UP; b <= CP_RIGHT; ++b)
+						if (pad_slots[i].hat_dir[b])
+							switch_physical |= 1u << b;
+#endif
 			}
 		}
 #endif
@@ -2308,11 +2802,16 @@ static void process_gamepad_frame(void)
 		if (pad_slots[i].axes[5] > phys_rt) phys_rt = pad_slots[i].axes[5];
 	}
 
+	// Android consumes mapped key events before SDL can see them, but
+	// forwards motion to SDL. Merge buttons and use just one axis source.
+	if (android_pad.active && (gp_cfg.phys_enabled || !has_sdl_pad)) {
+		pending_presses |= android_pad.pending_presses;
+		for (int b = 0; b < NR_PAD_SLOTS; b++)
+			raw_phys[b] |= android_pad.btn_down[b];
+	}
+	android_pad.pending_presses = 0;
 	if (!has_sdl_pad && android_pad.active) {
 		has_android_pad = true;
-		for (int b = 0; b < NR_PAD_SLOTS; b++) {
-			if (android_pad.btn_down[b]) raw_phys[b] = true;
-		}
 		if (android_pad.hat_y < -0.5f) raw_phys[PAD_SLOT_DPAD_UP] = true;
 		if (android_pad.hat_y > 0.5f)  raw_phys[PAD_SLOT_DPAD_DOWN] = true;
 		if (android_pad.hat_x < -0.5f) raw_phys[PAD_SLOT_DPAD_LEFT] = true;
@@ -2333,6 +2832,7 @@ static void process_gamepad_frame(void)
 	uint32_t bmask = 0;
 	for (int b = 0; b < NR_PAD_SLOTS; b++) {
 		if (raw_phys[b]) bmask |= (1u << b);
+		if (pending_presses & (1u << b)) raw_phys[b] = true;
 	}
 	live_status_buttons_mask = bmask;
 	live_status_axes[0] = phys_lx;
@@ -2368,13 +2868,27 @@ static void process_gamepad_frame(void)
 	pthread_mutex_unlock(&gp_mutex);
 
 #if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
+	if (switch_controls_has_tuning()) {
+#ifdef ALICEHUB_WINDOWS
+		if (windows_controls_profile())
+			cfg.phys_enabled = true;
+#endif
+		cfg.deadzone = switch_controls_deadzone();
+		cfg.cursor_speed *= switch_controls_sensitivity();
+	}
 	if (use_switch_profile) {
+		if (pending_presses) {
+			for (unsigned b = 0; b < CP_BUTTONS; ++b)
+				if (pending_presses & (1u << switch_slots[b]))
+					switch_physical |= 1u << b;
+		}
 		uint32_t mapped = switch_controls_buttons(switch_physical);
 		has_sdl_pad |= mapped != 0;
 		for (unsigned b = 0; b < CP_BUTTONS; ++b) {
 			int slot = switch_slots[b];
 			raw_phys[slot] = (mapped & (1u << b)) != 0;
-			joybutton_state[slot] = raw_phys[slot];
+			if (!suppress_raw_joybtns)
+				update_raw_joybutton(slot, raw_phys[slot]);
 		}
 	}
 #endif
@@ -2393,6 +2907,10 @@ static void process_gamepad_frame(void)
 		if (cursor_reset_vis) {
 			gamepad_cursor_active = true;
 			has_synthetic_mouse_pos = true;
+			touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+			pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+			touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+			touch_scroll_wheel_unobserved = false;
 			last_cursor_move_tick = now;
 			if (sdl.viewport.w > 0 && sdl.viewport.h > 0) {
 				synthetic_mouse_x = sdl.viewport.x + (int)(gamepad_cursor_norm_x * max(1, sdl.viewport.w - 1));
@@ -2438,6 +2956,8 @@ static void process_gamepad_frame(void)
 				vpad_rt_slots[i].latched = !vpad_rt_slots[i].latched;
 			out_active = vpad_rt_slots[i].latched;
 			out_edge = edge && out_active;
+		} else {
+			vpad_rt_slots[i].latched = false;
 		}
 		apply_action_output(&local_vpad[i].active_action, out_active, out_edge, now,
 				&vpad_rt_slots[i].last_wheel_tick, vpad_vk_down, mapped_joybtn);
@@ -2551,24 +3071,44 @@ static void process_gamepad_frame(void)
 			apply_directional_stick(cfg.phys_right_stick_mode, phys_rx, phys_ry, cfg.deadzone,
 					now, pad_vk_down, &mouse_vx, &mouse_vy, &joy_vx, &joy_vy, &has_joy_stick_source);
 		}
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 	} else if (has_sdl_pad && !in_movie) {
+#ifdef __vita__
+		bool vita_circle_confirm = !use_switch_profile && hub_vita_confirm_is_circle();
+		pad_vk_down[VK_LBUTTON] = vita_circle_confirm ? raw_phys[PAD_SLOT_B] : raw_phys[PAD_SLOT_A];
+		pad_vk_down[VK_RBUTTON] = vita_circle_confirm ? raw_phys[PAD_SLOT_A] : raw_phys[PAD_SLOT_B];
+		pad_vk_down[VK_SPACE] = raw_phys[PAD_SLOT_X];
+		pad_vk_down[VK_RETURN] = raw_phys[PAD_SLOT_Y];
+		pad_vk_down[VK_ESCAPE] = raw_phys[PAD_SLOT_START];
+		pad_vk_down[VK_CONTROL] = raw_phys[PAD_SLOT_BACK];
+#else
 		pad_vk_down[VK_LBUTTON] = raw_phys[PAD_SLOT_A];
 		pad_vk_down[VK_RBUTTON] = raw_phys[PAD_SLOT_B];
+#endif
 		pad_vk_down[VK_UP] = raw_phys[PAD_SLOT_DPAD_UP];
 		pad_vk_down[VK_DOWN] = raw_phys[PAD_SLOT_DPAD_DOWN];
 		pad_vk_down[VK_LEFT] = raw_phys[PAD_SLOT_DPAD_LEFT];
 		pad_vk_down[VK_RIGHT] = raw_phys[PAD_SLOT_DPAD_RIGHT];
 		if (pad_vk_down[VK_LBUTTON] || pad_vk_down[VK_RBUTTON]) {
-			if ((!has_synthetic_mouse_pos || gamepad_cursor_active) &&
+			if ((!has_synthetic_mouse_pos || gamepad_cursor_active || touch_hover_cleared == TOUCH_HOVER_CLEARED) &&
 			    sdl.viewport.w > 0 && sdl.viewport.h > 0) {
 				synthetic_mouse_x = sdl.viewport.x + (int)(gamepad_cursor_norm_x * max(1, sdl.viewport.w - 1));
 				synthetic_mouse_y = sdl.viewport.y + (int)(gamepad_cursor_norm_y * max(1, sdl.viewport.h - 1));
 				has_synthetic_mouse_pos = true;
 				synthetic_mouse_warped = false;
 			}
+			touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+			pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+			touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+			touch_scroll_wheel_unobserved = false;
+#ifdef __vita__
+			gamepad_cursor_active = true;
+			gamepad_cursor_visible = true;
+			last_cursor_move_tick = now;
+#else
 			if (gamepad_cursor_visible)
 				last_cursor_move_tick = now;
+#endif
 		}
 		apply_directional_stick(STICK_MODE_MOUSE, phys_lx, phys_ly, cfg.deadzone,
 				now, pad_vk_down, &mouse_vx, &mouse_vy, &joy_vx, &joy_vy, &has_joy_stick_source);
@@ -2585,6 +3125,16 @@ static void process_gamepad_frame(void)
 				now, pad_vk_down, &mouse_vx, &mouse_vy, &joy_vx, &joy_vy, &has_joy_stick_source);
 	}
 
+	// Clear any raw physical joybutton bits when remapping becomes active so
+	// remapped buttons (e.g. A -> left click) never also trigger native joystick
+	// actions (e.g. Dohna Dohna / Evenicle 2 button 5 = cancel / hide dialog).
+	if (suppress_raw_joybtns && !prev_raw_joybtns_suppressed) {
+		for (int b = 0; b < NR_JOYBUTTON_STATES; b++) {
+			if (b >= NR_PAD_SLOTS || !prev_mapped_joybtn[b])
+				joybutton_state[b] = false;
+		}
+	}
+
 	// Update joybutton_state on rising AND falling edges of mapped JOYPAD_BTN actions
 	// so releasing a button cleanly resets its joybutton_state bit.
 	for (int b = 0; b < NR_PAD_SLOTS; b++) {
@@ -2592,13 +3142,29 @@ static void process_gamepad_frame(void)
 		if (cur && !prev_mapped_joybtn[b]) {
 			joybutton_state[b] = true;
 		} else if (!cur && prev_mapped_joybtn[b]) {
-			joybutton_state[b] = false;
+			// bmask excludes short taps already released during the event drain.
+			if (suppress_raw_joybtns || !has_sdl_pad || !(bmask & (1u << b)))
+				joybutton_state[b] = false;
 		}
 		prev_mapped_joybtn[b] = cur;
 	}
 
+	if (suppress_raw_joybtns) {
+		prev_raw_joybtns_suppressed = true;
+	} else if (prev_raw_joybtns_suppressed && !in_movie) {
+		if (has_sdl_pad) {
+			// Restore held raw SDL button/hat/trigger state when returning to native
+			// pass-through, while preserving any mapped virtual joypad inputs.
+			for (int b = 0; b < NR_PAD_SLOTS; b++) {
+				if ((bmask & (1u << b)) && !mapped_joybtn[b])
+					joybutton_state[b] = true;
+			}
+		}
+		prev_raw_joybtns_suppressed = false;
+	}
+
 	// Update joyaxis_state for STICK_MODE_JOYPAD sticks/D-Pads and reset cleanly to 0 on release.
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 	bool suppress_raw_joyaxis = !cfg.phys_enabled || cfg.phys_left_stick_mode != STICK_MODE_JOYPAD;
 #else
 	bool suppress_raw_joyaxis = cfg.phys_enabled && cfg.phys_left_stick_mode != STICK_MODE_JOYPAD;
@@ -2672,6 +3238,10 @@ static void process_gamepad_frame(void)
 				synthetic_mouse_warped = false;
 				synthetic_mouse_hover_observed = true;
 			}
+			touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+			pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+			touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+			touch_scroll_wheel_unobserved = false;
 			gamepad_cursor_active = true;
 			gamepad_cursor_visible = true;
 			last_cursor_move_tick = now;
@@ -2686,6 +3256,31 @@ static void process_gamepad_frame(void)
 	}
 	send_cursor_ui_state(do_cursor_reset);
 	rebuild_effective_keys(now);
+
+	bool keep_gp_active = has_sdl_pad || has_android_pad || gamepad_cursor_visible ||
+		prev_mapped_joyaxis_active || movie_pad_holding ||
+		vsx[0] != 0.0f || vsy[0] != 0.0f || vsx[1] != 0.0f || vsy[1] != 0.0f ||
+		vddir[0] || vddir[1] || vddir[2] || vddir[3];
+	if (!keep_gp_active) {
+		for (int i = 0; i < MAX_VPAD_SLOTS; i++) {
+			if (local_vpad[i].phys_down || vpad_rt_slots[i].prev_effective_phys ||
+			    vpad_rt_slots[i].latched || vpad_rt_slots[i].movie_suppressed) {
+				keep_gp_active = true;
+				break;
+			}
+		}
+	}
+	if (!keep_gp_active) {
+		for (int s = 0; s < NR_PAD_SLOTS; s++) {
+			if (phys_slot_prev_raw[s] || phys_slot_latched[s] ||
+			    phys_slot_movie_suppressed[s] || prev_mapped_joybtn[s]) {
+				keep_gp_active = true;
+				break;
+			}
+		}
+	}
+	if (keep_gp_active)
+		gp_mark_dirty();
 #ifdef ALICEHUB_IOS
 	if (sdl.window) {
 		bool vis = gamepad_cursor_visible && !in_movie;
@@ -2741,29 +3336,52 @@ void input_end_session(void)
 			SDL_JoystickClose(joys[i]);
 	}
 
-	reset_gamepad_transient_state();
+	reset_gamepad_transient_state(false);
 	input_reset_close_hook();
+	atomic_store(&force_quit_requested, false);
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+	extern bool gfx_is_sdl_video_active(void) __attribute__((weak));
+	if (!gfx_is_sdl_video_active || gfx_is_sdl_video_active())
+		SDL_FlushEvent(SDL_QUIT);
+#else
+	extern bool gfx_is_sdl_video_active(void);
+	if (gfx_is_sdl_video_active())
+		SDL_FlushEvent(SDL_QUIT);
+#endif
 
 	memset(key_state, 0, sizeof(key_state));
 	memset(kbd_key_state, 0, sizeof(kbd_key_state));
 	memset(injected_vk_down, 0, sizeof(injected_vk_down));
 	memset(sdl_mouse_down, 0, sizeof(sdl_mouse_down));
+	memset(joybutton_state, 0, sizeof(joybutton_state));
+	memset(joyaxis_state, 0, sizeof(joyaxis_state));
+	wheel_dir = 0;
 	kbd_ctrl_down = false;
 	atomic_store(&touch_ctrl_skip, false);
 	atomic_store(&long_press_ctrl_enabled, false);
 	long_touch_armed = false;
+	long_touch_start_tick = 0;
 	long_touch_ctrl_down = false;
 	touch_press_id = 0;
 	long_touch_click_cancel = 0;
+	pointer_focus_lost = false;
 
 	movie_mode_active = false;
 	movie_mode_seq = 0;
+	atomic_store_explicit(&movie_active_cached, false, memory_order_release);
+	atomic_store_explicit(&movie_seq_cached, 0, memory_order_release);
+	atomic_store_explicit(&movie_skip_requested, false, memory_order_release);
 	single_touch_down = false;
+	single_touch_down_tick = 0;
 	movie_touch_hold_eligible = false;
 	suppress_touch_until_release = false;
 	movie_mouse_holding = false;
+	movie_mouse_hold_start_tick = 0;
 	suppress_mouse_until_release = false;
 	movie_key_holding = false;
+	movie_key_hold_start_tick = 0;
+	movie_pad_holding = false;
+	movie_pad_hold_start_tick = 0;
 	memset(suppressed_movie_keys, 0, sizeof(suppressed_movie_keys));
 	movie_early_release_hint = false;
 
@@ -2771,21 +3389,51 @@ void input_end_session(void)
 	multi_touch_active = false;
 	two_finger_tap_candidate = false;
 	two_finger_scrolled = false;
+	two_finger_tap_start_tick = 0;
+	scroll_gesture_y = -1.0f;
 
 	nr_deferred_synthetic_mouse_events = 0;
 	memset(deferred_synthetic_mouse_events, 0, sizeof(deferred_synthetic_mouse_events));
 	synthetic_mouse_hover_observed = false;
+	synthetic_mouse_hover_tick = 0;
 	synthetic_mouse_down_observed = false;
+	synthetic_mouse_down_observed_tick = 0;
 	synthetic_mouse_up_observed = true;
 	synthetic_mouse_release_pos_observed = false;
 	synthetic_mouse_release_pos_obs_count = 0;
 	synthetic_mouse_release_queued_before_down_obs = false;
+	synthetic_mouse_release_pos_tick = 0;
 	has_synthetic_mouse_pos = false;
+	touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+	pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+	touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+	touch_scroll_wheel_unobserved = false;
 	synthetic_mouse_warped = false;
 	has_last_touch_down_pos = false;
+#ifdef __ANDROID__
+	black_edge_touch_active = false;
+	black_edge_tap_pending = false;
+	black_edge_tap_down_tick = 0;
+	last_keyevent_timestamp = 0;
+	while (!STAILQ_EMPTY(&deferred_keyevent_queue)) {
+		struct deferred_keyevent *ev = STAILQ_FIRST(&deferred_keyevent_queue);
+		STAILQ_REMOVE_HEAD(&deferred_keyevent_queue, entry);
+		free(ev);
+	}
+#endif
+	last_parts_poll_timestamp = 0;
 	in_parts_poll = false;
 	memset(mouse_down_unobserved, 0, sizeof(mouse_down_unobserved));
+	memset(mouse_down_timestamp, 0, sizeof(mouse_down_timestamp));
 	memset(deferred_mouse_release, 0, sizeof(deferred_mouse_release));
+	memset(phys_slot_wheel_tick, 0, sizeof(phys_slot_wheel_tick));
+	stick_wheel_tick = 0;
+	stick_wheel_prev_dir = 0;
+	prev_raw_joyaxis_suppressed = false;
+	prev_raw_joybtns_suppressed = false;
+	phys_pad_had_any_down = false;
+	live_status_buttons_mask = 0;
+	memset(live_status_axes, 0, sizeof(live_status_axes));
 #ifdef ALICEHUB_IOS
 	s_ios_frame_valid = false;
 #endif
@@ -2794,7 +3442,13 @@ void input_end_session(void)
 
 	gamepad_cursor_active = false;
 	gamepad_cursor_visible = false;
-#ifdef __SWITCH__
+	gamepad_cursor_norm_x = 0.5f;
+	gamepad_cursor_norm_y = 0.5f;
+	last_cursor_step_tick = 0;
+	last_cursor_move_tick = 0;
+	pending_cursor_reset = false;
+	pending_cursor_reset_visible = false;
+#if defined(__SWITCH__) || defined(__vita__)
 	prev_switch_cursor_visible = false;
 	prev_switch_cursor_x = -1;
 	prev_switch_cursor_y = -1;
@@ -2805,8 +3459,19 @@ void input_end_session(void)
 	mouse_focus = true;
 	keyboard_focus = true;
 
+#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && defined(SYSTEM4_INPUT_H) && !defined(ALICEHUB_OHOS)
+	direct_quicksave_pending = false;
+#if !defined(__SWITCH__) && !defined(__vita__)
+	title_flash_active = false;
+	title_flash_expire_tick = 0;
+	title_flash_saved[0] = '\0';
+	title_flash_shown[0] = '\0';
+#endif
+#endif
+
 	legacy_text_handlers = NULL;
 	parts_text_handlers = NULL;
+	text_handlers = NULL;
 	if (SDL_WasInit(SDL_INIT_VIDEO))
 		update_text_handlers();
 }
@@ -2826,6 +3491,10 @@ static void pop_deferred_synthetic_mouse_event(uint32_t now)
 		synthetic_mouse_press_x = ev->x;
 		synthetic_mouse_press_y = ev->y;
 		synthetic_mouse_down_observed = false;
+		if (ev->button == SDL_BUTTON_LEFT) {
+			touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+			pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+		}
 	} else {
 		synthetic_mouse_up_observed = false;
 		synthetic_mouse_hover_observed = false;
@@ -2855,6 +3524,7 @@ static void fire_deferred_events(bool from_parts_poll, bool allow_press)
 	       !key_state[VK_LBUTTON] && !key_state[VK_RBUTTON]) {
 		pop_deferred_synthetic_mouse_event(now);
 		synthetic_mouse_up_observed = true;
+		maybe_apply_pending_touch_hover_clear();
 	}
 
 	if (nr_deferred_synthetic_mouse_events > 0) {
@@ -2867,6 +3537,10 @@ static void fire_deferred_events(bool from_parts_poll, bool allow_press)
 						synthetic_mouse_y = ev->y;
 						has_synthetic_mouse_pos = true;
 						synthetic_mouse_warped = false;
+						if (ev->button == SDL_BUTTON_LEFT) {
+							touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+							pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+						}
 					} else {
 						pop_deferred_synthetic_mouse_event(now);
 					}
@@ -2892,6 +3566,10 @@ static void fire_deferred_events(bool from_parts_poll, bool allow_press)
 				synthetic_mouse_y = ev->y;
 				has_synthetic_mouse_pos = true;
 				synthetic_mouse_warped = false;
+				if (ev->button == SDL_BUTTON_LEFT) {
+					touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+					pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+				}
 				ready = (now - ev->timestamp) >= SYNTHETIC_MOUSE_EVENT_DELAY ||
 					(synthetic_mouse_hover_observed &&
 					 (now - synthetic_mouse_hover_tick) >= SYNTHETIC_MOUSE_HOVER_MIN_DELAY);
@@ -2931,8 +3609,10 @@ static void fire_deferred_events(bool from_parts_poll, bool allow_press)
 			if (ready) {
 				bool was_pressed = ev->state == SDL_PRESSED;
 				pop_deferred_synthetic_mouse_event(now);
-				if (!was_pressed)
+				if (!was_pressed) {
 					synthetic_mouse_up_observed = true;
+					maybe_apply_pending_touch_hover_clear();
+				}
 			}
 		}
 	}
@@ -3001,7 +3681,7 @@ static void update_long_touch_ctrl(void)
 	sync_ctrl_key_state();
 }
 
-static void reset_inputs_on_movie_start(void)
+static void reset_pointer_input(void)
 {
 	touch_press_id = 0;
 	key_state[VK_LBUTTON] = false;
@@ -3022,9 +3702,23 @@ static void reset_inputs_on_movie_start(void)
 	synthetic_mouse_release_queued_before_down_obs = false;
 	synthetic_mouse_warped = false;
 	has_last_touch_down_pos = false;
+	pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+	touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+	touch_scroll_wheel_unobserved = false;
+#ifdef __ANDROID__
+	black_edge_touch_active = false;
+	black_edge_tap_pending = false;
+#endif
 	two_finger_tap_candidate = false;
 	two_finger_scrolled = false;
 	release_long_touch_ctrl();
+}
+
+static void reset_inputs_on_movie_start(void)
+{
+	reset_pointer_input();
+	if (has_synthetic_mouse_pos && !gamepad_cursor_active)
+		touch_hover_cleared = TOUCH_HOVER_CLEARED;
 	movie_pad_holding = false;
 	for (int s = 0; s < NR_PAD_SLOTS; s++) {
 		if (phys_slot_prev_raw[s])
@@ -3052,6 +3746,9 @@ static void reset_movie_hold_state(void)
 	movie_key_holding = false;
 	movie_pad_holding = false;
 	movie_early_release_hint = false;
+	atomic_store(&movie_active_cached, false);
+	atomic_store(&movie_seq_cached, 0);
+	atomic_store(&movie_skip_requested, false);
 	memset(suppressed_movie_keys, 0, sizeof(suppressed_movie_keys));
 	send_movie_skip_ui_state(0, 0, 0, 0, false);
 }
@@ -3061,8 +3758,11 @@ static void update_movie_skip_state(void)
 	uint32_t now = SDL_GetTicks();
 	bool active = movie_has_active_playback();
 	uint32_t seq = movie_get_playback_seq();
+	atomic_store(&movie_active_cached, active);
+	atomic_store(&movie_seq_cached, seq);
 
 	if (!active) {
+		atomic_store(&movie_skip_requested, false);
 		if (movie_mode_active) {
 			movie_mode_active = false;
 			movie_touch_hold_eligible = false;
@@ -3070,6 +3770,20 @@ static void update_movie_skip_state(void)
 			movie_key_holding = false;
 			movie_pad_holding = false;
 			movie_early_release_hint = false;
+			send_movie_skip_ui_state(0, seq, 0, 0, false);
+		}
+		return;
+	}
+
+	if (atomic_exchange(&movie_skip_requested, false)) {
+		movie_touch_hold_eligible = false;
+		movie_mouse_holding = false;
+		movie_key_holding = false;
+		movie_pad_holding = false;
+		movie_early_release_hint = false;
+		if (movie_skip_active()) {
+			movie_mode_active = false;
+			atomic_store(&movie_active_cached, false);
 			send_movie_skip_ui_state(0, seq, 0, 0, false);
 		}
 		return;
@@ -3173,25 +3887,80 @@ static void on_render_device_reset(bool *did_swap)
 	}
 }
 
-static void on_app_will_enter_background(bool *returned_foreground)
+static void reset_input_on_focus_loss(void)
 {
-	if (returned_foreground)
-		*returned_foreground = false;
-	gfx_trace_resume("app.background");
 	kbd_ctrl_down = false;
 	atomic_store(&touch_ctrl_skip, false);
 	memset(kbd_key_state, 0, sizeof(kbd_key_state));
 	memset(sdl_mouse_down, 0, sizeof(sdl_mouse_down));
-	touch_press_id = 0;
+	// A pause can swallow UP. Also invalidate Parts captures from physical
+	// mouse buttons, which have no synthetic touch ID.
+	pointer_focus_lost = true;
+	cancel_long_touch_click();
+	reset_pointer_input();
 	key_state[VK_CONTROL] = false;
 	clear_active_touch_fingers();
 	multi_touch_active = false;
-	two_finger_tap_candidate = false;
-	two_finger_scrolled = false;
-	synthetic_mouse_warped = false;
-	release_long_touch_ctrl();
-	reset_gamepad_transient_state();
+	if (has_synthetic_mouse_pos && !gamepad_cursor_active)
+		touch_hover_cleared = TOUCH_HOVER_CLEARED;
+	reset_gamepad_transient_state(true);
 	reset_movie_hold_state();
+}
+
+#ifdef ALICEHUB_OHOS
+typedef bool (*ohos_sdl3_bool_fn)(void);
+static ohos_sdl3_bool_fn s_ohos_sdl3_is_in_background = NULL;
+static ohos_sdl3_bool_fn s_ohos_sdl3_has_valid_surface = NULL;
+static bool s_ohos_sdl3_fns_resolved = false;
+
+static void ohos_resolve_sdl3_lifecycle_fns(void)
+{
+	if (s_ohos_sdl3_fns_resolved)
+		return;
+	void *h = dlopen("libSDL3.so", RTLD_NOW | RTLD_NOLOAD);
+	if (!h)
+		return;
+	s_ohos_sdl3_is_in_background = (ohos_sdl3_bool_fn)dlsym(h, "SDL_OpenHarmonyIsInBackground");
+	s_ohos_sdl3_has_valid_surface = (ohos_sdl3_bool_fn)dlsym(h, "SDL_OpenHarmonyHasValidSurface");
+	dlclose(h);
+	if (s_ohos_sdl3_is_in_background || s_ohos_sdl3_has_valid_surface)
+		s_ohos_sdl3_fns_resolved = true;
+}
+
+static bool ohos_should_park_engine(void)
+{
+	ohos_resolve_sdl3_lifecycle_fns();
+	bool in_bg = s_ohos_sdl3_is_in_background ? s_ohos_sdl3_is_in_background() : false;
+	bool valid_surf = s_ohos_sdl3_has_valid_surface ? s_ohos_sdl3_has_valid_surface() : true;
+	return in_bg || !valid_surf;
+}
+
+static void ohos_park_while_backgrounded(void)
+{
+	SDL_PumpEvents();
+	while (ohos_should_park_engine()) {
+		if (atomic_load(&force_quit_requested) ||
+		    SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_QUIT, SDL_QUIT) > 0 ||
+		    SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_APP_TERMINATING, SDL_APP_TERMINATING) > 0) {
+			break;
+		}
+		SDL_Delay(20);
+		SDL_PumpEvents();
+	}
+	SDL_PumpEvents();
+}
+#endif
+
+static void on_app_will_enter_background(bool *returned_foreground)
+{
+#ifdef ALICEHUB_OHOS
+	extern void xsystem4_notify_background(bool in_background);
+	xsystem4_notify_background(true);
+#endif
+	if (returned_foreground)
+		*returned_foreground = false;
+	gfx_trace_resume("app.background");
+	reset_input_on_focus_loss();
 	movie_on_background(true);
 	mixer_set_app_backgrounded(true);
 	if (!gfx_android_consume_lifecycle_event(SDL_APP_WILLENTERBACKGROUND)) {
@@ -3216,16 +3985,24 @@ static void on_app_did_enter_background(void)
 		SDL_PumpEvents();
 		SDL_PumpEvents();
 	}
+#elif defined(ALICEHUB_OHOS)
+	ohos_park_while_backgrounded();
 #endif
 }
 
 static void on_app_did_enter_foreground(bool *returned_foreground)
 {
+#ifdef ALICEHUB_OHOS
+	extern void xsystem4_notify_background(bool in_background);
+	xsystem4_notify_background(false);
+	SDL_PumpEvents();
+#endif
 	if (returned_foreground)
 		*returned_foreground = true;
 	gfx_trace_resume("app.foreground");
 	movie_on_background(false);
 	mixer_set_app_backgrounded(false);
+	mixer_set_window_focus(true);
 	mixer_retry_audio_device();
 	if (!gfx_android_consume_lifecycle_event(SDL_APP_DIDENTERFOREGROUND))
 		gfx_android_on_foreground();
@@ -3280,25 +4057,20 @@ static void handle_window_event(SDL_Event *e, bool *did_swap, bool *returned_for
 		gfx_android_on_foreground();
 		break;
 	case SDL_WINDOWEVENT_FOCUS_LOST:
+#ifdef ALICEHUB_WINDOWS
+		switch_controls_release_touch();
+#endif
 #ifndef __ANDROID__
 		keyboard_focus = false;
 #endif
-		kbd_ctrl_down = false;
-		atomic_store(&touch_ctrl_skip, false);
-		memset(kbd_key_state, 0, sizeof(kbd_key_state));
-		memset(sdl_mouse_down, 0, sizeof(sdl_mouse_down));
-		touch_press_id = 0;
-		key_state[VK_CONTROL] = false;
-		clear_active_touch_fingers();
-		multi_touch_active = false;
-		two_finger_tap_candidate = false;
-		two_finger_scrolled = false;
-		synthetic_mouse_warped = false;
-		release_long_touch_ctrl();
-		reset_gamepad_transient_state();
-		reset_movie_hold_state();
+		reset_input_on_focus_loss();
 		mixer_set_window_focus(false);
 		break;
+#ifdef SDL_VERSION_ATLEAST
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+	case SDL_WINDOWEVENT_DISPLAY_CHANGED:
+#endif
+#endif
 	case SDL_WINDOWEVENT_SIZE_CHANGED:
 		gfx_update_screen_scale();
 		if (has_synthetic_mouse_pos && gamepad_cursor_active && sdl.viewport.w > 0 && sdl.viewport.h > 0) {
@@ -3326,6 +4098,12 @@ static void enqueue_synthetic_mouse_button(const SDL_MouseButtonEvent *btn)
 				synthetic_mouse_x = btn->x;
 				synthetic_mouse_y = btn->y;
 				has_synthetic_mouse_pos = true;
+				if (btn->button == SDL_BUTTON_LEFT) {
+					if (!single_touch_down)
+						touch_hover_cleared_before_gesture = touch_hover_cleared;
+					touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+					pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+				}
 			}
 		} else {
 			synthetic_mouse_release_pos_observed = false;
@@ -3338,24 +4116,84 @@ static void enqueue_synthetic_mouse_button(const SDL_MouseButtonEvent *btn)
 	nr_deferred_synthetic_mouse_events++;
 }
 
+#ifdef __ANDROID__
+static bool handle_black_edge_touch_motion(const SDL_MouseMotionEvent *motion)
+{
+	if (motion->which != SDL_TOUCH_MOUSEID || !black_edge_touch_active)
+		return false;
+	if (black_edge_tap_pending && sdl.viewport.w > 0 && sdl.viewport.h > 0) {
+		int dx = abs(motion->x - black_edge_tap_down_pos.x);
+		int dy = abs(motion->y - black_edge_tap_down_pos.y);
+		int tap_slop = max(16, min(sdl.viewport.w, sdl.viewport.h) / 40);
+		if (dx > tap_slop || dy > tap_slop) {
+			black_edge_tap_pending = false;
+		}
+	}
+	return true;
+}
+#endif
+
 static void handle_touch_mouse_button(SDL_MouseButtonEvent *btn)
 {
 	if (movie_has_active_playback() || suppress_touch_until_release) {
 		has_last_touch_down_pos = false;
+#ifdef __ANDROID__
+		black_edge_touch_active = false;
+		black_edge_tap_pending = false;
+#endif
 		return;
 	}
 	if (multi_touch_active && btn->state == SDL_PRESSED)
 		reconcile_stale_touch_fingers();
 	if (multi_touch_active) {
 		has_last_touch_down_pos = false;
+#ifdef __ANDROID__
+		black_edge_touch_active = false;
+		black_edge_tap_pending = false;
+#endif
 		return;
 	}
 	if (btn->state == SDL_PRESSED) {
+#ifdef __ANDROID__
+		SDL_Point p = { .x = btn->x, .y = btn->y };
+		if (sdl.viewport.w > 0 && sdl.viewport.h > 0 && !SDL_PointInRect(&p, &sdl.viewport)) {
+			black_edge_touch_active = true;
+			black_edge_tap_pending = true;
+			black_edge_tap_down_pos = p;
+			black_edge_tap_down_tick = SDL_GetTicks();
+			has_last_touch_down_pos = false;
+			return;
+		}
+		black_edge_touch_active = false;
+		black_edge_tap_pending = false;
+#endif
 		last_touch_down_pos.x = btn->x;
 		last_touch_down_pos.y = btn->y;
 		has_last_touch_down_pos = true;
+		pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+		touch_scroll_wheel_unobserved = false;
 		sync_gamepad_cursor_from_window(btn->x, btn->y);
 	} else {
+#ifdef __ANDROID__
+		if (black_edge_touch_active) {
+			bool should_toggle = black_edge_tap_pending;
+			black_edge_touch_active = false;
+			black_edge_tap_pending = false;
+			if (should_toggle && sdl.viewport.w > 0 && sdl.viewport.h > 0) {
+				SDL_Point p = { .x = btn->x, .y = btn->y };
+				int dx = abs(btn->x - black_edge_tap_down_pos.x);
+				int dy = abs(btn->y - black_edge_tap_down_pos.y);
+				int tap_slop = max(16, min(sdl.viewport.w, sdl.viewport.h) / 40);
+				uint32_t elapsed = SDL_GetTicks() - black_edge_tap_down_tick;
+				if (!SDL_PointInRect(&p, &sdl.viewport) &&
+				    dx <= tap_slop && dy <= tap_slop &&
+				    elapsed <= BLACK_EDGE_TAP_MAX_MS) {
+					SDL_AndroidSendMessage(COMMAND_TOGGLE_CTRL_OVERLAY, 0);
+				}
+			}
+			return;
+		}
+#endif
 		if (has_last_touch_down_pos) {
 			int dx = abs(btn->x - last_touch_down_pos.x);
 			int dy = abs(btn->y - last_touch_down_pos.y);
@@ -3373,6 +4211,11 @@ static void handle_touch_mouse_button(SDL_MouseButtonEvent *btn)
 		}
 	}
 	enqueue_synthetic_mouse_button(btn);
+	if (btn->state == SDL_PRESSED && btn->button != SDL_BUTTON_LEFT &&
+	    nr_deferred_synthetic_mouse_events == 1 &&
+	    !key_state[VK_LBUTTON] && !key_state[VK_RBUTTON]) {
+		touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+	}
 }
 
 static void handle_touch_finger_event(const SDL_TouchFingerEvent *tfinger, bool down)
@@ -3411,7 +4254,16 @@ static void handle_touch_finger_event(const SDL_TouchFingerEvent *tfinger, bool 
 				synthetic_mouse_release_queued_before_down_obs = false;
 				synthetic_mouse_warped = false;
 			}
+			if (touch_hover_cleared_before_gesture != TOUCH_HOVER_ACTIVE && !synthetic_mouse_down_observed) {
+				if (touch_hover_cleared < touch_hover_cleared_before_gesture)
+					touch_hover_cleared = touch_hover_cleared_before_gesture;
+			}
+			touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
 			has_last_touch_down_pos = false;
+#ifdef __ANDROID__
+			black_edge_touch_active = false;
+			black_edge_tap_pending = false;
+#endif
 			scroll_gesture_y = -1.0f;
 			if (num_fingers == 2) {
 				two_finger_tap_candidate = true;
@@ -3430,6 +4282,10 @@ static void handle_touch_finger_event(const SDL_TouchFingerEvent *tfinger, bool 
 			single_touch_down_tick = SDL_GetTicks();
 			gamepad_cursor_active = false;
 			gamepad_cursor_visible = false;
+			if (nr_deferred_synthetic_mouse_events == 0)
+				touch_hover_cleared_before_gesture = touch_hover_cleared;
+			pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+			touch_scroll_wheel_unobserved = false;
 			if (movie_has_active_playback()) {
 				movie_touch_hold_eligible = true;
 				movie_hold_token++;
@@ -3474,12 +4330,18 @@ static void handle_touch_finger_event(const SDL_TouchFingerEvent *tfinger, bool 
 		single_touch_down = false;
 		movie_touch_hold_eligible = false;
 		multi_touch_active = false;
+		touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
 		if (movie_has_active_playback() || suppress_touch_until_release) {
 			if (suppress_touch_until_release && movie_has_active_playback())
 				movie_early_release_hint = true;
 			suppress_touch_until_release = false;
+#ifdef __ANDROID__
+			black_edge_touch_active = false;
+			black_edge_tap_pending = false;
+#endif
 			two_finger_tap_candidate = false;
 			two_finger_scrolled = false;
+			maybe_apply_pending_touch_hover_clear();
 			return;
 		}
 		if (two_finger_tap_candidate && !two_finger_scrolled &&
@@ -3509,11 +4371,57 @@ static void handle_touch_finger_event(const SDL_TouchFingerEvent *tfinger, bool 
 		}
 		two_finger_tap_candidate = false;
 		two_finger_scrolled = false;
+		maybe_apply_pending_touch_hover_clear();
+	}
+}
+
+static void handle_touch_multigesture(const SDL_MultiGestureEvent *mgesture)
+{
+	if (mgesture->numFingers != 2)
+		return;
+	if (scroll_gesture_y < 0.0f)
+		scroll_gesture_y = mgesture->y;
+	float dy = scroll_gesture_y - mgesture->y;
+	float threshold = two_finger_scrolled ? SCROLL_GESTURE_SENSITIVITY : SCROLL_GESTURE_START_THRESHOLD;
+	if (dy * dy > threshold * threshold) {
+		wheel_dir = dy < 0 ? 1 : -1;  // Swipe up to scroll down.
+		scroll_gesture_y = mgesture->y;
+		two_finger_scrolled = true;
+		two_finger_tap_candidate = false;
+		if (!movie_has_active_playback() && !suppress_touch_until_release) {
+			int dw = 0, dh = 0;
+			if (sdl.window)
+				SDL_GL_GetDrawableSize(sdl.window, &dw, &dh);
+			if (dw <= 0) dw = sdl.viewport.x * 2 + sdl.viewport.w;
+			if (dh <= 0) dh = sdl.viewport.y * 2 + sdl.viewport.h;
+			if (dw > 0 && dh > 0) {
+				int gx = (int)(mgesture->x * (float)dw);
+				int gy = (int)(mgesture->y * (float)dh);
+				if (gx < 0) gx = 0;
+				if (gy < 0) gy = 0;
+				if (gx >= dw) gx = dw - 1;
+				if (gy >= dh) gy = dh - 1;
+				synthetic_mouse_x = gx;
+				synthetic_mouse_y = gy;
+				has_synthetic_mouse_pos = true;
+				synthetic_mouse_warped = false;
+				sync_gamepad_cursor_norm_from_window(gx, gy);
+			}
+			gamepad_cursor_active = false;
+			if (touch_hover_cleared != TOUCH_HOVER_ACTIVE &&
+			    pending_touch_hover_clear < touch_hover_cleared)
+				pending_touch_hover_clear = touch_hover_cleared;
+			touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+			touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+			touch_scroll_wheel_unobserved = true;
+		}
 	}
 }
 
 void handle_window_events(void)
 {
+	if (atomic_load(&force_quit_requested))
+		handle_quit_event();
 	bool did_swap = false;
 	bool returned_foreground = false;
 	SDL_Event e;
@@ -3526,6 +4434,7 @@ void handle_window_events(void)
 			handle_window_event(&e, &did_swap, &returned_foreground);
 			break;
 		case SDL_APP_LOWMEMORY:
+			sprite_cg_cache_clear();
 			if (SDL_GL_GetCurrentContext()) {
 				PE_FlushCGCache();
 				parts_flat_evict_idle_all();
@@ -3540,7 +4449,8 @@ void handle_window_events(void)
 			gfx_trace_resume("targets_reset");
 			break;
 		case SDL_APP_WILLENTERBACKGROUND:
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(ALICEHUB_OHOS)
+			sprite_cg_cache_clear();
 			if (SDL_GL_GetCurrentContext())
 				parts_flat_evict_idle_all();
 #endif
@@ -3556,6 +4466,16 @@ void handle_window_events(void)
 				did_swap = true;
 			}
 			break;
+#if defined(ALICEHUB_IOS) || defined(__ANDROID__) || defined(ALICEHUB_OHOS)
+		case SDL_AUDIODEVICEADDED:
+			if (!e.adevice.iscapture)
+				mixer_retry_audio_device();
+			break;
+#endif
+		case SDL_AUDIODEVICEREMOVED:
+			if (!e.adevice.iscapture)
+				mixer_handle_device_removed(e.adevice.which);
+			break;
 		default:
 #ifdef __ANDROID__
 			if (android_parts_text_event && e.type == android_parts_text_event)
@@ -3564,6 +4484,18 @@ void handle_window_events(void)
 			break;
 		}
 	}
+#ifdef ALICEHUB_OHOS
+	if (ohos_should_park_engine() &&
+	    !atomic_load(&force_quit_requested) &&
+	    SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_QUIT, SDL_QUIT) == 0 &&
+	    SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_APP_TERMINATING, SDL_APP_TERMINATING) == 0) {
+		ohos_park_while_backgrounded();
+		if (atomic_load(&force_quit_requested))
+			handle_quit_event();
+		else
+			gfx_request_gl_reset_check();
+	}
+#endif
 	finish_event_drain(did_swap, returned_foreground);
 }
 
@@ -3595,6 +4527,15 @@ void input_drain_stale_taps_after_wait(void)
 	synthetic_mouse_release_pos_obs_count = 0;
 	synthetic_mouse_release_queued_before_down_obs = false;
 	has_last_touch_down_pos = false;
+	pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+	touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+	touch_scroll_wheel_unobserved = false;
+	if (has_synthetic_mouse_pos && !gamepad_cursor_active)
+		touch_hover_cleared = TOUCH_HOVER_CLEARED;
+#ifdef __ANDROID__
+	black_edge_touch_active = false;
+	black_edge_tap_pending = false;
+#endif
 	static const enum sact_keycode mbtns[] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON };
 	for (size_t i = 0; i < sizeof(mbtns) / sizeof(mbtns[0]); i++) {
 		enum sact_keycode code = mbtns[i];
@@ -3606,6 +4547,62 @@ void input_drain_stale_taps_after_wait(void)
 	}
 }
 
+#ifdef __vita__
+static void poll_vita_controllers(void)
+{
+	if (!config.joypad)
+		return;
+	if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER))
+		SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
+	SDL_GameControllerUpdate();
+	bool has_active = false;
+	pthread_mutex_lock(&gp_mutex);
+	for (int i = 0; i < MAX_CONTROLLERS; i++) {
+		if (pad_slots[i].active) {
+			has_active = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&gp_mutex);
+	if (!has_active) {
+		int n = SDL_NumJoysticks();
+		for (int i = 0; i < n; i++) {
+			if (SDL_IsGameController(i))
+				open_game_controller_index(i);
+		}
+	}
+	bool any_polled = false;
+	pthread_mutex_lock(&gp_mutex);
+	for (int i = 0; i < MAX_CONTROLLERS; i++) {
+		struct pad_device_slot *s = &pad_slots[i];
+		if (!s->active || !s->is_game_controller || !s->ctrl)
+			continue;
+		if (!SDL_GameControllerGetAttached(s->ctrl))
+			continue;
+		any_polled = true;
+		for (int b = 0; b < 15; b++)
+			s->btn_down[b] = SDL_GameControllerGetButton(s->ctrl, (SDL_GameControllerButton)b) != 0;
+		s->axes[0] = normalize_sdl_axis(SDL_GameControllerGetAxis(s->ctrl, SDL_CONTROLLER_AXIS_LEFTX), false);
+		s->axes[1] = normalize_sdl_axis(SDL_GameControllerGetAxis(s->ctrl, SDL_CONTROLLER_AXIS_LEFTY), false);
+		s->axes[2] = normalize_sdl_axis(SDL_GameControllerGetAxis(s->ctrl, SDL_CONTROLLER_AXIS_RIGHTX), false);
+		s->axes[3] = normalize_sdl_axis(SDL_GameControllerGetAxis(s->ctrl, SDL_CONTROLLER_AXIS_RIGHTY), false);
+		float lt = normalize_sdl_axis(SDL_GameControllerGetAxis(s->ctrl, SDL_CONTROLLER_AXIS_TRIGGERLEFT), true);
+		float rt = normalize_sdl_axis(SDL_GameControllerGetAxis(s->ctrl, SDL_CONTROLLER_AXIS_TRIGGERRIGHT), true);
+		s->axes[4] = lt;
+		s->axes[5] = rt;
+		if (!s->trigger_latched[0] && lt > 0.35f) s->trigger_latched[0] = true;
+		else if (s->trigger_latched[0] && lt < 0.25f) s->trigger_latched[0] = false;
+		if (!s->trigger_latched[1] && rt > 0.35f) s->trigger_latched[1] = true;
+		else if (s->trigger_latched[1] && rt < 0.25f) s->trigger_latched[1] = false;
+		s->btn_down[PAD_SLOT_LT] = s->trigger_latched[0];
+		s->btn_down[PAD_SLOT_RT] = s->trigger_latched[1];
+	}
+	pthread_mutex_unlock(&gp_mutex);
+	if (any_polled)
+		gp_mark_dirty();
+}
+#endif
+
 #if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 void input_reset_after_runtime_menu(void)
 {
@@ -3616,7 +4613,7 @@ void input_reset_after_runtime_menu(void)
 	single_touch_down = multi_touch_active = false;
 	cancel_long_touch_click();
 	reset_inputs_on_movie_start();
-	reset_gamepad_transient_state();
+	reset_gamepad_transient_state(false);
 	pthread_mutex_lock(&gp_mutex);
 	for (size_t i = 0; i < MAX_CONTROLLERS; ++i) {
 		memset(pad_slots[i].btn_down, 0, sizeof(pad_slots[i].btn_down));
@@ -3624,12 +4621,33 @@ void input_reset_after_runtime_menu(void)
 		memset(pad_slots[i].axes, 0, sizeof(pad_slots[i].axes));
 	}
 	pthread_mutex_unlock(&gp_mutex);
+	gp_mark_dirty();
 	joy_clear_flag();
 }
 #endif
 
 void handle_events(void)
 {
+	if (atomic_load(&force_quit_requested))
+		handle_quit_event();
+#ifdef __EMSCRIPTEN__
+	uint64_t now = SDL_GetTicks64();
+	uint64_t last_yield_ms = mixer_last_main_thread_yield_ms();
+	if (now >= last_yield_ms && (now - last_yield_ms) >= 16) {
+		EM_ASM({ if (typeof Module !== 'undefined' && typeof Module.__alicehubPumpWorklet === 'function') Module.__alicehubPumpWorklet(); });
+		emscripten_sleep(0);
+		mixer_note_main_thread_yield();
+	}
+#endif
+	mixer_flush_state(false);
+	screenshot_service_pending();
+#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && defined(SYSTEM4_INPUT_H) && !defined(ALICEHUB_OHOS)
+	input_poll_direct_quicksave_result();
+#if !defined(__SWITCH__) && !defined(__vita__)
+	input_service_title_flash();
+#endif
+#endif
+	gfx_service_upscaler_reload();
 	s_last_handle_events_tick = SDL_GetTicks();
 	s_has_handled_events = true;
 #if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
@@ -3675,6 +4693,7 @@ void handle_events(void)
 			handle_window_event(&e, &did_swap, &returned_foreground);
 			break;
 		case SDL_APP_LOWMEMORY:
+			sprite_cg_cache_clear();
 			if (SDL_GL_GetCurrentContext()) {
 				PE_FlushCGCache();
 				parts_flat_evict_idle_all();
@@ -3689,7 +4708,8 @@ void handle_events(void)
 			gfx_trace_resume("targets_reset");
 			break;
 		case SDL_APP_WILLENTERBACKGROUND:
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(ALICEHUB_OHOS)
+			sprite_cg_cache_clear();
 			if (SDL_GL_GetCurrentContext())
 				parts_flat_evict_idle_all();
 #endif
@@ -3703,7 +4723,7 @@ void handle_events(void)
 			gfx_restore_window();
 			did_swap = true;
 			break;
-#if defined(ALICEHUB_IOS) || defined(__ANDROID__)
+#if defined(ALICEHUB_IOS) || defined(__ANDROID__) || defined(ALICEHUB_OHOS)
 		case SDL_AUDIODEVICEADDED:
 			if (!e.adevice.iscapture)
 				mixer_retry_audio_device();
@@ -3720,12 +4740,20 @@ void handle_events(void)
 				gfx_toggle_fullscreen();
 			} else if (e.key.keysym.scancode == SDL_SCANCODE_S) {
 				if (e.key.keysym.mod & (KMOD_LALT | KMOD_RALT)) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 					emit_emu_cmd_to_ui(INPUT_EMU_SCREENSHOT);
 #else
 					screenshot_save();
 #endif
 				}
+			} else if ((e.key.keysym.scancode == SDL_SCANCODE_F5 ||
+			            e.key.keysym.scancode == SDL_SCANCODE_F7) &&
+			           !e.key.repeat &&
+			           !text_handlers &&
+			           (e.key.keysym.mod & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT | KMOD_GUI)) == 0) {
+				emit_emu_cmd_to_ui(e.key.keysym.scancode == SDL_SCANCODE_F5
+					? INPUT_EMU_QUICKSAVE : INPUT_EMU_QUICKLOAD);
+				break;
 			}
 			// fallthrough
 		case SDL_KEYUP:
@@ -3746,10 +4774,22 @@ void handle_events(void)
 #endif
 			break;
 		case SDL_MOUSEMOTION:
+#ifdef __ANDROID__
+			if (handle_black_edge_touch_motion(&e.motion))
+				break;
+#endif
 			if (e.motion.which != SDL_TOUCH_MOUSEID) {
 				has_synthetic_mouse_pos = false;
+				touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+				pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+				touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+				touch_scroll_wheel_unobserved = false;
 				synthetic_mouse_warped = false;
-				sync_gamepad_cursor_from_window(e.motion.x, e.motion.y);
+				int dx = e.motion.x, dy = e.motion.y;
+#ifdef ALICEHUB_MACOS
+				macos_window_to_drawable(e.motion.x, e.motion.y, &dx, &dy);
+#endif
+				sync_gamepad_cursor_from_window(dx, dy);
 			} else if (synthetic_mouse_warped &&
 			           (e.motion.x != synthetic_mouse_warp_raw_x ||
 			            e.motion.y != synthetic_mouse_warp_raw_y)) {
@@ -3759,11 +4799,25 @@ void handle_events(void)
 		case SDL_MOUSEBUTTONUP:
 		case SDL_MOUSEBUTTONDOWN:
 			if (e.button.which == SDL_TOUCH_MOUSEID) {
+#ifdef ALICEHUB_MACOS
+				SDL_MouseButtonEvent scaled = e.button;
+				macos_window_to_drawable(e.button.x, e.button.y, &scaled.x, &scaled.y);
+				handle_touch_mouse_button(&scaled);
+#else
 				handle_touch_mouse_button(&e.button);
+#endif
 			} else {
 				has_synthetic_mouse_pos = false;
+				touch_hover_cleared = TOUCH_HOVER_ACTIVE;
+				pending_touch_hover_clear = TOUCH_HOVER_ACTIVE;
+				touch_hover_cleared_before_gesture = TOUCH_HOVER_ACTIVE;
+				touch_scroll_wheel_unobserved = false;
 				synthetic_mouse_warped = false;
-				sync_gamepad_cursor_from_window(e.button.x, e.button.y);
+				int dx = e.button.x, dy = e.button.y;
+#ifdef ALICEHUB_MACOS
+				macos_window_to_drawable(e.button.x, e.button.y, &dx, &dy);
+#endif
+				sync_gamepad_cursor_from_window(dx, dy);
 				if (movie_has_active_playback() || suppress_mouse_until_release) {
 					if (e.button.state == SDL_PRESSED && movie_has_active_playback()) {
 						if (e.button.button == SDL_BUTTON_LEFT || e.button.button == SDL_BUTTON_RIGHT) {
@@ -3792,9 +4846,17 @@ void handle_events(void)
 			wheel_dir = e.wheel.y;
 			break;
 		case SDL_FINGERDOWN:
+#ifdef __vita__
+			if (e.tfinger.touchId == 2)
+				break;
+#endif
 			handle_touch_finger_event(&e.tfinger, true);
 			break;
 		case SDL_FINGERMOTION:
+#ifdef __vita__
+			if (e.tfinger.touchId == 2)
+				break;
+#endif
 			if ((long_touch_armed || long_touch_ctrl_down) &&
 			    e.tfinger.fingerId == single_touch_finger_id &&
 			    !(e.tfinger.x >= long_touch_finger_rect.x &&
@@ -3813,21 +4875,14 @@ void handle_events(void)
 			}
 			break;
 		case SDL_FINGERUP:
+#ifdef __vita__
+			if (e.tfinger.touchId == 2)
+				break;
+#endif
 			handle_touch_finger_event(&e.tfinger, false);
 			break;
 		case SDL_MULTIGESTURE:
-			if (e.mgesture.numFingers == 2) {
-				if (scroll_gesture_y < 0.0f)
-					scroll_gesture_y = e.mgesture.y;
-				float dy = scroll_gesture_y - e.mgesture.y;
-				float threshold = two_finger_scrolled ? SCROLL_GESTURE_SENSITIVITY : SCROLL_GESTURE_START_THRESHOLD;
-				if (dy * dy > threshold * threshold) {
-					wheel_dir = dy < 0 ? 1 : -1;  // Swipe up to scroll down.
-					scroll_gesture_y = e.mgesture.y;
-					two_finger_scrolled = true;
-					two_finger_tap_candidate = false;
-				}
-			}
+			handle_touch_multigesture(&e.mgesture);
 			break;
 		case SDL_CONTROLLERDEVICEADDED:
 			open_game_controller_index(e.cdevice.which);
@@ -3897,10 +4952,25 @@ void handle_events(void)
 		did_swap = true;
 	}
 #endif
+#ifdef ALICEHUB_OHOS
+	if (ohos_should_park_engine() &&
+	    !atomic_load(&force_quit_requested) &&
+	    SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_QUIT, SDL_QUIT) == 0 &&
+	    SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_APP_TERMINATING, SDL_APP_TERMINATING) == 0) {
+		ohos_park_while_backgrounded();
+		if (atomic_load(&force_quit_requested))
+			handle_quit_event();
+		else
+			gfx_request_gl_reset_check();
+	}
+#endif
 	finish_event_drain(did_swap, returned_foreground);
 	reconcile_stale_touch_fingers();
+#ifdef __vita__
+	poll_vita_controllers();
+#endif
 	process_gamepad_frame();
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 	{
 		float cx = 0.0f, cy = 0.0f;
 		bool clicking = false;
@@ -4030,11 +5100,12 @@ void input_set_gamepad_config_json(const char *json)
 		|| prev_cfg.vpad_right_stick_mode != gp_cfg.vpad_right_stick_mode;
 
 	if (phys_mapping_changed)
-		phys_latch_reset_gen++;
+		reset_physical_latches_locked();
 	if (vpad_mapping_changed)
 		vpad_latch_reset_gen++;
 
 	pthread_mutex_unlock(&gp_mutex);
+	gp_mark_dirty();
 	cJSON_Delete(root);
 }
 
@@ -4050,6 +5121,7 @@ void input_set_virtual_stick(int stick_id, float x, float y)
 	vpad_stick_x[stick_id] = x;
 	vpad_stick_y[stick_id] = y;
 	pthread_mutex_unlock(&gp_mutex);
+	gp_mark_dirty();
 }
 
 void input_set_virtual_dpad(int stick_mode, bool left, bool right, bool up, bool down)
@@ -4061,6 +5133,7 @@ void input_set_virtual_dpad(int stick_mode, bool left, bool right, bool up, bool
 	vpad_dpad_dir[2] = up;
 	vpad_dpad_dir[3] = down;
 	pthread_mutex_unlock(&gp_mutex);
+	gp_mark_dirty();
 }
 
 void input_set_virtual_button(int slot_id, int action_type, int code, int code2, bool toggle_mode, bool pressed)
@@ -4082,12 +5155,13 @@ void input_set_virtual_button(int slot_id, int action_type, int code, int code2,
 	st->active_action = act;
 	st->phys_down = pressed;
 	pthread_mutex_unlock(&gp_mutex);
+	gp_mark_dirty();
 }
 
 void input_clear_virtual_inputs(void)
 {
 	pthread_mutex_lock(&gp_mutex);
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	atomic_store(&touch_ctrl_skip, false);
 #endif
 	for (int i = 0; i < MAX_VPAD_SLOTS; i++) {
@@ -4099,6 +5173,7 @@ void input_clear_virtual_inputs(void)
 	vpad_stick_y[1] = vpad_stick_x[1] = 0.0f;
 	memset(vpad_dpad_dir, 0, sizeof(vpad_dpad_dir));
 	pthread_mutex_unlock(&gp_mutex);
+	gp_mark_dirty();
 }
 
 static int android_keycode_to_pad_slot(int keycode)
@@ -4146,6 +5221,7 @@ void input_set_android_pad_key(int device_id, int android_keycode, bool pressed)
 			memset(&android_pad, 0, sizeof(android_pad));
 		}
 		pthread_mutex_unlock(&gp_mutex);
+		gp_mark_dirty();
 		return;
 	}
 	int slot = android_keycode_to_pad_slot(android_keycode);
@@ -4154,8 +5230,11 @@ void input_set_android_pad_key(int device_id, int android_keycode, bool pressed)
 	pthread_mutex_lock(&gp_mutex);
 	android_pad.active = true;
 	android_pad.device_id = device_id;
+	if (pressed && !android_pad.btn_down[slot])
+		android_pad.pending_presses |= 1u << slot;
 	android_pad.btn_down[slot] = pressed;
 	pthread_mutex_unlock(&gp_mutex);
+	gp_mark_dirty();
 }
 
 void input_set_android_pad_motion(int device_id, float lx, float ly, float rx, float ry,
@@ -4173,6 +5252,7 @@ void input_set_android_pad_motion(int device_id, float lx, float ly, float rx, f
 	android_pad.hat_x = hat_x;
 	android_pad.hat_y = hat_y;
 	pthread_mutex_unlock(&gp_mutex);
+	gp_mark_dirty();
 }
 
 void input_reset_gamepad_cursor(bool visible)
@@ -4181,6 +5261,7 @@ void input_reset_gamepad_cursor(bool visible)
 	pending_cursor_reset = true;
 	pending_cursor_reset_visible = visible;
 	pthread_mutex_unlock(&gp_mutex);
+	gp_mark_dirty();
 }
 
 char *input_get_controller_status_json(void)
@@ -4222,6 +5303,10 @@ char *input_get_controller_status_json(void)
 		if (pad_slots[i].axes[4] > ax[4]) ax[4] = pad_slots[i].axes[4];
 		if (pad_slots[i].axes[5] > ax[5]) ax[5] = pad_slots[i].axes[5];
 	}
+	if (android_pad.active && (gp_cfg.phys_enabled || count == 0)) {
+		for (int b = 0; b < NR_PAD_SLOTS; b++)
+			raw_phys[b] |= android_pad.btn_down[b];
+	}
 	if (count == 0 && android_pad.active) {
 		sanitize_utf8_copy("Android Gamepad", snap_pads[0].name, sizeof(snap_pads[0].name));
 		snap_pads[0].vendor_id = 0;
@@ -4229,10 +5314,6 @@ char *input_get_controller_status_json(void)
 		snap_pads[0].is_game_controller = true;
 		count = 1;
 
-		for (int b = 0; b < NR_PAD_SLOTS; b++) {
-			if (android_pad.btn_down[b])
-				raw_phys[b] = true;
-		}
 		if (android_pad.hat_y < -0.5f) raw_phys[PAD_SLOT_DPAD_UP] = true;
 		if (android_pad.hat_y > 0.5f)  raw_phys[PAD_SLOT_DPAD_DOWN] = true;
 		if (android_pad.hat_x < -0.5f) raw_phys[PAD_SLOT_DPAD_LEFT] = true;

@@ -45,9 +45,12 @@ enum font_weight {
 #define NR_FONT_WEIGHTS (FONT_WEIGHT_HEAVY+1)
 
 struct glyph {
-	Rectangle rect;
+	Rectangle rect[NR_FONT_WEIGHTS];
 	float advance;
 	Texture t[NR_FONT_WEIGHTS];
+	Rectangle atlas_rect[NR_FONT_WEIGHTS];
+	int atlas_page_plus1[NR_FONT_WEIGHTS];
+	uint32_t atlas_gen[NR_FONT_WEIGHTS];
 	uint64_t last_used;
 };
 
@@ -87,6 +90,7 @@ struct text_style {
 	float scale_x;
 	float space_scale_x;
 	float font_spacing;
+	bool no_advance_edges;
 
 	// cached, for SengokuRanceFont
 	struct font_size *font_size;
@@ -129,6 +133,20 @@ static inline float text_style_side_pad(float edge, float bold_width)
 	return max(e, b);
 }
 
+static inline float text_style_per_char_side_pad(float edge, float bold_width, bool outer_only)
+{
+	return text_style_side_pad(outer_only ? 0.0f : edge, bold_width);
+}
+
+static inline float text_style_outer_extra_side_pad(float edge, float bold_width, bool outer_only)
+{
+	if (!outer_only)
+		return 0.0f;
+	float full = text_style_side_pad(edge, bold_width);
+	float bold = text_style_side_pad(0.0f, bold_width);
+	return full > bold ? full - bold : 0.0f;
+}
+
 static inline float text_style_edge_pad(struct text_style *ts)
 {
 	return text_style_side_pad(text_style_edge_width(ts), ts->bold_width);
@@ -147,15 +165,43 @@ static inline void text_style_set_edge_width(struct text_style *ts, float w)
 	ts->edge_down = w;
 }
 
+static inline int text_style_expand_size(struct text_style *ts)
+{
+	return ceilf(max(max(ts->edge_left, ts->edge_right), ts->bold_width));
+}
+
 extern bool gfx_text_advance_edges;
+
+static inline bool text_style_advance_edges(const struct text_style *ts)
+{
+	return gfx_text_advance_edges && !(ts && ts->no_advance_edges);
+}
+
+#if !defined(GFX_FT_FONT_IMPL) && defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+#define GFX_FT_FONT_OPTIONAL_EXTERN __attribute__((weak))
+#define GFX_HAS_FT_FONT_OPTIONAL_FN(fn) ((fn) != NULL)
+#else
+#define GFX_FT_FONT_OPTIONAL_EXTERN
+#define GFX_HAS_FT_FONT_OPTIONAL_FN(fn) (1)
+#endif
+
+#if !defined(GFX_FONT_IMPL) && defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+#define GFX_FONT_OPTIONAL_EXTERN __attribute__((weak))
+#define GFX_HAS_FONT_OPTIONAL_FN(fn) ((fn) != NULL)
+#else
+#define GFX_FONT_OPTIONAL_EXTERN
+#define GFX_HAS_FONT_OPTIONAL_FN(fn) (1)
+#endif
 
 void gfx_font_init(void);
 void ft_font_init(void);
 struct font *ft_font_load(const char *path);
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__ANDROID__)
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__ANDROID__) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
 void ft_font_set_fallback(struct font *font, struct font *fallback);
 #endif
-#ifdef ALICEHUB_IOS
+GFX_FT_FONT_OPTIONAL_EXTERN void ft_font_set_shared_fallback(struct font *font, struct font *fallback);
+GFX_FT_FONT_OPTIONAL_EXTERN void ft_font_set_proportional(struct font *font, bool proportional);
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 void ft_font_free(struct font *font);
 void ft_font_fini(void);
 void fnl_font_free(struct font *font);
@@ -184,6 +230,7 @@ void gfx_set_font_name(const char *name);
 const char *gfx_get_font_name(void);
 
 struct font_size *gfx_font_get_size(unsigned face, float size);
+GFX_FONT_OPTIONAL_EXTERN struct font_size *gfx_font_get_proportional_size(unsigned face, float size);
 int gfx_get_fnl_substitute_y_pad(unsigned face, float size);
 enum font_weight gfx_int_to_font_weight(int weight);
 float _gfx_render_text(Texture *dst, char *msg, struct text_render_metrics *tm);
@@ -201,6 +248,61 @@ float gfx_size_char(struct text_style *ts, const char *ch);
 float gfx_size_text(struct text_style *ts, const char *text);
 float gfx_get_actual_font_size(unsigned face, float size);
 float gfx_get_actual_font_size_round_down(unsigned face, float size);
+
+void gfx_set_modifier_font_scale(int pct);
+int gfx_get_modifier_font_scale(void);
+void gfx_set_letter_spacing_pct(int pct);
+int gfx_get_letter_spacing_pct(void);
+void gfx_set_line_spacing_pct(int pct);
+int gfx_get_line_spacing_pct(void);
+float gfx_scale_line_pitch(float pitch);
+void gfx_set_overflow_guard_enabled(int enabled);
+int gfx_overflow_guard_enabled(void);
+void gfx_register_font_scale_refresh_callback(void (*cb)(void));
+void gfx_refresh_live_font_scale(void);
+
+static inline float gfx_scale_modifier_font_size_pct(float size, int pct)
+{
+	if (pct != 100 && size > 0.0f) {
+		float scaled = roundf(size * ((float)pct / 100.0f));
+		if (scaled < 8.0f)
+			scaled = 8.0f;
+		return scaled;
+	}
+	return size;
+}
+
+static inline float gfx_scale_modifier_font_size(float size)
+{
+	return gfx_scale_modifier_font_size_pct(size, gfx_get_modifier_font_scale());
+}
+
+static inline struct text_style gfx_effective_text_style_pct(const struct text_style *src, int pct)
+{
+	struct text_style eff = *src;
+	if (pct != 100 && eff.size > 0.0f) {
+		float scaled = gfx_scale_modifier_font_size_pct(eff.size, pct);
+		if (fabsf(scaled - eff.size) > 0.01f) {
+			eff.size = scaled;
+			eff.font_size = NULL;
+		}
+	}
+	return eff;
+}
+
+static inline struct text_style gfx_effective_text_style(const struct text_style *src)
+{
+	return gfx_effective_text_style_pct(src, gfx_get_modifier_font_scale());
+}
+
+static inline bool gfx_is_closing_punct(int c)
+{
+	return c == ',' || c == '.' || c == '!' || c == '?' || c == ':' || c == ';' || c == ')'
+		|| c == ']' || c == '}' || c == 0x2019 || c == 0x201d || c == 0x3001 || c == 0x3002
+		|| c == 0x3009 || c == 0x300b || c == 0x300d || c == 0x300f || c == 0x3011
+		|| c == 0xff09 || c == 0xff0c || c == 0xff0e || c == 0xff01 || c == 0xff1f
+		|| c == 0xff1a || c == 0xff1b || c == 0x30fb || c == 0x30fc;
+}
 
 static inline float text_style_height(struct text_style *ts)
 {

@@ -36,6 +36,10 @@ else
   cp "$build_dir/xz-prefix/src/xz/COPYING" "$dest_dir/xz"
 fi
 cp "$build_dir/libarchive-prefix/src/libarchive/COPYING" "$dest_dir/libarchive"
+cp "$build_dir/mbedtls-prefix/src/mbedtls/LICENSE" "$dest_dir/mbedtls"
+cp "$source_dir/licenses/third_party/libsmb2.txt" "$dest_dir/libsmb2"
+cp "$source_dir/licenses/third_party/libnfs.txt" "$dest_dir/libnfs"
+cp "$source_dir/licenses/third_party/libssh2.txt" "$dest_dir/libssh2"
 
 xsystem4_deps_dir=$build_dir/xsystem4-prefix/src/xsystem4-build/_deps
 cp "$xsystem4_deps_dir/cglm-src/LICENSE" "$dest_dir/cglm"
@@ -90,7 +94,9 @@ cp "$source_dir/xsystem35/licenses/mincho.txt" "$dest_dir/mincho"
 # Platform-specific components
 case "$platform" in
   android)
+    cp "$build_dir/ffmpeg-prefix/src/ffmpeg/COPYING.LGPLv2.1" "$dest_dir/FFmpeg"
     cp "$source_dir/licenses/third_party/kotlin.txt" "$dest_dir/kotlin"
+    cp "$source_dir/licenses/third_party/commonmark.txt" "$dest_dir/commonmark"
     ;;
   *)
     echo "Unknown platform: $platform (expected android)" >&2

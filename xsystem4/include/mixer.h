@@ -46,11 +46,19 @@ int mixer_get_stream_capacity(void);
 void mixer_set_global_focus(bool enabled);
 void mixer_set_window_focus(bool focused);
 void mixer_set_app_backgrounded(bool backgrounded);
+void mixer_flush_state(bool force);
 void mixer_handle_device_removed(uint32_t dev);
 void mixer_retry_audio_device(void);
-#ifdef ALICEHUB_IOS
+bool mixer_has_audio_clock(void);
+bool mixer_try_recover_audio_device(void);
+#if defined(__EMSCRIPTEN__) || defined(ALICEHUB_TEST_EMSCRIPTEN_AUDIO_YIELD)
+void mixer_note_main_thread_yield(void);
+uint64_t mixer_last_main_thread_yield_ms(void);
+bool mixer_yield_on_audio_poll(void);
+#endif
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 bool mixer_fini(void);
-#elif defined(__SWITCH__)
+#elif defined(__SWITCH__) || defined(__vita__)
 void mixer_switch_fini(void);
 #endif
 int mixer_get_numof(void);
@@ -60,6 +68,25 @@ int mixer_get_volume(int n, int *volume);
 int mixer_set_volume(int n, int volume);
 int mixer_get_mute(int n, int *mute);
 int mixer_set_mute(int n, int mute);
+
+#define MIXER_USER_MUTE_MASTER (1u << 0)
+#define MIXER_USER_MUTE_BGM    (1u << 1)
+#define MIXER_USER_MUTE_SE     (1u << 2)
+#define MIXER_USER_MUTE_VOICE  (1u << 3)
+
+struct mixer_user_state {
+	int master_pct;
+	int bgm_pct;
+	int se_pct;
+	int voice_pct;
+	unsigned mute_mask;
+	bool has_voice;
+	bool initialized;
+};
+
+void mixer_set_user_volumes(int master_pct, int bgm_pct, int se_pct, int voice_pct, unsigned mute_mask);
+void mixer_get_user_volumes(struct mixer_user_state *out);
+void mixer_reset_user_volumes(void);
 
 struct sts_mixer_stream_t;
 int mixer_stream_play(struct sts_mixer_stream_t* stream, int volume);
@@ -84,7 +111,9 @@ int channel_is_playing(struct channel *ch);
 int channel_set_loop_count(struct channel *ch, int count);
 int channel_get_loop_count(struct channel *ch);
 int channel_set_loop_start_pos(struct channel *ch, int pos);
+int channel_get_loop_start_pos(struct channel *ch);
 int channel_set_loop_end_pos(struct channel *ch, int pos);
+int channel_get_loop_end_pos(struct channel *ch);
 int channel_fade(struct channel *ch, int time, int volume, bool stop);
 int channel_fade_with_curve(struct channel *ch, int time, int volume, bool stop, int curve);
 int channel_stop_fade(struct channel *ch);
@@ -97,10 +126,23 @@ int channel_get_length(struct channel *ch);
 int channel_get_sample_pos(struct channel *ch);
 int channel_get_sample_length(struct channel *ch);
 int channel_seek(struct channel *ch, int pos);
+int channel_seek_sample(struct channel *ch, int sample_pos);
 int channel_reverse_LR(struct channel *ch);
+bool channel_is_reversed_LR(struct channel *ch);
 int channel_get_volume(struct channel *ch);
 int channel_get_time_length(struct channel *ch);
+enum channel_source {
+	CHANNEL_SOURCE_NONE = 0,
+	CHANNEL_SOURCE_ARCHIVE_ID = 1,
+	CHANNEL_SOURCE_FILE = 2,
+	CHANNEL_SOURCE_ARCHIVE_NAME = 3,
+};
+
 int channel_get_data_no(struct channel *ch);
+enum channel_source channel_get_source(struct channel *ch);
+const char *channel_get_file_path(struct channel *ch);
+const char *channel_get_asset_name(struct channel *ch);
+void channel_set_archive_name(struct channel *ch, const char *name);
 int channel_get_group(struct channel *ch);
 bool channel_set_group(struct channel *ch, int group);
 

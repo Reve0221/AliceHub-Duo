@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Environment;
 import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.view.View;
@@ -21,6 +22,7 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.Shadows;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowEnvironment;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -160,14 +162,29 @@ public class LinkedGameStorageTest {
         assertEquals(new File("/storage/6A3F-91C2"), extracted);
         assertNull(LinkedGameStorage.extractVolumeRootFromAppExternalDir(new File("/data/user/0/pkg/files")));
 
+        File primaryRoot = Environment.getExternalStorageDirectory();
         assertEquals(new File("/storage/1234-5678/Rance10"), LinkedGameStorage.resolveManualPath("  \"/storage/1234-5678/Rance10\"  "));
-        assertEquals(new File("/sdcard/Games/Rance10"), LinkedGameStorage.resolveManualPath("sdcard/Games/Rance10"));
+        assertEquals(new File(primaryRoot, "Games/Rance10"), LinkedGameStorage.resolveManualPath("sdcard/Games/Rance10"));
+        assertEquals(new File(primaryRoot, "Games/Rance10"), LinkedGameStorage.resolveManualPath("/sdcard/Games/Rance10"));
+        assertEquals(primaryRoot, LinkedGameStorage.resolveManualPath("sdcard"));
         assertNull(LinkedGameStorage.resolveManualPath("\""));
         assertNull(LinkedGameStorage.resolveManualPath("'"));
         assertNull(LinkedGameStorage.resolveManualPath("  \"  "));
         assertNull(LinkedGameStorage.resolveManualPath("Games/Rance10"));
         assertNull(LinkedGameStorage.resolveManualPath("   "));
         assertNull(LinkedGameStorage.resolveManualPath("/storage/bad\u0000path"));
+    }
+
+    @Test
+    public void resolvesSdcardAliasToCurrentPrimaryExternalStorageRoot() throws Exception {
+        File secondaryUserRoot = tmp.newFolder("emulated-10");
+        ShadowEnvironment.setExternalStorageDirectory(secondaryUserRoot.toPath());
+        assertEquals(secondaryUserRoot.getAbsoluteFile(),
+                LinkedGameStorage.resolveManualPath("sdcard").getAbsoluteFile());
+        assertEquals(new File(secondaryUserRoot, "Games/Rance10").getAbsoluteFile(),
+                LinkedGameStorage.resolveManualPath("sdcard/Games/Rance10").getAbsoluteFile());
+        assertEquals(new File(secondaryUserRoot, "Games/Rance10").getAbsoluteFile(),
+                LinkedGameStorage.resolveManualPath("/sdcard/Games/Rance10").getAbsoluteFile());
     }
 
     @Test
@@ -553,6 +570,8 @@ public class LinkedGameStorageTest {
             assertNotEquals(tfRoot.getCanonicalFile(), cloneRoot.getCanonicalFile());
 
             // CRITICAL SAFETY: uninstallAsync on a linked item must ONLY unlink and NEVER delete files!
+            String instanceKey = LinkedGameStorage.resolveSaveDirBaseName(context, tfGame);
+            GameUpscaling.Companion.set(context, instanceKey, GameUpscaling.ANIME4K);
             CountDownLatch latch = new CountDownLatch(1);
             AtomicBoolean unlinkedOk = new AtomicBoolean(false);
             assertTrue(gameList.uninstallAsync(found, ok -> {
@@ -567,6 +586,7 @@ public class LinkedGameStorageTest {
             }
             assertEquals("Unlink callback timed out", 0L, latch.getCount());
             assertTrue("Unlink should report success", unlinkedOk.get());
+            assertEquals(GameUpscaling.DEFAULT, GameUpscaling.Companion.get(context, instanceKey));
 
             // Every user file on the TF card MUST still exist untouched!
             assertTrue("Linked game directory MUST NOT be deleted", tfGame.isDirectory());

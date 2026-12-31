@@ -46,22 +46,30 @@ void rou_get_metrics(const uint8_t *data, size_t size, struct cg_metrics *metric
 
 void rou_extract(const uint8_t *data, size_t size, struct cg *cg)
 {
-	uint32_t header_size = LittleEndian_getDW(data, 8);
+	if (!data || size < ROU_HEADER_SIZE) {
+		WARNING("ROU data truncated");
+		return;
+	}
 	rou_get_metrics(data, size, &cg->metrics);
-	uint32_t width = cg->metrics.w;
-	uint32_t height = cg->metrics.h;
-	uint32_t pixels_size = LittleEndian_getDW(data, 0x24);
-	uint32_t alpha_size = LittleEndian_getDW(data, 0x28);
+	if (cg->metrics.w <= 0 || cg->metrics.h <= 0 || cg->metrics.w > 32768 || cg->metrics.h > 32768) {
+		WARNING("Invalid ROU dimensions: %dx%d", cg->metrics.w, cg->metrics.h);
+		return;
+	}
+	// The dimension limits above keep every size below 2^32.
+	const uint32_t nr_pixels = (uint32_t)cg->metrics.w * (uint32_t)cg->metrics.h;
+	const uint32_t header_size = LittleEndian_getDW(data, 8);
+	const uint32_t pixels_size = LittleEndian_getDW(data, 0x24);
+	const uint32_t alpha_size = LittleEndian_getDW(data, 0x28);
 
-	if (size != header_size + pixels_size + alpha_size) {
+	if ((uint64_t)size != (uint64_t)header_size + pixels_size + alpha_size) {
 		WARNING("ROU size does not match expected size");
 		return;
 	}
-	if (pixels_size && pixels_size != width * height * 3) {
+	if (pixels_size && pixels_size != nr_pixels * 3) {
 		WARNING("ROU: Unexpected pixel size");
 		return;
 	}
-	if (alpha_size && alpha_size != width * height) {
+	if (alpha_size && alpha_size != nr_pixels) {
 		WARNING("ROU: Unexpected alpha size");
 		return;
 	}
@@ -72,10 +80,10 @@ void rou_extract(const uint8_t *data, size_t size, struct cg *cg)
 
 	const uint8_t *pixels = data + header_size;
 	cg->type = ALCG_ROU;
-	uint8_t *dst = cg->pixels = xcalloc(1, width * height * 4);
+	uint8_t *dst = cg->pixels = xcalloc(nr_pixels, 4);
 
 	if (alpha_size == 0) {
-		for (uint32_t i = 0; i < width * height; i++) {
+		for (uint32_t i = 0; i < nr_pixels; i++) {
 			uint8_t b = *pixels++;
 			uint8_t g = *pixels++;
 			uint8_t r = *pixels++;
@@ -86,13 +94,13 @@ void rou_extract(const uint8_t *data, size_t size, struct cg *cg)
 		}
 	} else if (pixels_size == 0) {
 		const uint8_t *alpha = pixels;
-		for (uint32_t i = 0; i < width * height; i++) {
+		for (uint32_t i = 0; i < nr_pixels; i++) {
 			dst[3] = *alpha++;
 			dst += 4;
 		}
 	} else {
 		const uint8_t *alpha = pixels + pixels_size;
-		for (uint32_t i = 0; i < width * height; i++) {
+		for (uint32_t i = 0; i < nr_pixels; i++) {
 			uint8_t b = *pixels++;
 			uint8_t g = *pixels++;
 			uint8_t r = *pixels++;

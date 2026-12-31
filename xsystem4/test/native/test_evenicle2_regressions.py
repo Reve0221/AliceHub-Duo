@@ -10,6 +10,8 @@ import unittest
 import zlib
 from pathlib import Path
 
+from native_harness import link_stubs
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -171,6 +173,7 @@ def compile_and_run(c_src: str, extra_sources: list[Path], extra_flags: list[str
             str(src_path),
             *[str(p) for p in extra_sources],
             *(extra_flags or []),
+            *link_stubs(extra_flags),
             "-o",
             str(bin_path),
         ]
@@ -501,7 +504,9 @@ int main(void)
 #include "parts/text.c"
 #include "parts/construction.c"
 
+struct config config = {0};
 bool game_evenicle_rance_cn;
+bool game_rance03_mg;
 bool gfx_text_advance_edges;
 static struct string *drawn;
 static const char *expected_construction;
@@ -510,8 +515,11 @@ void gfx_register_reset_callback(gfx_reset_callback cb, void *user) {}
 bool gfx_remap_texture(Texture *t) { return false; }
 void gfx_init_texture_rgba(Texture *t, int w, int h, SDL_Color color) {}
 void gfx_delete_texture(Texture *t) {}
+void gfx_set_draw_clip(const Rectangle *clip) { (void)clip; }
 void gfx_fill_with_alpha(Texture *t, int x, int y, int w, int h, int r, int g, int b, int a) {}
 void gfx_fill_amap(Texture *t, int x, int y, int w, int h, int a) {}
+void gfx_fill_rects_batch(Texture *t, enum gfx_fill_rect_mode mode,
+        const struct gfx_fill_rect *rects, int count) { (void)t; (void)mode; (void)rects; (void)count; }
 float gfx_size_text(struct text_style *ts, const char *text)
 {
     assert(!strcmp(text, expected_construction));
@@ -529,6 +537,10 @@ float gfx_render_text_core_only(Texture *t, float x, int y, char *ch, struct tex
     string_append_cstr(&drawn, ch, strlen(ch));
     return 12;
 }
+int gfx_get_letter_spacing_pct(void) { return 100; }
+int gfx_get_line_spacing_pct(void) { return 100; }
+float gfx_scale_line_pitch(float pitch) { return pitch; }
+int gfx_overflow_guard_enabled(void) { return 1; }
 void parts_set_dims(struct parts *parts, struct parts_common *common, int w, int h) {}
 void parts_dirty(struct parts *parts) {}
 
@@ -1425,6 +1437,19 @@ void gfx_load_shader(struct shader *s, const char *v, const char *f) {
     s->vertex_pos = 0;
     s->vertex_uv = 1;
 }
+GLuint gfx_load_inline_shader(const char *label, const char *vs_body, const char *fs_body,
+        const char *const *attribs, int nr_attribs) {
+    (void)label; (void)vs_body; (void)fs_body; (void)attribs; (void)nr_attribs;
+    return 0;
+}
+void glGenVertexArrays(GLsizei n, GLuint *a) { (void)n; (void)a; }
+void glGenBuffers(GLsizei n, GLuint *b) { (void)n; (void)b; }
+void glBufferData(GLenum t, GLsizeiptr s, const void *d, GLenum u) { (void)t; (void)s; (void)d; (void)u; }
+void glBufferSubData(GLenum t, GLintptr o, GLsizeiptr s, const void *d) { (void)t; (void)o; (void)s; (void)d; }
+void glUniform1fv(GLint l, GLsizei c, const GLfloat *v) { (void)l; (void)c; (void)v; }
+void glDrawElementsInstanced(GLenum m, GLsizei c, GLenum t, const void *i, GLsizei n) {
+    (void)m; (void)c; (void)t; (void)i; (void)n;
+}
 GLint glGetUniformLocation(GLuint p, const GLchar *n) { return 2; }
 GLuint gfx_set_framebuffer(GLenum t, Texture *tx, int x, int y, int w, int h) { return 0; }
 void gfx_reset_framebuffer(GLenum t, GLuint f) {}
@@ -1470,6 +1495,10 @@ bool parts_is_visible(struct parts *parts) { return true; }
 struct parts_state *parts_display_state(struct parts *parts) { return parts ? &parts->states[0] : NULL; }
 int parts_get_modifier_font_scale(void) { return 1; }
 int parts_get_modifier_scrollbar_scale(void) { return 1; }
+int gfx_get_letter_spacing_pct(void) { return 100; }
+int gfx_get_line_spacing_pct(void) { return 100; }
+float gfx_scale_line_pitch(float pitch) { return pitch; }
+int gfx_overflow_guard_enabled(void) { return 1; }
 bool parts_build_construction_process(struct parts *parts, struct parts_construction_process *cproc) { return true; }
 int parts_scrollbar_range(struct parts_scrollbar *s) { return 0; }
 int parts_scrollbar_skin_state(struct parts_scrollbar *s, int piece) { return 0; }
@@ -1629,6 +1658,10 @@ struct vm_pointer *heap = NULL;
 size_t heap_size = 0;
 struct parts_context *parts_current = NULL;
 bool parts_v2 = true;
+bool game_evenicle = false;
+bool game_evenicle_rance = false;
+bool game_evenicle_gaiden = false;
+struct config config;
 bool page_index_valid(int i) { (void)i; return false; }
 bool string_index_valid(int i) { (void)i; return false; }
 const char *parts_utf8_to_cjk_literal_enc(const char *literal, bool gbk) {
@@ -1803,6 +1836,7 @@ void PE_SetMessageWindowTextArea(int a, int b, int c, int d, int e) {}
 void PE_SetMessageWindowTextFont(int a, int b, int c, int d, int e, int f, float g, int h, int i, int j, float k) {}
 void PE_SetMessageWindowTextOriginPosMode(int a, int b) {}
 void PE_SetMessageWindowTextSpace(int a, int b, int c) {}
+void PE_SetEnableMessageWindowTextWrapping(int a, bool b) {}
 void PE_SetMessageWindowTextSpeed(int a, int b) {}
 void PE_SetMultiplyColor(int a, int b, int c, int d) {}
 bool PE_SetNumeralCG(int a, struct string *b, int c) { return true; }
@@ -2123,6 +2157,10 @@ int main(int argc, char **argv)
 
         noto_sc_exists = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc").exists()
         harness = f"""
+// The platforms selected below have the translation API, which xsystem4.h must declare too.
+#if defined(TEST_IOS_FONT_DEFAULTS) || defined(TEST_WINDOWS_FONT_FALLBACK) || defined(TEST_EMSCRIPTEN_FONT_FALLBACK)
+#define ALICEHUB_RUNTIME_MENU
+#endif
 #include <assert.h>
 #include <math.h>
 #include <stdbool.h>
@@ -2149,7 +2187,7 @@ bool game_rance7_mg = false;
 bool game_night_remaster, game_evenicle2, game_evenicle2_rance;
 bool game_evenicle, game_evenicle_rance, game_evenicle_gaiden;
 bool game_ixseal, game_oyakorankan, game_tsumamigui3, game_tsumamigui3_jun, game_tsumamigui3_ntr;
-bool game_haharanman, game_rance01, game_rance03, game_rance8, game_rance9;
+bool game_haharanman, game_rance01, game_rance03, game_rance03_mg, game_rance8, game_rance9, game_evenicle_mg;
 
 static int fnl_open_calls = 0;
 static int rendered_glyph_count = 0;
@@ -2175,6 +2213,9 @@ void gfx_init_texture_rmap(Texture *t, int w, int h, uint8_t *bitmap) {{
 void gfx_init_texture_rgba(Texture *t, int w, int h, SDL_Color color) {{ (void)color; t->w = w; t->h = h; t->handle = 1; }}
 void gfx_delete_texture(Texture *t) {{ if (t) t->handle = 0; }}
 bool gfx_remap_texture(Texture *t) {{ return t && t->handle != 0; }}
+Texture *gfx_main_surface(void) {{ return NULL; }}
+void gfx_begin_draw_target(Texture *t) {{ (void)t; }}
+void gfx_end_draw_target(void) {{}}
 void gfx_fill(struct texture *dst, int x, int y, int w, int h, int r, int g, int b) {{ (void)dst; (void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b; }}
 void gfx_draw_glyph(Texture *dst, float x, int y, Texture *glyph, SDL_Color color, float scale_x, float edge_width, bool blend) {{ (void)dst; (void)x; (void)y; (void)glyph; (void)color; (void)scale_x; (void)edge_width; (void)blend; }}
 void gfx_draw_glyph_mode(Texture *dst, float x, int y, Texture *glyph, SDL_Color color, float scale_x, float edge_width, enum glyph_blend_mode mode) {{ (void)dst; (void)x; (void)y; (void)glyph; (void)color; (void)scale_x; (void)edge_width; (void)mode; }}
@@ -2194,6 +2235,12 @@ static bool cjk_is_ascii_only(const char *s) {{
 #ifdef TEST_IOS_FONT_DEFAULTS
 #define ALICEHUB_IOS
 void gfx_font_size_fini(struct font_size *size);
+#elif defined(TEST_WINDOWS_FONT_FALLBACK)
+#define ALICEHUB_LINUX
+#define ALICEHUB_WINDOWS
+void gfx_font_size_fini(struct font_size *size);
+#elif defined(TEST_EMSCRIPTEN_FONT_FALLBACK)
+#define __EMSCRIPTEN__
 #endif
 #include "font_freetype.c"
 #include "text.c"
@@ -2222,12 +2269,14 @@ int main(void)
     assert(get_font(256) == font_ttf[FONT_GOTHIC]);
     assert(gfx_text_advance_edges == true);
 
+#ifndef TEST_EMSCRIPTEN_FONT_FALLBACK
     if ({1 if noto_sc_exists else 0}) {{
         struct font_ft *gft = (struct font_ft *)font_ttf[FONT_GOTHIC];
         assert(gft->font && gft->font->family_name);
         assert(strstr(gft->font->family_name, " SC") != NULL);
         assert(strstr(gft->font->family_name, "Mono") != NULL);
     }}
+#endif
 
     char *mai_cn = mai_utf2sjis("请这A", strlen("请这A"));
     assert(mai_cn && strlen(mai_cn) == 5);
@@ -2246,7 +2295,9 @@ int main(void)
     /* save_text_gbk_bias must treat valid mai CN save strings/comments as non-GBK. */
     assert(save_text_gbk_bias(mai_cn) < 0);
 
+#ifndef TEST_WINDOWS_FONT_FALLBACK
     const char *spec = XSYS4_DATA_DIR "/fonts/VL-Gothic-Regular.ttf#VL-Gothic-Regular";
+#endif
 #ifdef ALICEHUB_IOS
     assert(setenv("XSYSTEM4_FONT_GOTHIC_SC", spec, 1) == 0);
     config.font_paths[FONT_GOTHIC] = XSYS4_DATA_DIR "/fonts/HanaMinA.ttf";
@@ -2274,6 +2325,105 @@ int main(void)
     struct font_size *fallback_size = system->fallback->super.get_size(&system->fallback->super, 24);
     assert(size->font->size_char_kerning(size, 0x3042, 'A') ==
            fallback_size->font->size_char_kerning(fallback_size, 0x3042, 0));
+#elif defined(TEST_WINDOWS_FONT_FALLBACK)
+    /* Without YaHei, AliceHub supplies HanaMinA for both Chinese faces. The
+       Japanese Gothic font would otherwise split words like 自动 across faces. */
+    assert(setenv("XSYSTEM4_FONT_GOTHIC", XSYS4_DATA_DIR "/fonts/VL-Gothic-Regular.ttf", 1) == 0);
+    assert(setenv("XSYSTEM4_FONT_GOTHIC_SC", XSYS4_DATA_DIR "/fonts/HanaMinA.ttf", 1) == 0);
+    assert(setenv("XSYSTEM4_FONT_MINCHO_SC", XSYS4_DATA_DIR "/fonts/HanaMinA.ttf", 1) == 0);
+    assert(setenv("XSYSTEM4_FONT_FALLBACK", XSYS4_DATA_DIR "/fonts/HanaMinA.ttf", 1) == 0);
+    const uint32_t labels[] = {{ 0x81ea, 0x52a8, 0x8df3, 0x8fc7, 0x6e38, 0x620f }}; /* 自动 跳过 游戏 */
+    for (int face = FONT_GOTHIC; face <= FONT_MINCHO; face++) {{
+        struct font_ft *sc = (struct font_ft *)load_font(face);
+        assert(sc && !user_font_loaded[face]);
+        assert(strcmp(FT_Get_Postscript_Name(sc->font), "HanaMinA") == 0);
+        for (size_t i = 0; i < sizeof(labels) / sizeof(*labels); i++) {{
+            assert(FT_Get_Char_Index(sc->font, labels[i]));
+            assert(ft_font_for_char(sc, labels[i]) == sc);
+        }}
+    }}
+    sys4_reset_mai_word_table();
+    sys4_set_text_gbk(false);
+    struct font_ft *jp = (struct font_ft *)load_font(FONT_GOTHIC);
+    assert(jp && strcmp(FT_Get_Postscript_Name(jp->font), "VL-Gothic-Regular") == 0);
+    sys4_set_text_gbk(true);
+    struct font_ft *gbk = (struct font_ft *)load_font(FONT_GOTHIC);
+    assert(gbk && strcmp(FT_Get_Postscript_Name(gbk->font), "HanaMinA") == 0);
+    config.font_paths[FONT_GOTHIC] = XSYS4_DATA_DIR "/fonts/VL-Gothic-Regular.ttf";
+    struct font_ft *custom = (struct font_ft *)load_font(FONT_GOTHIC);
+    assert(custom && custom->fallback);
+    assert(strcmp(FT_Get_Postscript_Name(custom->font), "VL-Gothic-Regular") == 0);
+    assert(strcmp(FT_Get_Postscript_Name(custom->fallback->font), "HanaMinA") == 0);
+    assert(FT_Select_Charmap(custom->font, FT_ENCODING_APPLE_ROMAN) == 0);
+    assert(ft_font_for_char(custom, 'A') == custom);
+    assert(ft_font_for_char(custom, 0x3042) == custom->fallback);
+    assert(setenv("XSYSTEM4_FONT_FALLBACK", config.font_paths[FONT_GOTHIC], 1) == 0);
+    struct font_ft *same = (struct font_ft *)load_font(FONT_GOTHIC);
+    assert(same && !same->fallback);
+    assert(setenv("XSYSTEM4_FONT_FALLBACK", "/missing.ttf", 1) == 0);
+    struct font_ft *missing = (struct font_ft *)load_font(FONT_GOTHIC);
+    assert(missing && !missing->fallback);
+#elif defined(TEST_EMSCRIPTEN_FONT_FALLBACK)
+    /* Emscripten WASM: GBK/SC games load crisp Gothic Sans (NotoSansCJK-Regular.ttc ->
+       Noto Sans Mono CJK SC, or HanaMinA fallback when Noto is absent) uniformly without
+       missing-glyph dots, while JP games use MTLc3m with Mono JP / CJK per-glyph fallback. */
+    const uint32_t sc_chars[] = {{ 0x5934, 0x5f00, 0x8f7d, 0x56fe, 0x9274, 0x6218, 0x7efc, 0x961f, 0x7ed8 }};
+    if ({1 if noto_sc_exists else 0}) {{
+        const char *noto = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
+        assert(setenv("XSYSTEM4_FONT_GOTHIC", XSYS4_DATA_DIR "/../xsystem35/fonts/MTLc3m.ttf", 1) == 0);
+        assert(setenv("XSYSTEM4_FONT_MINCHO", noto, 1) == 0);
+        assert(setenv("XSYSTEM4_FONT_GOTHIC_SC", noto, 1) == 0);
+        assert(setenv("XSYSTEM4_FONT_MINCHO_SC", noto, 1) == 0);
+        assert(setenv("XSYSTEM4_FONT_FALLBACK", noto, 1) == 0);
+        sys4_reset_mai_word_table();
+        sys4_set_text_gbk(true);
+        struct font_ft *noto_sc = (struct font_ft *)load_font(FONT_GOTHIC);
+        assert(noto_sc && noto_sc->font && noto_sc->font->family_name);
+        assert(strstr(noto_sc->font->family_name, " SC") != NULL);
+        assert(strstr(noto_sc->font->family_name, "Mono") != NULL);
+        assert(!noto_sc->fallback); /* Same path as env_fallback: must not duplicate TTC face */
+        for (size_t i = 0; i < sizeof(sc_chars) / sizeof(*sc_chars); i++) {{
+            assert(FT_Get_Char_Index(noto_sc->font, sc_chars[i]) != 0);
+            assert(ft_font_for_char(noto_sc, sc_chars[i]) == noto_sc);
+        }}
+        sys4_set_text_gbk(false);
+        struct font_ft *noto_jp = (struct font_ft *)load_font(FONT_GOTHIC);
+        assert(noto_jp && noto_jp->fallback && noto_jp->fallback->font && noto_jp->fallback->font->family_name);
+        assert(strstr(noto_jp->fallback->font->family_name, " JP") != NULL);
+        assert(strstr(noto_jp->fallback->font->family_name, "Mono") != NULL);
+        for (size_t i = 0; i < sizeof(sc_chars) / sizeof(*sc_chars); i++) {{
+            assert(FT_Get_Char_Index(noto_jp->font, sc_chars[i]) == 0);
+            assert(ft_font_for_char(noto_jp, sc_chars[i]) == noto_jp->fallback);
+        }}
+    }}
+    /* Legacy HanaMinA fallback path must also continue working seamlessly */
+    assert(setenv("XSYSTEM4_FONT_GOTHIC", XSYS4_DATA_DIR "/../xsystem35/fonts/MTLc3m.ttf", 1) == 0);
+    assert(setenv("XSYSTEM4_FONT_MINCHO", XSYS4_DATA_DIR "/fonts/HanaMinA.ttf", 1) == 0);
+    assert(setenv("XSYSTEM4_FONT_GOTHIC_SC", XSYS4_DATA_DIR "/fonts/HanaMinA.ttf", 1) == 0);
+    assert(setenv("XSYSTEM4_FONT_MINCHO_SC", XSYS4_DATA_DIR "/fonts/HanaMinA.ttf", 1) == 0);
+    assert(setenv("XSYSTEM4_FONT_FALLBACK", XSYS4_DATA_DIR "/fonts/HanaMinA.ttf", 1) == 0);
+    sys4_reset_mai_word_table();
+    sys4_set_text_gbk(true);
+    struct font_ft *wasm_sc = (struct font_ft *)load_font(FONT_GOTHIC);
+    assert(wasm_sc && strcmp(FT_Get_Postscript_Name(wasm_sc->font), "HanaMinA") == 0);
+    assert(!wasm_sc->fallback); /* Same path as env_fallback: must not duplicate 22 MiB HanaMinA face */
+    for (size_t i = 0; i < sizeof(sc_chars) / sizeof(*sc_chars); i++) {{
+        assert(FT_Get_Char_Index(wasm_sc->font, sc_chars[i]) != 0);
+        assert(ft_font_for_char(wasm_sc, sc_chars[i]) == wasm_sc);
+    }}
+    sys4_set_text_gbk(false);
+    struct font_ft *wasm_jp = (struct font_ft *)load_font(FONT_GOTHIC);
+    assert(wasm_jp && wasm_jp->fallback);
+    assert(strcmp(FT_Get_Postscript_Name(wasm_jp->fallback->font), "HanaMinA") == 0);
+    for (size_t i = 0; i < sizeof(sc_chars) / sizeof(*sc_chars); i++) {{
+        assert(FT_Get_Char_Index(wasm_jp->font, sc_chars[i]) == 0);
+        assert(ft_font_for_char(wasm_jp, sc_chars[i]) == wasm_jp->fallback);
+    }}
+    /* Even with explicit --font-gothic CLI override, XSYSTEM4_FONT_FALLBACK still attaches */
+    config.font_paths[FONT_GOTHIC] = XSYS4_DATA_DIR "/../xsystem35/fonts/MTLc3m.ttf";
+    struct font_ft *wasm_cli = (struct font_ft *)load_font(FONT_GOTHIC);
+    assert(wasm_cli && wasm_cli->fallback);
+    assert(ft_font_for_char(wasm_cli, 0x5934) == wasm_cli->fallback);
 #else
     assert(!ft_font_load(spec));
     struct font_ft *before = (struct font_ft *)font_ttf[FONT_GOTHIC];
@@ -2288,13 +2438,13 @@ int main(void)
     return 0;
 }}
 """
-        for ios in (False, True):
-            with self.subTest(ios=ios):
+        for platform_flag in ("", "-DTEST_IOS_FONT_DEFAULTS", "-DTEST_WINDOWS_FONT_FALLBACK", "-DTEST_EMSCRIPTEN_FONT_FALLBACK"):
+            with self.subTest(platform_flag=platform_flag):
                 out = compile_and_run(
                     harness,
                     LIBSYS4_CORE,
                     [*ft_cflags, f'-DXSYS4_DATA_DIR="{ROOT}"',
-                     *(["-DTEST_IOS_FONT_DEFAULTS"] if ios else []), *ft_libs, "-lz", "-lm"],
+                     *([platform_flag] if platform_flag else []), *ft_libs, "-lz", "-lm"],
                 )
                 self.assertEqual(out.strip(), "OK")
 
@@ -3207,6 +3357,8 @@ int main(void) {{
                 "void parts_flat_layer_state_free",
                 "int parts_flat_find_library",
                 "static int flat_compute_max_frame",
+                "static void flat_preset_script_keys_before",
+                "static void flat_apply_disabled_layers",
                 "static void flat_process_layer_scripts",
                 "static bool flat_advance_layer",
                 "static bool flat_advance_children",
@@ -3246,6 +3398,7 @@ static int motion_update_calls = 0;
 static int motion_fini_calls = 0;
 static int global_pos_resets = 0;
 
+static void parts_motion_register_hooks(void) {{}}
 static void parts_init_all_motion(void) {{ motion_init_calls++; }}
 static void parts_update_all_motion(void) {{ motion_update_calls++; }}
 static void parts_fini_all_motion(void) {{ motion_fini_calls++; }}
@@ -3476,6 +3629,8 @@ void model_free(struct model *m) { (void)m; }
 void model_reset_gl(struct model *m, struct archive *aar, enum RE_plugin_version v) {
     (void)m; (void)aar; (void)v;
 }
+struct mot *model_get_motion(struct model *m, struct archive *a, enum RE_plugin_version v, const char *n) { return NULL; }
+struct archive_data *RE_archive_find_txtex(struct archive *a, const char *p) { return NULL; }
 struct model *model_load(struct archive *aar, const char *path, enum RE_plugin_version v) {
     (void)aar; (void)path; (void)v; return NULL;
 }
@@ -3541,13 +3696,17 @@ int main(int argc, char **argv) {
     inst.pos[2] = 183.380f;
     inst.local_transform_needs_update = true;
 
-    // 1. Mixed .txtex.ex: hidden billboard + kind 2 sub-emitter + kind 6 group must be skipped;
-    //    only visible billboard and polygon emitters remain, and camera override stays inactive.
+    // 1. Mixed .txtex.ex: hidden billboard + kind 2 sub-emitter + kind 6 folder are kept with
+    //    their proper types/hidden flags (for goal lookup & sub-emitters), NEVER mapped to
+    //    S3DE_OBJ_CAMERA, so camera override stays inactive.
     struct s3de *mixed = s3de_load(&dummy_archive, "ParticleEffect\\mixed");
     assert(mixed != NULL);
-    assert(mixed->nr_objects == 2);
-    assert(mixed->objects[0].type == S3DE_OBJ_BILLBOARD);
-    assert(mixed->objects[1].type == S3DE_OBJ_POLYGON);
+    assert(mixed->nr_objects == 5);
+    assert(mixed->objects[0].type == S3DE_OBJ_BILLBOARD && mixed->objects[0].hidden);
+    assert(mixed->objects[1].type == S3DE_OBJ_SUB_EMITTER && !mixed->objects[1].hidden);
+    assert(mixed->objects[2].type == S3DE_OBJ_FOLDER && !mixed->objects[2].hidden);
+    assert(mixed->objects[3].type == S3DE_OBJ_BILLBOARD && !mixed->objects[3].hidden);
+    assert(mixed->objects[4].type == S3DE_OBJ_POLYGON && !mixed->objects[4].hidden);
 
     struct s3de_effect *mixed_eff = s3de_effect_create(mixed, &dummy_archive);
     assert(mixed_eff != NULL);
@@ -3558,15 +3717,15 @@ int main(int argc, char **argv) {
     s3de_effect_free(mixed_eff);
     s3de_free(mixed);
 
-    // 2. All-hidden/unsupported .txtex.ex: nr_objects == 0, NULL-safe create/update/free, no hijack.
+    // 2. All-hidden/ref .txtex.ex: no S3DE_OBJ_CAMERA objects, safe create/update/free, no hijack.
     struct s3de *hidden = s3de_load(&dummy_archive, "ParticleEffect\\all_hidden");
     assert(hidden != NULL);
-    assert(hidden->nr_objects == 0);
-    assert(hidden->objects == NULL);
+    assert(hidden->nr_objects == 2);
+    assert(hidden->objects[0].type == S3DE_OBJ_BILLBOARD && hidden->objects[0].hidden);
+    assert(hidden->objects[1].type == S3DE_OBJ_SUB_EMITTER && !hidden->objects[1].hidden);
 
     struct s3de_effect *hidden_eff = s3de_effect_create(hidden, &dummy_archive);
     assert(hidden_eff != NULL);
-    assert(hidden_eff->objects == NULL);
     inst.s3de_effect = hidden_eff;
     plugin.camera.override_active = false;
     s3de_effect_update(&inst);

@@ -96,8 +96,10 @@ static int s_applied_scrollbar_scale_pct = 100;
 static int g_pending_lock_streamer_mode = -1;
 
 static int stub_parts_font = 100;
+static int stub_gfx_font = 100;
 static int stub_parts_sb = 100;
 static void parts_set_modifier_font_scale(int pct) { stub_parts_font = pct; }
+static void gfx_set_modifier_font_scale(int pct) { stub_gfx_font = pct; }
 static void parts_set_modifier_scrollbar_scale(int pct) { stub_parts_sb = pct; }
 
 static bool file_exists(const char *path)
@@ -106,8 +108,11 @@ static bool file_exists(const char *path)
 	return path && stat(path, &st) == 0;
 }
 
+static int g_file_read_calls = 0;
+
 static char *file_read(const char *path, size_t *len_out)
 {
+	g_file_read_calls++;
 	FILE *fp = fopen(path, "rb");
 	if (!fp) return NULL;
 	fseek(fp, 0, SEEK_END);
@@ -137,6 +142,7 @@ static bool write_config_atomic_unique(const char *path, const char *data, size_
 
 static void reset_state(const char *cfg_path, const char *game_key)
 {
+	g_initial_cfg_checked = false;
 	free(g_modifier_config_path);
 	g_modifier_config_path = cfg_path ? strdup(cfg_path) : NULL;
 	free(g_ui_scale_game_key);
@@ -165,6 +171,7 @@ static void reset_state(const char *cfg_path, const char *game_key)
 	s_applied_font_scale_pct = 100;
 	s_applied_scrollbar_scale_pct = 100;
 	stub_parts_font = 100;
+	stub_gfx_font = 100;
 	stub_parts_sb = 100;
 }
 
@@ -195,25 +202,25 @@ int main(int argc, char **argv)
 	/* 2. Rance10 loads its own per-game scales. */
 	reset_state(cfg_path, "Rance10");
 	maybe_load_initial_modifier_config();
-	assert(g_font_scale_pct == 135 && stub_parts_font == 135);
+	assert(g_font_scale_pct == 135 && stub_parts_font == 135 && stub_gfx_font == 135);
 	assert(g_scrollbar_scale_pct == 210 && stub_parts_sb == 210);
 
 	/* 3. DohnaDohna loads its own font scale and default 100 scrollbar (NOT legacy 260!). */
 	reset_state(cfg_path, "DohnaDohna");
 	maybe_load_initial_modifier_config();
-	assert(g_font_scale_pct == 85 && stub_parts_font == 85);
+	assert(g_font_scale_pct == 85 && stub_parts_font == 85 && stub_gfx_font == 85);
 	assert(g_scrollbar_scale_pct == 100 && stub_parts_sb == 100);
 
 	/* 4. Unconfigured Evenicle gets 100/100 (legacy global keys must NOT leak!). */
 	reset_state(cfg_path, "Evenicle");
 	maybe_load_initial_modifier_config();
-	assert(g_font_scale_pct == 100 && stub_parts_font == 100);
+	assert(g_font_scale_pct == 100 && stub_parts_font == 100 && stub_gfx_font == 100);
 	assert(g_scrollbar_scale_pct == 100 && stub_parts_sb == 100);
 
 	/* 5. NULL game key gets 100/100 (legacy global keys must NOT leak!). */
 	reset_state(cfg_path, NULL);
 	maybe_load_initial_modifier_config();
-	assert(g_font_scale_pct == 100 && stub_parts_font == 100);
+	assert(g_font_scale_pct == 100 && stub_parts_font == 100 && stub_gfx_font == 100);
 	assert(g_scrollbar_scale_pct == 100 && stub_parts_sb == 100);
 
 	/* 6. Persisting Rance10 scale updates only Rance10, keeps DohnaDohna, strips legacy global keys. */
@@ -254,6 +261,34 @@ int main(int argc, char **argv)
 	assert(cjson_get_per_game_scale(root, "game_font_scale_pct", "DohnaDohna", 100, clamp_font_scale_pct) == 85);
 	cJSON_Delete(root);
 
+	/* 8b. XSYS4_FONT_SCALE env overrides game_font_scale_pct on cold start while preserving scrollbar. */
+	reset_state(cfg_path, "DohnaDohna");
+	g_has_ui_scale_init = true;
+	g_font_scale_pct = 85;
+	g_scrollbar_scale_pct = 165;
+	persist_modifier_config_from_native(0);
+	reset_state(cfg_path, "DohnaDohna");
+	assert(setenv("XSYS4_FONT_SCALE", "140", 1) == 0);
+	maybe_load_initial_modifier_config();
+	assert(g_font_scale_pct == 140 && stub_parts_font == 140 && stub_gfx_font == 140);
+	assert(g_scrollbar_scale_pct == 165 && stub_parts_sb == 165);
+	/* Garbage XSYS4_FONT_SCALE is ignored rather than clamping atoi()==0 to 75. */
+	reset_state(cfg_path, "DohnaDohna");
+	assert(setenv("XSYS4_FONT_SCALE", "notanumber", 1) == 0);
+	maybe_load_initial_modifier_config();
+	assert(g_font_scale_pct == 85 && stub_parts_font == 85);
+	assert(g_scrollbar_scale_pct == 165 && stub_parts_sb == 165);
+	unsetenv("XSYS4_FONT_SCALE");
+
+	/* 9. Corrupt JSON marks g_initial_cfg_checked = true so frame ticks never re-read disk at 60-144 Hz. */
+	assert(write_config_atomic_unique(cfg_path, "{corrupt json", 13, 99));
+	reset_state(cfg_path, "Rance10");
+	g_file_read_calls = 0;
+	for (int i = 0; i < 10; i++)
+		maybe_load_initial_modifier_config();
+	assert(g_initial_cfg_checked == true);
+	assert(g_file_read_calls == 1);
+
 	puts("ok");
 	return 0;
 }
@@ -261,8 +296,68 @@ int main(int argc, char **argv)
 
 
 class PerGameUiScaleNativeTest(unittest.TestCase):
+    def test_windows_launch_scale_takes_priority_over_saved_runtime_display(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            src = tmp / "test_runtime_display.c"
+            exe = tmp / "test_runtime_display"
+            (tmp / ".alicehub-display.json").write_text(
+                '{"version":1,"font":150,"scrollbar":250}', encoding="utf-8")
+            harness = r"""
+#define _POSIX_C_SOURCE 200809L
+#define ALICEHUB_WINDOWS
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cJSON.h"
+static char display_path[1024];
+static int font_scale, scrollbar_scale;
+static void modifier_api_set_ui_scale(int font, int scrollbar)
+{
+    font_scale = font;
+    scrollbar_scale = scrollbar;
+}
+@LOAD@
+int main(int argc, char **argv)
+{
+    assert(argc == 2);
+    unsetenv("XSYS4_LAUNCHER_UI_SCALE");
+    unsetenv("XSYS4_FONT_SCALE");
+    switch_menu4_load_display(argv[1]);
+    assert(font_scale == 150 && scrollbar_scale == 250);
+    /* XSYS4_FONT_SCALE (e.g. from Switch/Vita Hub Game Details) overrides saved font while keeping scrollbar */
+    assert(setenv("XSYS4_FONT_SCALE", "130", 1) == 0);
+    font_scale = scrollbar_scale = 0;
+    switch_menu4_load_display(argv[1]);
+    assert(font_scale == 130 && scrollbar_scale == 250);
+    /* When .alicehub-display.json does not exist, XSYS4_FONT_SCALE still applies */
+    char empty_dir[512];
+    snprintf(empty_dir, sizeof(empty_dir), "%s/empty", argv[1]);
+    assert(setenv("XSYS4_FONT_SCALE", "135", 1) == 0);
+    font_scale = scrollbar_scale = 0;
+    switch_menu4_load_display(empty_dir);
+    assert(font_scale == 135 && scrollbar_scale == 100);
+    unsetenv("XSYS4_FONT_SCALE");
+    assert(setenv("XSYS4_LAUNCHER_UI_SCALE", "1", 1) == 0);
+    font_scale = scrollbar_scale = 0;
+    switch_menu4_load_display(argv[1]);
+    assert(font_scale == 0 && scrollbar_scale == 0);
+    assert(display_path[0] != '\0');
+    return 0;
+}
+"""
+            function = extract_function("../cmake/switch/hub/runtime_menu_system4.c", "switch_menu4_load_display")
+            src.write_text(harness.replace("@LOAD@", function), encoding="utf-8")
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            f"-I{ROOT / 'include'}", str(src), str(ROOT / "src" / "cJSON.c"), "-o", str(exe)],
+                           check=True)
+            subprocess.run([str(exe), str(tmp)], check=True)
+
     def test_per_game_ui_scale_load_and_persist(self):
         funcs = "\n\n".join([
+            "static bool g_initial_cfg_checked;",
             extract_function(MODIFIER, "clamp_font_scale_pct"),
             extract_function(MODIFIER, "clamp_scrollbar_scale_pct"),
             extract_function(MODIFIER, "cjson_get_per_game_scale"),

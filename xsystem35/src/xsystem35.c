@@ -22,12 +22,16 @@
 /* $Id: xsystem35.c,v 1.77 2003/11/16 15:29:52 chikama Exp $ */
 
 #include "config.h"
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX)
+#include "xsystem35_main.h"
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(ALICEHUB_OHOS) || defined(__EMSCRIPTEN__)
 #include "escalayer_modifier.h"
 #endif
-#ifdef ALICEHUB_IOS
-#include "xsystem35_main.h"
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 #include <setjmp.h>
+#endif
+#ifdef ALICEHUB_OHOS
+#include <getopt.h>
+#include <pthread.h>
 #endif
 
 #include <stdio.h>
@@ -73,6 +77,7 @@
 #include "hacks.h"
 #include "savedata.h"
 #include "scenario.h"
+#include "scheduler.h"
 #include "variable.h"
 #include "ald_manager.h"
 #include "gameresource.h"
@@ -121,17 +126,28 @@ static bool integer_scaling = false;
 /* fullscreen on from command line */
 static bool fs_on;
 
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 static _Thread_local jmp_buf *exit_target;
 static int exit_code;
 static bool music_started;
 static bool graphics_started;
+#ifdef HAVE_SIGACTION
+static volatile sig_atomic_t quit_requested = 0;
+#endif
 
 void xsystem35_ios_exit(int code) {
 	if (exit_target) {
 		exit_code = code;
 		longjmp(*exit_target, 1);
 	}
+#ifdef ALICEHUB_OHOS
+	/* Never fall through to process-wide exit() from a worker thread;
+	 * request quit for the engine loop and exit only this thread. */
+#ifdef HAVE_SIGACTION
+	quit_requested = 1;
+#endif
+	pthread_exit(NULL);
+#endif
 }
 
 void sl_fini(void);
@@ -141,6 +157,10 @@ void cg_fini(void);
 void freeGameResource(GameResource *gr);
 void s39ain_fini(S39AIN *ain);
 void profile_fini(void);
+#ifdef ALICEHUB_OHOS
+void xsystem35_clear_last_error(void);
+bool xsystem35_has_last_error(void);
+#endif
 #endif
 
 static void sys35_usage(bool verbose) {
@@ -193,7 +213,7 @@ static void sys35_usage(bool verbose) {
 	puts(" -version                : show version");
 	puts(" -h                      : show this message");
 	puts(" --help                  : show this message");
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	sys_exit(1);
 #else
 	exit(1);
@@ -209,7 +229,7 @@ static void sys35_init() {
 
 	v_init();
 	
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	graphics_started = true;
 #endif
 	ags_init(render_driver);
@@ -236,7 +256,19 @@ void sys35_remove(void) {
 	cmdf_reset();
 }
 
+#ifdef __EMSCRIPTEN__
+static bool em_ctrl_skip_forced = false;
+static unsigned em_ctrl_skip_saved_flags = 0;
+#endif
+
 static void sys_reset(void) {
+#ifdef __EMSCRIPTEN__
+	if (em_ctrl_skip_forced) {
+		msgskip_activate(false);
+		msgskip_setFlags(em_ctrl_skip_saved_flags, MSGSKIP_SKIP_UNSEEN);
+		em_ctrl_skip_forced = false;
+	}
+#endif
 	alicehub_bridge_reset();
 	event_reset_input_state();
 	input_reset();
@@ -362,7 +394,7 @@ static void sys35_ParseOption(int *argc, char **argv) {
 			}
 		} else if (0 == strcmp(argv[i], "-version")) {
 			puts(VERSION);
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 			sys_exit(0);
 #else
 			exit(0);
@@ -520,12 +552,15 @@ static void check_profile() {
 }
 
 #ifdef HAVE_SIGACTION
+#if !defined(ALICEHUB_IOS) && !defined(ALICEHUB_OHOS)
 static volatile sig_atomic_t quit_requested = 0;
+#endif
 
 bool sys_is_quit_requested(void) {
 	return quit_requested != 0;
 }
 
+#ifndef ALICEHUB_OHOS
 static void signal_handler(int sig_num) {
 	(void)sig_num;
 	quit_requested = 1;
@@ -538,8 +573,13 @@ static void signal_handler_segv(int sig_num) {
 	sys_write_crash_log(msg);
 	_exit(1);
 }
+#endif
 
 void sys_set_signalhandler(int SIG, void (*handler)(int)) {
+#ifdef ALICEHUB_OHOS
+	(void)SIG;
+	(void)handler;
+#else
 	struct sigaction act;
 	sigset_t smask;
 	
@@ -551,8 +591,10 @@ void sys_set_signalhandler(int SIG, void (*handler)(int)) {
 	act.sa_flags = 0;
 	
 	sigaction(SIG, &act, NULL);
+#endif
 }
 
+#ifndef ALICEHUB_OHOS
 static void init_signalhandler(void) {
 	quit_requested = 0;
 	sys_set_signalhandler(SIGINT, signal_handler);
@@ -560,6 +602,7 @@ static void init_signalhandler(void) {
 	sys_set_signalhandler(SIGPIPE, SIG_IGN);
 	sys_set_signalhandler(SIGSEGV, signal_handler_segv);
 }
+#endif
 #else
 bool sys_is_quit_requested(void) {
 	return false;
@@ -827,9 +870,9 @@ static void sys35_android_init_dev_logging(int argc, char **argv) {
 #endif
 #endif
 
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 static int run_xsystem35(int argc, char **argv) {
-#elif defined(__SWITCH__)
+#elif defined(__SWITCH__) || defined(ALICEHUB_VITA)
 int alicehub_switch_engine_main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
@@ -847,6 +890,9 @@ int main(int argc, char **argv) {
 #endif
 #ifdef HAVE_SIGACTION
 	sys_set_signalhandler(SIGINT, SIG_IGN);
+#endif
+#ifdef __EMSCRIPTEN__
+	escalayer_modifier_reset(true);
 #endif
 #ifdef ALICEHUB_LINUX
 	{
@@ -883,7 +929,7 @@ int main(int argc, char **argv) {
 
 #ifdef __SWITCH__
 	switch_resolve_fonts();
-#elif defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX)
+#elif defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
 	const char *gothic = getenv("XSYSTEM35_FONT_GOTHIC");
 	const char *mincho = getenv("XSYSTEM35_FONT_MINCHO");
 	if (gothic && *gothic) fontname_tt[FONT_GOTHIC] = gothic;
@@ -911,12 +957,15 @@ int main(int argc, char **argv) {
 #endif
 	registerGameFiles();
 	
-#ifdef HAVE_SIGACTION
+#if defined(HAVE_SIGACTION) && !defined(ALICEHUB_OHOS)
 	init_signalhandler();
 #endif
 
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	music_started = true;
+#endif
+#ifdef ALICEHUB_OHOS
+	SDL_SetMainReady();
 #endif
 	mus_init(audio_buffer_size);
 
@@ -930,6 +979,38 @@ int main(int argc, char **argv) {
 #else
 	builtin_nls_init();
 #endif
+
+	{
+		const char *fs_env = getenv("ALICEHUB_FULLSCREEN");
+		if (fs_env && (!strcmp(fs_env, "1") || !strcmp(fs_env, "true") || !strcmp(fs_env, "on")))
+			fs_on = true;
+		const char *spd_env = getenv("ALICEHUB_GAME_SPEED");
+		if (spd_env && spd_env[0])
+			sys_set_game_speed_percent(atoi(spd_env));
+		font_set_user_scale(FONT_USER_SCALE_DEFAULT);
+		const char *font_scale_env = getenv("XSYS35_FONT_SCALE");
+		if (!font_scale_env || !font_scale_env[0])
+			font_scale_env = getenv("XSYS4_FONT_SCALE");
+		if (font_scale_env && font_scale_env[0])
+			font_set_user_scale(atoi(font_scale_env));
+		font_set_user_letter_spacing(FONT_USER_LETTER_SPACING_DEFAULT);
+		const char *letter_sp_env = getenv("XSYS35_LETTER_SPACING");
+		if (letter_sp_env && letter_sp_env[0])
+			font_set_user_letter_spacing(atoi(letter_sp_env));
+		font_set_user_line_spacing(FONT_USER_LINE_SPACING_DEFAULT);
+		const char *line_sp_env = getenv("XSYS35_LINE_SPACING");
+		if (line_sp_env && line_sp_env[0])
+			font_set_user_line_spacing(atoi(line_sp_env));
+		font_set_overflow_guard_enabled(true);
+		const char *og_env = getenv("XSYS35_OVERFLOW_GUARD");
+		if (og_env && og_env[0])
+			font_set_overflow_guard_enabled(atoi(og_env) != 0);
+#if defined(ALICEHUB_MACOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
+		const char *gp_env = getenv("ALICEHUB_GAMEPAD_JSON");
+		if (gp_env && gp_env[0])
+			xsystem35_set_gamepad_config_json(gp_env);
+#endif
+	}
 
 	sys35_init();
 	if (integer_scaling)
@@ -957,24 +1038,128 @@ int main(int argc, char **argv) {
 		sys_reset();
 	}
 
-#ifndef ALICEHUB_IOS
+#if !defined(ALICEHUB_IOS) && !defined(ALICEHUB_OHOS)
 	sys35_remove();
 #endif
 	
 	return 0;
 }
 
-#ifdef ALICEHUB_IOS
+EMSCRIPTEN_KEEPALIVE
+void xsystem35_set_game_speed(int speed_pct) {
+	sys_set_game_speed_percent(speed_pct);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int xsystem35_get_game_speed(void) {
+	return sys_get_game_speed_percent();
+}
+
+EMSCRIPTEN_KEEPALIVE
+void xsystem35_set_ctrl_skip(bool enabled) {
+#ifdef __EMSCRIPTEN__
+	if (enabled) {
+		if (!em_ctrl_skip_forced) {
+			em_ctrl_skip_saved_flags = msgskip_getFlags();
+			em_ctrl_skip_forced = true;
+		}
+		msgskip_setFlags(MSGSKIP_SKIP_UNSEEN, MSGSKIP_SKIP_UNSEEN);
+		msgskip_enableMenu(true);
+		msgskip_activate(true);
+	} else {
+		msgskip_activate(false);
+		if (em_ctrl_skip_forced) {
+			msgskip_setFlags(em_ctrl_skip_saved_flags, MSGSKIP_SKIP_UNSEEN);
+			em_ctrl_skip_forced = false;
+		}
+	}
+#elif defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(ALICEHUB_OHOS)
+	alicehub_bridge_set_ctrl_skip(enabled);
+#else
+	msgskip_activate(enabled);
+#endif
+}
+
+EMSCRIPTEN_KEEPALIVE
+bool xsystem35_get_ctrl_skip(void) {
+#if !defined(__EMSCRIPTEN__) && (defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(ALICEHUB_OHOS))
+	return alicehub_bridge_get_ctrl_skip();
+#else
+	return msgskip_isActivated();
+#endif
+}
+
+EMSCRIPTEN_KEEPALIVE
+void xsystem35_set_font_scale(int font_pct) {
+	font_set_user_scale(font_pct);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int xsystem35_get_font_scale(void) {
+	return font_get_user_scale();
+}
+
+EMSCRIPTEN_KEEPALIVE
+void xsystem35_set_letter_spacing(int pct) {
+	font_set_user_letter_spacing(pct);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int xsystem35_get_letter_spacing(void) {
+	return font_get_user_letter_spacing();
+}
+
+EMSCRIPTEN_KEEPALIVE
+void xsystem35_set_line_spacing(int pct) {
+	font_set_user_line_spacing(pct);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int xsystem35_get_line_spacing(void) {
+	return font_get_user_line_spacing();
+}
+
+EMSCRIPTEN_KEEPALIVE
+void xsystem35_set_overflow_guard(bool enabled) {
+	font_set_overflow_guard_enabled(enabled);
+}
+
+EMSCRIPTEN_KEEPALIVE
+bool xsystem35_get_overflow_guard(void) {
+	return font_overflow_guard_enabled();
+}
+
+void xsystem35_reload_upscaler(void) {
+	gfx_requestUpscalerReload();
+}
+
+void xsystem35_set_upscaler_config(const struct xsystem35_upscaler_config *cfg) {
+	gfx_setUpscalerConfig(cfg);
+}
+
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
+#ifdef ALICEHUB_OHOS
+__attribute__((visibility("default")))
+#endif
 int xsystem35_main(int argc, char **argv) {
 #ifdef HAVE_SIGACTION
 	quit_requested = 0;
 #endif
+#ifdef ALICEHUB_OHOS
+	optind = 0;
+	xsystem35_clear_last_error();
+#endif
+	sys_clock_reset_origin();
 	escalayer_modifier_reset(true);
 	jmp_buf target;
 	exit_target = &target;
 	if (setjmp(target) == 0)
 		exit_code = run_xsystem35(argc, argv);
 	exit_target = NULL;
+#ifdef ALICEHUB_OHOS
+	if (exit_code == 0 && xsystem35_has_last_error())
+		exit_code = 1;
+#endif
 
 	msgskip_fini();
 	s39ain_fini(&nact->ain);
@@ -986,12 +1171,12 @@ int xsystem35_main(int argc, char **argv) {
 	audio_meta_fini();
 	if (graphics_started) {
 		ags_remove();
-		font_fini();
 		cg_fini();
 		graphics_started = false;
 	} else {
 		SDL_Quit();
 	}
+	font_fini();
 	sl_fini();
 	v_set_names(0, NULL);
 	v_reset();
@@ -1001,6 +1186,7 @@ int xsystem35_main(int argc, char **argv) {
 	cmd2F_reset();
 	input_reset();
 	event_reset_input_state();
+	scheduler_on_event(SCHEDULER_EVENT_SLEEP);
 	sys_clock_reset();
 	freeGameResource(&nact->files);
 	ald_fini();

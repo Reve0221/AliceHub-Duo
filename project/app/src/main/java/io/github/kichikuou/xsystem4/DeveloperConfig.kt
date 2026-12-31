@@ -14,6 +14,7 @@ import java.util.Locale
  */
 object DeveloperConfig {
     private const val CONFIG_FILE_NAME = "developer_settings.json"
+    const val SHADER_CACHE_DIR_NAME = "gles_shader_cache"
 
     const val VSYNC_AUTO = "auto"
     const val VSYNC_ON = "on"
@@ -35,6 +36,8 @@ object DeveloperConfig {
     const val MIN_SYS35_DEBUG_LEVEL = 0
     const val MAX_SYS35_DEBUG_LEVEL = 5
 
+    const val DEFAULT_TARGET_FPS = 60
+    val TARGET_FPS_OPTIONS = listOf(30, DEFAULT_TARGET_FPS, 90, 120, 144)
     val VSYNC_OPTIONS = listOf(VSYNC_AUTO, VSYNC_ON, VSYNC_OFF)
     val AUDIO_DRIVER_OPTIONS = listOf(AUDIO_AUTO, AUDIO_AAUDIO, AUDIO_OPENSLES, AUDIO_ANDROID, AUDIO_DUMMY)
     val SYS35_RENDERER_OPTIONS = listOf(RENDERER_AUTO, RENDERER_OPENGLES2, RENDERER_SOFTWARE)
@@ -54,8 +57,38 @@ object DeveloperConfig {
         val audioDriverOverride: String = AUDIO_AUTO,
         val sys35RendererOverride: String = RENDERER_AUTO,
         val sys4SaveFormatOverride: String = SAVE_FORMAT_RSM,
-        val extraEngineArgs: String = ""
+        val extraEngineArgs: String = "",
+        val targetFps: Int = DEFAULT_TARGET_FPS,
+        val glesShaderCacheEnabled: Boolean = true,
+        /** Keep the display awake while a game is running (ordinary user setting). */
+        val keepScreenOn: Boolean = true,
     ) {
+        /** Environment variables applied on the SDL thread before gameplay and the System 4 benchmark. */
+        @JvmOverloads
+        fun toRenderEnvMap(shaderCacheDir: File? = null): Map<String, String> {
+            val env = LinkedHashMap<String, String>()
+            env["ALICEHUB_TARGET_FPS"] = targetFps.toString()
+            if (vsyncOverride != VSYNC_AUTO) env["ALICEHUB_FORCE_VSYNC"] = vsyncOverride
+            if (forceRgbaFbo) env["ALICEHUB_FORCE_RGBA_FBO"] = "1"
+            if (glesDebugEnabled) env["ALICEHUB_GLES_DEBUG"] = "1"
+            env["ALICEHUB_SHADER_CACHE"] = if (glesShaderCacheEnabled) "1" else "0"
+            if (glesShaderCacheEnabled && shaderCacheDir != null) {
+                env["ALICEHUB_SHADER_CACHE_DIR"] = shaderCacheDir.absolutePath
+            }
+            env["SDL_VIDEO_ALLOW_SCREENSAVER"] = if (keepScreenOn) "0" else "1"
+            return env
+        }
+
+        /** Applied on the SDL thread before both gameplay and the System 4 benchmark. */
+        internal fun applyRenderSettings(
+            setEnv: (String, String) -> Unit,
+            shaderCacheDir: File? = null,
+        ) {
+            for ((key, value) in toRenderEnvMap(shaderCacheDir)) {
+                setEnv(key, value)
+            }
+        }
+
         /**
          * Unified engine log level exposed via `ALICEHUB_ENGINE_LOG_LEVEL` to System 1-3 & System 4:
          * 0 = engine default, 1 = Error only, 2 = Warning+, 3 = Info+, 4 = Debug+, 5 = Verbose.
@@ -79,7 +112,7 @@ object DeveloperConfig {
             else -> 5
         }
 
-        fun hasAnyNonDefaultOption(): Boolean = this != Config()
+        fun hasAnyNonDefaultOption(): Boolean = this != Config(targetFps = targetFps, keepScreenOn = keepScreenOn)
 
         fun activeOverrideTags(): List<String> {
             val tags = ArrayList<String>()
@@ -92,6 +125,7 @@ object DeveloperConfig {
             if (showPerfHud) tags.add("PERF_HUD")
             if (showTouchDebug) tags.add("TOUCH_DEBUG")
             if (forceRgbaFbo) tags.add("FORCE_RGBA_FBO")
+            if (!glesShaderCacheEnabled) tags.add("NO_SHADER_CACHE")
             if (vsyncOverride != VSYNC_AUTO) tags.add("VSYNC=$vsyncOverride")
             if (audioDriverOverride != AUDIO_AUTO) tags.add("AUDIO=$audioDriverOverride")
             if (sys35RendererOverride != RENDERER_AUTO) tags.add("2D_RENDERER=$sys35RendererOverride")
@@ -102,6 +136,44 @@ object DeveloperConfig {
     }
 
     private val fileLock = Any()
+
+    data class ShaderCacheStats(
+        val dir: File,
+        val fileCount: Int,
+        val totalBytes: Long,
+    )
+
+    fun shaderCacheDir(context: Context): File =
+        File((context.applicationContext ?: context).cacheDir, SHADER_CACHE_DIR_NAME)
+
+    fun shaderCacheStats(context: Context): ShaderCacheStats {
+        val dir = shaderCacheDir(context)
+        val files = dir.listFiles() ?: return ShaderCacheStats(dir, 0, 0L)
+        var count = 0
+        var bytes = 0L
+        for (f in files) {
+            if (f.isFile && f.name.endsWith(".bin")) {
+                count++
+                bytes += f.length()
+            }
+        }
+        return ShaderCacheStats(dir, count, bytes)
+    }
+
+    fun clearShaderCache(context: Context): Int {
+        val dir = shaderCacheDir(context)
+        val files = dir.listFiles() ?: return 0
+        var deleted = 0
+        for (f in files) {
+            if (!f.isFile) continue
+            val name = f.name
+            val isBinary = name.endsWith(".bin")
+            if (isBinary || name == "driver.sig" || name.contains(".tmp.")) {
+                if (f.delete() && isBinary) deleted++
+            }
+        }
+        return deleted
+    }
 
     private fun configFile(context: Context): File =
         File((context.applicationContext ?: context).filesDir, CONFIG_FILE_NAME)
@@ -202,6 +274,7 @@ object DeveloperConfig {
 
     fun save(context: Context, config: Config): Config = synchronized(fileLock) {
         val normalized = config.copy(
+            targetFps = config.targetFps.takeIf { it in TARGET_FPS_OPTIONS } ?: DEFAULT_TARGET_FPS,
             xsystem35DebugLevel = config.xsystem35DebugLevel.coerceIn(MIN_SYS35_DEBUG_LEVEL, MAX_SYS35_DEBUG_LEVEL),
             vsyncOverride = normalizeVsync(config.vsyncOverride),
             audioDriverOverride = normalizeAudioDriver(config.audioDriverOverride),
@@ -235,7 +308,11 @@ object DeveloperConfig {
         save(context, transform(load(context)))
     }
 
-    fun reset(context: Context): Config = save(context, Config())
+    // Keep the user's ordinary display settings (global frame rate and keep-screen-on) in the original cross-process file.
+    // Resetting developer options must leave these ordinary settings intact.
+    fun reset(context: Context): Config = update(context) {
+        Config(targetFps = it.targetFps, keepScreenOn = it.keepScreenOn)
+    }
 
     internal fun toJson(config: Config): JSONObject = JSONObject().apply {
         put("full_log_enabled", config.fullLogEnabled)
@@ -247,6 +324,9 @@ object DeveloperConfig {
         put("show_perf_hud", config.showPerfHud)
         put("show_touch_debug", config.showTouchDebug)
         put("force_rgba_fbo", config.forceRgbaFbo)
+        put("gles_shader_cache_enabled", config.glesShaderCacheEnabled)
+        put("target_fps", config.targetFps)
+        put("keep_screen_on", config.keepScreenOn)
         put("vsync_override", config.vsyncOverride)
         put("audio_driver_override", config.audioDriverOverride)
         put("sys35_renderer_override", config.sys35RendererOverride)
@@ -265,10 +345,13 @@ object DeveloperConfig {
         showPerfHud = root.optBoolean("show_perf_hud", false),
         showTouchDebug = root.optBoolean("show_touch_debug", false),
         forceRgbaFbo = root.optBoolean("force_rgba_fbo", false),
+        glesShaderCacheEnabled = root.optBoolean("gles_shader_cache_enabled", true),
+        targetFps = root.optInt("target_fps").takeIf { it in TARGET_FPS_OPTIONS } ?: DEFAULT_TARGET_FPS,
         vsyncOverride = normalizeVsync(root.optString("vsync_override", VSYNC_AUTO)),
         audioDriverOverride = normalizeAudioDriver(root.optString("audio_driver_override", AUDIO_AUTO)),
         sys35RendererOverride = normalizeSys35Renderer(root.optString("sys35_renderer_override", RENDERER_AUTO)),
         sys4SaveFormatOverride = normalizeSys4SaveFormat(root.optString("sys4_save_format_override", SAVE_FORMAT_RSM)),
-        extraEngineArgs = root.optString("extra_engine_args", "").trim()
+        extraEngineArgs = root.optString("extra_engine_args", "").trim(),
+        keepScreenOn = root.optBoolean("keep_screen_on", true)
     )
 }

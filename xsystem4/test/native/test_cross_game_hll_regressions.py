@@ -9,7 +9,7 @@ import unittest
 import zlib
 
 from test_evenicle2_regressions import LIBSYS4_CORE, ROOT, compile_and_run
-from test_vm_reign_regressions import extract_function
+from test_vm_reign_regressions import extract_case_block, extract_function
 
 
 def build_rea_archive(entries: list[tuple[bytes, bytes]], raw_index: bytes | None = None) -> bytes:
@@ -457,6 +457,340 @@ int main(void) {
         )
         self.assertEqual(out.strip(), "OK")
 
+    def test_rance10_sys43_rng_startup_seed_shuffle_and_save_healer(self):
+        # 1. Math.c: preserve legacy unseeded 4357 behavior for AIN < 6 while
+        #    ensuring math_seed_for_new_session() and Math_SetSeedByCurrentTime()
+        #    diverge immediately across rapid calls and never reuse legacy 4357.
+        math_harness = r"""
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hll/Math.c"
+
+int main(void) {
+    // Legacy AIN < 6 compatibility (test/Source/math.jaf):
+    // without math_seed_for_new_session(), first two Math_Rand() values match seed 4357.
+    assert(Math_Rand() == 1362922229);
+    assert(Math_Rand() == 2143450242);
+
+    // Build the legacy 4357 FixedRandomDigit@0 fingerprint (first 8 Math_RandF outputs).
+    struct mt19937 ref_mt;
+    mt19937_init(&ref_mt, 4357);
+    float legacy_fp[8];
+    for (int i = 0; i < 8; i++)
+        legacy_fp[i] = (float)(mt19937_genrand(&ref_mt) * (1.0 / 4294967296.0));
+
+    // Rapid session restarts (as in Sys43 / Rance 10 startup + vm_reset) must produce
+    // distinct, non-4357 sequences even within the same millisecond.
+    float session_first[16][4];
+    for (int s = 0; s < 16; s++) {
+        Math_ModuleFini();
+        assert(mt_initialized == false);
+        math_seed_for_new_session();
+        assert(mt_initialized == true);
+        float sample[8];
+        for (int i = 0; i < 8; i++) {
+            sample[i] = Math_RandF();
+            assert(sample[i] >= 0.0f && sample[i] < 1.0f);
+        }
+        assert(memcmp(sample, legacy_fp, sizeof(legacy_fp)) != 0);
+        memcpy(session_first[s], sample, sizeof(session_first[s]));
+        for (int prev = 0; prev < s; prev++) {
+            assert(memcmp(session_first[s], session_first[prev], sizeof(session_first[s])) != 0);
+        }
+    }
+
+    // Repeated Math_SetSeedByCurrentTime() within the same second must also diverge.
+    float time_first[8][4];
+    for (int s = 0; s < 8; s++) {
+        Math_SetSeedByCurrentTime();
+        for (int i = 0; i < 4; i++)
+            time_first[s][i] = Math_RandF();
+        for (int prev = 0; prev < s; prev++) {
+            assert(memcmp(time_first[s], time_first[prev], sizeof(time_first[s])) != 0);
+        }
+    }
+
+    puts("OK");
+    return 0;
+}
+"""
+        out = compile_and_run(
+            math_harness,
+            LIBSYS4_CORE,
+            ["-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-function", "-lz", "-lm"],
+        )
+        self.assertEqual(out.strip(), "OK")
+
+        # 2. vm.c: engines since Oyako Rankan (AIN v6+) seed Math RNG after init_libraries() and
+        #    before global struct constructors inside the setjmp(reset_buf) loop.
+        vm_src = (ROOT / "src/vm.c").read_text(encoding="utf-8")
+        reset_pos = vm_src.index("setjmp(reset_buf);")
+        init_libs_pos = vm_src.index("init_libraries();", reset_pos)
+        seed_pos = vm_src.index("math_seed_for_new_session();", init_libs_pos)
+        ctor_pos = vm_src.index("init_struct(ain->globals[i].type.struc", seed_pos)
+        self.assertLess(reset_pos, init_libs_pos)
+        self.assertLess(init_libs_pos, seed_pos)
+        self.assertLess(seed_pos, ctor_pos)
+        self.assertIn("if (ain->version >= 6)", vm_src[init_libs_pos:seed_pos])
+
+        # 3. modifier.c: legacy 4357-polluted Rance 10 saves are healed on load,
+        #    while PC/already-random saves and malformed pages stay untouched.
+        mod_src = (ROOT / "src/modifier.c").read_text(encoding="utf-8")
+        self.assertIn("vm_heal_rance10_legacy_fixed_rng();", mod_src)
+        entropy_fn = extract_function("src/modifier.c", "mod_entropy_seed")
+        healer_fn = extract_function("src/modifier.c", "vm_heal_rance10_legacy_fixed_rng")
+        healer_harness = f"""
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "system4.h"
+#include "system4/ain.h"
+#include "system4/mt19937int.h"
+#include "vm/page.h"
+
+static bool g_ready = true;
+static struct page *g_rd_page = NULL;
+static struct page *g_m_rand_page = NULL;
+
+static bool vm_globals_ready(void) {{ return g_ready; }}
+static struct page *vm_get_global_page(const char *name, int *out_idx) {{
+    (void)out_idx;
+    return (name && !strcmp(name, "g_randomDigit")) ? g_rd_page : NULL;
+}}
+static struct page *vm_get_field_page(struct page *p, const char *name, int *out_idx) {{
+    (void)out_idx;
+    return (p == g_rd_page && name && !strcmp(name, "m_rand")) ? g_m_rand_page : NULL;
+}}
+
+{entropy_fn}
+
+{healer_fn}
+
+static struct page *make_float_array_page(enum ain_data_type a_type, enum ain_data_type elem_type, int n) {{
+    struct page *p = calloc(1, sizeof(struct page) + (size_t)n * sizeof(union vm_value));
+    p->type = ARRAY_PAGE;
+    p->a_type = a_type;
+    p->array.rank = 1;
+    p->array.element_type.data = elem_type;
+    p->nr_vars = n;
+    return p;
+}}
+
+int main(void) {{
+    struct page rd = {{0}};
+    rd.type = STRUCT_PAGE;
+    g_rd_page = &rd;
+
+    // 3a. Legacy AliceHub Rance 10 save: AIN_ARRAY(AIN_FLOAT) with 32767 floats from mt19937(4357).
+    const int N = 32767;
+    struct page *legacy_arr = make_float_array_page(AIN_ARRAY, AIN_FLOAT, N);
+    struct mt19937 ref_mt;
+    mt19937_init(&ref_mt, 4357);
+    float legacy_head[8];
+    for (int i = 0; i < N; i++) {{
+        float v = (float)(mt19937_genrand(&ref_mt) * (1.0 / 4294967296.0));
+        legacy_arr->values[i].f = v;
+        if (i < 8) legacy_head[i] = v;
+    }}
+    g_m_rand_page = legacy_arr;
+    assert(vm_heal_rance10_legacy_fixed_rng() == true);
+
+    // Every entry must be valid [0, 1) and the prefix must no longer match seed 4357.
+    float healed_head[8];
+    for (int i = 0; i < N; i++) {{
+        float v = legacy_arr->values[i].f;
+        assert(v >= 0.0f && v < 1.0f);
+        if (i < 8) healed_head[i] = v;
+    }}
+    assert(memcmp(healed_head, legacy_head, sizeof(legacy_head)) != 0);
+
+    // Re-running on an already-healed table must be a no-op (bit-exact preservation).
+    union vm_value *snapshot = malloc((size_t)N * sizeof(union vm_value));
+    memcpy(snapshot, legacy_arr->values, (size_t)N * sizeof(union vm_value));
+    assert(vm_heal_rance10_legacy_fixed_rng() == false);
+    assert(memcmp(snapshot, legacy_arr->values, (size_t)N * sizeof(union vm_value)) == 0);
+    free(snapshot);
+    free(legacy_arr);
+
+    // 3b. Legacy AIN_ARRAY_FLOAT layout also heals cleanly.
+    struct page *legacy_af = make_float_array_page(AIN_ARRAY_FLOAT, AIN_VOID, 32);
+    mt19937_init(&ref_mt, 4357);
+    for (int i = 0; i < 32; i++)
+        legacy_af->values[i].f = (float)(mt19937_genrand(&ref_mt) * (1.0 / 4294967296.0));
+    g_m_rand_page = legacy_af;
+    assert(vm_heal_rance10_legacy_fixed_rng() == true);
+    free(legacy_af);
+
+    // 3c. PC / already-random save is untouched bit-for-bit.
+    struct page *pc_arr = make_float_array_page(AIN_ARRAY, AIN_FLOAT, 64);
+    struct mt19937 pc_mt;
+    mt19937_init(&pc_mt, 987654321u);
+    float pc_before[64];
+    for (int i = 0; i < 64; i++) {{
+        pc_before[i] = (float)(mt19937_genrand(&pc_mt) * (1.0 / 4294967296.0));
+        pc_arr->values[i].f = pc_before[i];
+    }}
+    g_m_rand_page = pc_arr;
+    assert(vm_heal_rance10_legacy_fixed_rng() == false);
+    for (int i = 0; i < 64; i++)
+        assert(memcmp(&pc_arr->values[i].f, &pc_before[i], sizeof(float)) == 0);
+    free(pc_arr);
+
+    // 3d. Safety guards: short array, non-float array, missing globals.
+    struct page *short_arr = make_float_array_page(AIN_ARRAY, AIN_FLOAT, 4);
+    g_m_rand_page = short_arr;
+    assert(vm_heal_rance10_legacy_fixed_rng() == false);
+    free(short_arr);
+
+    struct page *int_arr = make_float_array_page(AIN_ARRAY, AIN_INT, 32);
+    g_m_rand_page = int_arr;
+    assert(vm_heal_rance10_legacy_fixed_rng() == false);
+    free(int_arr);
+
+    struct page *rank2_arr = make_float_array_page(AIN_ARRAY, AIN_FLOAT, 32);
+    rank2_arr->array.rank = 2;
+    g_m_rand_page = rank2_arr;
+    assert(vm_heal_rance10_legacy_fixed_rng() == false);
+    free(rank2_arr);
+
+    g_ready = false;
+    assert(vm_heal_rance10_legacy_fixed_rng() == false);
+
+    puts("OK");
+    return 0;
+}}
+"""
+        out = compile_and_run(
+            healer_harness,
+            LIBSYS4_CORE,
+            ["-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-function", "-lz", "-lm"],
+        )
+        lines = [ln.strip() for ln in out.strip().splitlines() if ln.strip()]
+        self.assertIn(
+            "Rance 10: re-seeded legacy fixed-seed (4357) g_randomDigit table (32767 entries)",
+            lines,
+        )
+        self.assertIn(
+            "Rance 10: re-seeded legacy fixed-seed (4357) g_randomDigit table (32 entries)",
+            lines,
+        )
+        self.assertEqual(lines[-1], "OK")
+
+        # 4. vm_v12.c V12_ARR_SHUFFLE: explicit seed >= 0 stays deterministic while
+        #    seed < 0 (or 1-arg default) diverges across rapid same-millisecond calls.
+        v12_src = (ROOT / "src/vm_v12.c").read_text(encoding="utf-8")
+        struct_idx = v12_src.index("struct shuffle_random {")
+        struct_end = v12_src.index("};", struct_idx) + 2
+        shuffle_struct = v12_src[struct_idx:struct_end]
+        shuffle_adv = extract_function("src/vm_v12.c", "shuffle_random_advance")
+        shuffle_init = extract_function("src/vm_v12.c", "shuffle_random_init")
+        shuffle_next = extract_function("src/vm_v12.c", "shuffle_random_next")
+        shuffle_case = extract_case_block("src/vm_v12.c", "V12_ARR_SHUFFLE")
+        shuffle_harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "system4/ain.h"
+#include "vm/page.h"
+
+#define V12_ARR_SHUFFLE 1
+
+static uint32_t SDL_GetTicks(void) {{ return 1000u; }}
+static struct ain_type element_type(struct page *p) {{ return p->array.element_type; }}
+static int type_stride(const struct ain_type *t) {{ (void)t; return 1; }}
+
+{shuffle_struct}
+{shuffle_adv}
+{shuffle_init}
+{shuffle_next}
+
+static void run_shuffle(struct page *p, int nr_args, int seed_val) {{
+    struct ain_hll_function fn = {{0}};
+    fn.nr_arguments = nr_args;
+    struct ain_hll_function *f = &fn;
+    union vm_value arg0 = {{ .i = 0 }};
+    union vm_value arg1 = {{ .i = seed_val }};
+    union vm_value *args[2] = {{ &arg0, &arg1 }};
+    int size = p->nr_vars;
+    switch (V12_ARR_SHUFFLE) {{
+    {shuffle_case}
+        break;
+    }}
+}}
+
+static struct page *make_iota_page(int n) {{
+    struct page *p = calloc(1, sizeof(struct page) + (size_t)n * sizeof(union vm_value));
+    p->type = ARRAY_PAGE;
+    p->a_type = AIN_ARRAY;
+    p->array.element_type.data = AIN_INT;
+    p->nr_vars = n;
+    for (int i = 0; i < n; i++) p->values[i].i = i;
+    return p;
+}}
+
+static void assert_perm(const struct page *p, int n) {{
+    bool seen[32] = {{false}};
+    assert(n <= 32);
+    for (int i = 0; i < n; i++) {{
+        int v = p->values[i].i;
+        assert(v >= 0 && v < n && !seen[v]);
+        seen[v] = true;
+    }}
+}}
+
+int main(void) {{
+    const int N = 24;
+    // 4a. Deterministic seed >= 0 produces identical permutations.
+    struct page *a = make_iota_page(N);
+    struct page *b = make_iota_page(N);
+    run_shuffle(a, 2, 42);
+    run_shuffle(b, 2, 42);
+    assert_perm(a, N);
+    assert(memcmp(a->values, b->values, (size_t)N * sizeof(union vm_value)) == 0);
+    free(a);
+    free(b);
+
+    // 4b. seed < 0 AND omitted 1-arg call must diverge even with frozen SDL_GetTicks().
+    int results[6][24];
+    for (int k = 0; k < 6; k++) {{
+        struct page *p = make_iota_page(N);
+        run_shuffle(p, k < 3 ? 2 : 1, -1);
+        assert_perm(p, N);
+        for (int i = 0; i < N; i++) results[k][i] = p->values[i].i;
+        for (int prev = 0; prev < k; prev++) {{
+            assert(memcmp(results[k], results[prev], sizeof(results[k])) != 0);
+        }}
+        free(p);
+    }}
+
+    puts("OK");
+    return 0;
+}}
+"""
+        out = compile_and_run(
+            shuffle_harness,
+            [],
+            ["-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-function", "-lm"],
+        )
+        self.assertEqual(out.strip(), "OK")
+
     def test_system_service_overloads_mobile_defaults_and_fini(self):
         with tempfile.TemporaryDirectory() as stub_tmp:
             stub_inc = Path(stub_tmp)
@@ -487,6 +821,7 @@ void alicehub_ios_open_manual(const char *path) {{ (void)path; }}
 
 #include "xsystem4.h"
 #include "system4/ain.h"
+#include "system4/instructions.h"
 #include "system4/string.h"
 #include "hll/hll.h"
 #include "gfx/gfx.h"
@@ -502,9 +837,10 @@ struct ain *ain;
 bool vm_reset_once = false;
 struct sdl_private sdl;
 bool game_rance10, game_dohnadohna, game_evenicle2_rance, game_evenicle2,
-     game_haharanman, game_okusama, game_night_remaster, game_ixseal,
+     game_haharanman, game_okusama, game_okusama_en, game_night_remaster, game_ixseal,
      game_tsumamigui3, game_tsumamigui3_jun, game_tsumamigui3_ntr,
      game_evenicle, game_evenicle_rance, game_evenicle_gaiden, game_bladebriders;
+char game_version_text_override[256];
 
 _Noreturn void _vm_error(const char *fmt, ...) {{ (void)fmt; abort(); }}
 void static_library_replace(struct static_library *l, const char *n, void *f) {{ (void)l; (void)n; (void)f; }}
@@ -687,6 +1023,27 @@ int main(void) {{
     ain_free(dd_ain);
     ain = NULL;
     window_settings = window_settings_defaults();
+
+    // 2e. Okusama JP vs EN/ES (Issue #415) and dynamic version-text override precedence.
+    game_okusama = true;
+    game_okusama_en = false;
+    game_version_text_override[0] = '\\0';
+    struct string *v_jp = SystemService_GetGameVersionByText();
+    assert(v_jp && strcmp(v_jp->text, "0000004fn0000d6e000097tn9000") == 0);
+    free_string(v_jp);
+
+    game_okusama_en = true;
+    struct string *v_en = SystemService_GetGameVersionByText();
+    assert(v_en && strcmp(v_en->text, "fea00b54000004io0") == 0);
+    free_string(v_en);
+
+    strcpy(game_version_text_override, "custom_override_key_01");
+    struct string *v_ov = SystemService_GetGameVersionByText();
+    assert(v_ov && strcmp(v_ov->text, "custom_override_key_01") == 0);
+    free_string(v_ov);
+    game_version_text_override[0] = '\\0';
+    game_okusama_en = false;
+    game_okusama = false;
 
     // 3. Mutate all static states, then invoke _ModuleFini and verify full cleanup/reset.
     struct string *k = cstr_to_string("k1");
@@ -936,6 +1293,7 @@ int main(int argc, char **argv) {
 
 static bool keep_previous_view = false;
 static bool frame_skip_all_while_msg_skip = true;
+static int chipmunk_sleep_prev_time = 1234;
 static int sact_fini_calls = 0, csm_clear_calls = 0;
 static void sact_ModuleFini(void) {{ sact_fini_calls++; }}
 static void CharSpriteManager_Clear(void) {{ csm_clear_calls++; }}
@@ -960,6 +1318,7 @@ int main(void) {{
     ChipmunkSpriteEngine_ModuleFini();
     assert(sact_fini_calls == 1 && csm_clear_calls == 1);
     assert(keep_previous_view == true && frame_skip_all_while_msg_skip == false);
+    assert(chipmunk_sleep_prev_time == 0);
     puts("OK");
     return 0;
 }}
@@ -1005,6 +1364,7 @@ const char *SDL_GetError(void) { return ""; }
 const char *display_utf0(const char *s) { return s ? s : ""; }
 bool asset_exists(enum asset_type t, int no) { (void)t; (void)no; return false; }
 bool asset_exists_by_name(enum asset_type t, const char *n, int *id) { (void)t; (void)n; (void)id; return false; }
+bool asset_supports_name(enum asset_type t) { (void)t; return false; }
 struct archive_data *asset_get(enum asset_type t, int no) { (void)t; (void)no; return NULL; }
 struct archive_data *asset_get_by_name(enum asset_type t, const char *n, int *id) { (void)t; (void)n; (void)id; return NULL; }
 void static_library_replace(struct static_library *l, const char *n, void *f) { (void)l; (void)n; (void)f; }
@@ -1026,8 +1386,9 @@ static void reset_mixers(void) {
 }
 
 int main(void) {
-    // 1. Dohna Dohna: Ambient/System/Movie/Extra must parent to Master, NOT Voice!
-    static char *dd_names[] = { "Master", "BGM", "SE", "Voice", "SubVoice", "Ambient", "System", "Movie", "Extra" };
+    // 1. Dohna Dohna: groups 1..5 parent to Master (0), while character voice groups
+    //    6..8 (Male/Female/MaleOther) parent to Voice (3), matching CGroupTree::GetParentGroup.
+    static char *dd_names[] = { "Master", "BGM", "SE", "Voice", "Ambient", "BackVoice", "VoiceMale", "VoiceFemale", "VoiceOther" };
     static int dd_vols[] = { 80, 80, 80, 100, 80, 80, 80, 80, 80 };
     memset(&config, 0, sizeof(config));
     config.mixer_nr_channels = 9;
@@ -1036,10 +1397,13 @@ int main(void) {
     game_dohnadohna = true;
     mixer_init();
     assert(master == &mixers[0]);
-    for (int i = 1; i < 9; i++) {
+    for (int i = 1; i <= 5; i++) {
         assert(mixers[i].parent == &mixers[0]);
     }
-    assert(mixers[3].nr_children == 0);
+    for (int i = 6; i < 9; i++) {
+        assert(mixers[i].parent == &mixers[3]);
+    }
+    assert(mixers[3].nr_children == 3);
     reset_mixers();
     game_dohnadohna = false;
 
@@ -1091,6 +1455,7 @@ int main(void) {
 
 #include "xsystem4.h"
 #include "system4/ain.h"
+#include "system4/instructions.h"
 #include "system4/string.h"
 #include "system4/utfsjis.h"
 #include "vm.h"
@@ -1206,15 +1571,106 @@ int main(void) {{
     ain_add_function(oku_jp, "\\x82\\x64\\x82\\x75\\x81\\x5e\\x82\\x6d\\x82\\x73\\x82\\x71\\x81\\x5e\\x92\\x45\\x8f\\x88\\x81\\x5e\\x82\\x50");
     reset_cfg("OkusamaJP");
     apply_game_specific_hacks(oku_jp);
-    assert(game_okusama == true && game_okusama_ntr == true);
+    assert(game_okusama == true && game_okusama_en == false && game_okusama_ntr == true);
+    assert(game_version_text_override[0] == '\\0');
     ain_free(oku_jp);
 
-    // Next session with neutral AIN must reset game_okusama_ntr, game_rance01, game_rance02, game_dungeons_and_dolls.
+    // 8. Issue #415: Healing Touch - Pure Love Route (EN / ES translation based on EN):
+    //    sets game_okusama + game_okusama_en (NOT game_okusama_ntr), 1280x720, and hardcoded
+    //    "fea00b54000004io0" satisfies main()'s GetGameVersionByText check (no override needed).
+    {{
+        struct ain *oku_en = ain_new(14, 1);
+        ain_add_function(oku_en, "AdvGauge@UpdatePregnancy");
+        ain_add_struct(oku_en, "CharaStatusList");
+        ain_add_global(oku_en, "g_resources");
+        int key_idx = ain_add_string(oku_en, "b544iofea");
+        int sys_lib = ain_add_library(oku_en, "SystemService");
+        struct ain_hll_function gv_fn = {{ .name = strdup("GetGameVersionByText") }};
+        oku_en->libraries[sys_lib].nr_functions = 1;
+        oku_en->libraries[sys_lib].functions = calloc(1, sizeof(struct ain_hll_function));
+        oku_en->libraries[sys_lib].functions[0] = gv_fn;
+        int str_lib = ain_add_library(oku_en, "String");
+        // Include BOTH GetPart overloads (index 1 and 2) to match real AIN v14 layout.
+        oku_en->libraries[str_lib].nr_functions = 3;
+        oku_en->libraries[str_lib].functions = calloc(3, sizeof(struct ain_hll_function));
+        oku_en->libraries[str_lib].functions[0].name = strdup("ToInt");
+        oku_en->libraries[str_lib].functions[1].name = strdup("GetPart");
+        oku_en->libraries[str_lib].functions[2].name = strdup("GetPart");
+        int main_fno = ain_add_function(oku_en, "main");
+        oku_en->main = main_fno;
+        // Build minimal v14 main() matching healingtouch_pure_en.ain's GetGameVersionByText check
+        // calling the second GetPart overload (fn=2).
+        uint8_t code[256];
+        size_t p = 0;
+        #define W16(v) do {{ code[p++] = (uint8_t)((v) & 0xff); code[p++] = (uint8_t)(((v) >> 8) & 0xff); }} while (0)
+        #define W32(v) do {{ uint32_t _v = (uint32_t)(v); code[p++] = _v & 0xff; code[p++] = (_v >> 8) & 0xff; code[p++] = (_v >> 16) & 0xff; code[p++] = (_v >> 24) & 0xff; }} while (0)
+        oku_en->functions[main_fno].address = 0;
+        W16(CALLHLL); W32(sys_lib); W32(0); W32(0); // SystemService.GetGameVersionByText
+        W16(PUSH); W32(16); W16(PUSH); W32(1); W16(CALLHLL); W32(str_lib); W32(2); W32(0); // GetPart(16, 1)
+        W16(CALLHLL); W32(str_lib); W32(0); W32(0); // ToInt
+        W16(PUSH); W32(3);  W16(PUSH); W32(1); W16(CALLHLL); W32(str_lib); W32(2); W32(0); // GetPart(3, 1)
+        W16(CALLHLL); W32(str_lib); W32(0); W32(0); // ToInt
+        W16(NOTE);
+        W16(PUSH); W32(5);  W16(PUSH); W32(3); W16(CALLHLL); W32(str_lib); W32(2); W32(0); // GetPart(5, 3)
+        W16(PUSH); W32(13); W16(PUSH); W32(3); W16(CALLHLL); W32(str_lib); W32(2); W32(0); // GetPart(13, 3)
+        W16(S_ADD);
+        W16(PUSH); W32(0);  W16(PUSH); W32(3); W16(CALLHLL); W32(str_lib); W32(2); W32(0); // GetPart(0, 3)
+        W16(S_ADD);
+        W16(S_PUSH); W32(key_idx); // "b544iofea"
+        W16(S_NOTE);
+        W16(ENDFUNC); W32(main_fno);
+        oku_en->code = malloc(p);
+        memcpy(oku_en->code, code, p);
+        oku_en->code_size = p;
+        reset_cfg("A Housewife's Healing Touch - Pure Love Route");
+        config.view_width = 800;
+        config.view_height = 600;
+        apply_game_specific_hacks(oku_en);
+        assert(game_okusama == true && game_okusama_en == true && game_okusama_ntr == false);
+        assert(config.view_width == 1280 && config.view_height == 720);
+        // Hardcoded "fea00b54000004io0" satisfies main(), so override remains empty.
+        assert(game_version_text_override[0] == '\\0');
+
+        // 9. Unknown localized edition (e.g. different key + digit pair overlapping slice char '7'):
+        //    dynamic main() solver synthesizes an exact satisfying key into game_version_text_override.
+        free_string(oku_en->strings[key_idx]);
+        oku_en->strings[key_idx] = cstr_to_string("ab7yz9876");
+        p = 0;
+        W16(CALLHLL); W32(sys_lib); W32(0); W32(0); // SystemService.GetGameVersionByText
+        W16(PUSH); W32(6);  W16(PUSH); W32(1); W16(CALLHLL); W32(str_lib); W32(2); W32(0); // GetPart(6, 1) -> overlaps '7' at pos 6!
+        W16(CALLHLL); W32(str_lib); W32(0); W32(0); // ToInt
+        W16(PUSH); W32(19); W16(PUSH); W32(1); W16(CALLHLL); W32(str_lib); W32(2); W32(0); // GetPart(19, 1)
+        W16(CALLHLL); W32(str_lib); W32(0); W32(0); // ToInt
+        W16(NOTE);
+        W16(PUSH); W32(4);  W16(PUSH); W32(3); W16(CALLHLL); W32(str_lib); W32(2); W32(0); // GetPart(4, 3) = "ab7"
+        W16(PUSH); W32(11); W16(PUSH); W32(2); W16(CALLHLL); W32(str_lib); W32(2); W32(0); // GetPart(11, 2) = "yz"
+        W16(S_ADD);
+        W16(PUSH); W32(0);  W16(PUSH); W32(4); W16(CALLHLL); W32(str_lib); W32(2); W32(0); // GetPart(0, 4) = "9876"
+        W16(S_ADD);
+        W16(S_PUSH); W32(key_idx); // "ab7yz9876"
+        W16(S_NOTE);
+        W16(ENDFUNC); W32(main_fno);
+        memcpy(oku_en->code, code, p);
+        oku_en->code_size = p;
+        apply_game_specific_hacks(oku_en);
+        assert(game_okusama == true && game_okusama_en == false);
+        assert(strlen(game_version_text_override) == 20);
+        assert(memcmp(game_version_text_override + 4, "ab7", 3) == 0);
+        assert(memcmp(game_version_text_override + 11, "yz", 2) == 0);
+        assert(memcmp(game_version_text_override + 0, "9876", 4) == 0);
+        assert(game_version_text_override[6] == '7' && game_version_text_override[19] == '7');
+        #undef W16
+        #undef W32
+        ain_free(oku_en);
+    }}
+
+    // Next session with neutral AIN must reset game_okusama_ntr, game_okusama_en, game_version_text_override, game_rance01, game_rance02, game_dungeons_and_dolls.
     struct ain *neutral = ain_new(6, 0);
     // Also test GBK marker "粉彩铃音" enables GBK mode when text_enc is unknown.
     reset_cfg("\\xb7\\xdb\\xb2\\xca\\xc1\\xe5\\xd2\\xf4");
     apply_game_specific_hacks(neutral);
-    assert(game_okusama == false && game_okusama_ntr == false);
+    assert(game_okusama == false && game_okusama_en == false && game_okusama_ntr == false);
+    assert(game_version_text_override[0] == '\\0');
     assert(game_rance01 == false && game_rance02 == false && game_rance02_mg == false);
     assert(game_dungeons_and_dolls == false && game_evenicle_rance_cn == false);
     assert(sys4_text_is_gbk == true);

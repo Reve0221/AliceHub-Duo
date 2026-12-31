@@ -25,6 +25,15 @@
 #include <stdatomic.h>
 #include <zlib.h>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
 #include <windows.h>
 #else
 #include <pthread.h>
@@ -43,12 +52,6 @@
 #include "asset_manager.h"
 #include "savedata.h"
 #include "gfx/font.h"
-
-enum archive_type {
-	AR_TYPE_ALD,
-	AR_TYPE_AFA,
-	AR_TYPE_MAX
-};
 
 const char *asset_strtype(enum asset_type type)
 {
@@ -437,12 +440,19 @@ struct cg *asset_cg_load(int id)
 	return cg;
 }
 
+bool asset_supports_name(enum asset_type type)
+{
+	if (type < 0 || type >= ASSET_TYPE_MAX)
+		return false;
+	asset_cg_archive_lock(type);
+	bool supported = assets[type] && assets[type]->get_by_name != NULL;
+	asset_cg_archive_unlock(type);
+	return supported;
+}
+
 bool asset_cg_supports_name(void)
 {
-	asset_cg_archive_lock(ASSET_CG);
-	bool supported = assets[ASSET_CG] && assets[ASSET_CG]->get_by_name != NULL;
-	asset_cg_archive_unlock(ASSET_CG);
-	return supported;
+	return asset_supports_name(ASSET_CG);
 }
 
 struct cg *asset_cg_load_by_name(const char *name, int *id_out)
@@ -2099,8 +2109,10 @@ static struct asset_manager_afa *afa_create_manager(void)
 
 static void asset_manager_free_slot(enum asset_type type)
 {
-	if (type == ASSET_CG)
+	if (type == ASSET_CG) {
 		base_cg_cache_clear_locked();
+		asset_cg_bump_archive_gen();
+	}
 	if (!assets[type])
 		return;
 	if (assets[type]->get_by_name == afa_get_by_name) {
@@ -2138,7 +2150,7 @@ static void _ald_init(enum asset_type type, struct archive *ar)
 	assets[type] = &manager->manager;
 }
 
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 void asset_manager_fini(void)
 {
 	asset_cg_archive_lock(ASSET_CG);
@@ -2393,7 +2405,9 @@ static bool is_valid_fnl_file(const char *path)
 }
 
 #define BASE_CG_CACHE_SLOTS 6
-#ifdef __SWITCH__
+#ifdef __vita__
+#define BASE_CG_CACHE_DEFAULT_MAX_BYTES (4u * 1024u * 1024u)
+#elif defined(__SWITCH__)
 #define BASE_CG_CACHE_DEFAULT_MAX_BYTES (8u * 1024u * 1024u)
 #else
 #define BASE_CG_CACHE_DEFAULT_MAX_BYTES (24u * 1024u * 1024u)

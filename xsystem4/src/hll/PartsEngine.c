@@ -307,6 +307,22 @@ static bool PartsEngine_AddCopyCutCGToPartsConstructionProcess_old(int parts_no,
 			sx, sy, w, h, 0, state);
 }
 
+static bool PartsEngine_AddCutCGAlphaBlendToPartsConstructionProcess(int parts_no,
+		struct string *cg_name, int dx, int dy, int dw, int dh,
+		int sx, int sy, int sw, int sh, int interp_type, int state)
+{
+	return PE_AddCutCGAlphaBlendToPartsConstructionProcess(parts_no, cg_name, dx, dy, dw, dh,
+			sx, sy, sw, sh, interp_type, sw != dw || sh != dh, state);
+}
+
+static bool PartsEngine_AddCutCGOnlyAlphaToPartsConstructionProcess(int parts_no,
+		struct string *cg_name, int dx, int dy, int dw, int dh,
+		int sx, int sy, int sw, int sh, int interp_type, int state)
+{
+	return PE_AddCutCGOnlyAlphaToPartsConstructionProcess(parts_no, cg_name, dx, dy, dw, dh,
+			sx, sy, sw, sh, interp_type, sw != dw || sh != dh, state);
+}
+
 // Rance 9: argument types changed from int to float
 static void PartsEngine_SetComponentPos(int parts_no, float x, float y)
 {
@@ -1234,7 +1250,12 @@ static void PartsEngine_Parts_SetTextPos(int parts_no, int pos, int state)
 {
 	if (!parts_state_valid(--state))
 		return;
-	parts_get_text(parts_get(parts_no), state)->text_pos = pos;
+	struct parts *parts = parts_get(parts_no);
+	struct parts_text *t = parts_get_text(parts, state);
+	if (t->text_pos == pos)
+		return;
+	t->text_pos = pos;
+	parts_dirty(parts);
 }
 
 static int PartsEngine_Parts_GetTextPos(int parts_no, int state)
@@ -1251,7 +1272,13 @@ static void PartsEngine_Parts_SetTextEnableTag(int parts_no, bool enable, int st
 {
 	if (!parts_state_valid(--state))
 		return;
-	parts_get_text(parts_get(parts_no), state)->enable_tag = enable;
+	struct parts *parts = parts_get(parts_no);
+	struct parts_text *t = parts_get_text(parts, state);
+	if (t->enable_tag == enable)
+		return;
+	t->enable_tag = enable;
+	parts_text_rerender_all(parts, t);
+	parts_dirty(parts);
 }
 
 static bool PartsEngine_Parts_IsTextEnableTag(int parts_no, int state)
@@ -3009,6 +3036,9 @@ static void PartsEngine_GetProxyFlatSound_v6(struct string **out, int no,
 	pf_assign_out_string(out, PE_GetProxyFlatSound(no, old_name, state));
 }
 
+HLL_WARN_UNIMPLEMENTED(, void, PartsEngine, Parts_SetTextUseVerticalHinting, int partsId,
+		bool useVerticalHinting, int state);
+
 static void PartsEngine_PreLink(void);
 
 HLL_LIBRARY(PartsEngine,
@@ -3307,16 +3337,25 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(AddFillAMapToPartsConstructionProcess, PE_AddFillAMapToPartsConstructionProcess),
 	    HLL_EXPORT(AddFillWithAlphaToPartsConstructionProcess, PE_AddFillWithAlphaToPartsConstructionProcess),
 	    HLL_EXPORT(AddFillGradationHorizonToPartsConstructionProcess, PE_AddFillGradationHorizonToPartsConstructionProcess),
+	    HLL_EXPORT(AddMulAMapGradationHorizonToPartsConstructionProcess, PE_AddMulAMapGradationHorizonToPartsConstructionProcess),
+	    HLL_EXPORT(AddMulAMapGradationVerticalToPartsConstructionProcess, PE_AddMulAMapGradationVerticalToPartsConstructionProcess),
 	    HLL_EXPORT(AddDrawRectToPartsConstructionProcess, PE_AddDrawRectToPartsConstructionProcess),
 	    HLL_EXPORT(AddDrawLineToPartsConstructionProcess, PE_AddDrawLineToPartsConstructionProcess),
 	    HLL_EXPORT(AddDrawCutCGToPartsConstructionProcess, PartsEngine_AddDrawCutCGToPartsConstructionProcess_old),
 	    HLL_EXPORT(AddCopyCutCGToPartsConstructionProcess, PartsEngine_AddCopyCutCGToPartsConstructionProcess_old),
+	    HLL_EXPORT(AddCutCGAlphaBlendToPartsConstructionProcess, PartsEngine_AddCutCGAlphaBlendToPartsConstructionProcess),
+	    HLL_EXPORT(AddCutCGOnlyAlphaToPartsConstructionProcess, PartsEngine_AddCutCGOnlyAlphaToPartsConstructionProcess),
+	    HLL_EXPORT(AddCGBlendToPartsConstructionProcess, PE_AddCGBlendToPartsConstructionProcess),
 	    HLL_EXPORT(AddGrayFilterToPartsConstructionProcess, PE_AddGrayFilterToPartsConstructionProcess),
 	    HLL_EXPORT(AddAddFilterToPartsConstructionProcess, PE_AddAddFilterToPartsConstructionProcess),
 	    HLL_EXPORT(AddMulFilterToPartsConstructionProcess, PE_AddMulFilterToPartsConstructionProcess),
+	    HLL_EXPORT(AddHBlurFilterToPartsConstructionProcess, PE_AddHBlurFilterToPartsConstructionProcess),
+	    HLL_EXPORT(AddVBlurFilterToPartsConstructionProcess, PE_AddVBlurFilterToPartsConstructionProcess),
 	    HLL_EXPORT(BuildPartsConstructionProcess, PE_BuildPartsConstructionProcess),
 	    HLL_EXPORT(AddDrawTextToPartsConstructionProcess, PE_AddDrawTextToPartsConstructionProcess),
 	    HLL_EXPORT(AddCopyTextToPartsConstructionProcess, PE_AddCopyTextToPartsConstructionProcess),
+	    HLL_EXPORT(AddAlphaBlendTextToPartsConstructionProcess, PE_AddAlphaBlendTextToPartsConstructionProcess),
+	    HLL_EXPORT(AddOnlyAlphaTextToPartsConstructionProcess, PE_AddOnlyAlphaTextToPartsConstructionProcess),
 	    HLL_EXPORT(SetPartsConstructionSurfaceArea, PE_SetPartsConstructionSurfaceArea),
 	    HLL_EXPORT(ReleaseParts, PE_ReleaseParts),
 	    HLL_EXPORT(SuspendTexture, PE_SuspendTexture),
@@ -3620,6 +3659,8 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(GetMessageWindowTextSpeed, PE_GetMessageWindowTextSpeed),
 	    HLL_EXPORT(SetMessageWindowTextSpace, PE_SetMessageWindowTextSpace),
 	    HLL_EXPORT(GetMessageWindowTextSpace, PE_GetMessageWindowTextSpace),
+	    HLL_EXPORT(SetEnableMessageWindowTextWrapping, PE_SetEnableMessageWindowTextWrapping),
+	    HLL_EXPORT(IsEnableMessageWindowTextWrapping, PE_IsEnableMessageWindowTextWrapping),
 	    HLL_EXPORT(SetCheckBoxSize, PE_SetCheckBoxSize),
 	    HLL_EXPORT(GetCheckBoxButtonWidth, PE_GetCheckBoxButtonWidth),
 	    HLL_EXPORT(GetCheckBoxButtonHeight, PE_GetCheckBoxButtonHeight),
@@ -3989,6 +4030,12 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(Parts_SetPartsFontEdgeColor, PE_SetPartsFontEdgeColor),
 	    HLL_EXPORT(Parts_SetPartsFontEdgeWeight, PE_SetPartsFontEdgeWeight),
 	    HLL_EXPORT(Parts_SetTextCharSpace, PE_SetTextCharSpace),
+	    HLL_EXPORT(Parts_SetTextCharSpaceFloat, PE_SetTextCharSpaceFloat),
+	    HLL_EXPORT(Parts_SetTextXOffset, PE_SetTextXOffset),
+	    HLL_EXPORT(Parts_SetTextScaleX, PE_SetTextScaleX),
+	    HLL_EXPORT(Parts_SetTextSpaceScaleX, PE_SetTextSpaceScaleX),
+	    HLL_EXPORT(Parts_SetTextUseFloatCoordinates, PE_SetTextUseFloatCoordinates),
+	    HLL_EXPORT(Parts_SetTextUseVerticalHinting, PartsEngine_Parts_SetTextUseVerticalHinting),
 	    HLL_EXPORT(Parts_SetTextLineSpace, PE_SetTextLineSpace),
 	    HLL_EXPORT(Parts_SetRubyFont, PartsEngine_Parts_SetRubyFont),
 	    HLL_EXPORT(Parts_GetRubyFont, PartsEngine_Parts_GetRubyFont),
@@ -4100,16 +4147,27 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(Parts_AddFillAMapToPartsConstructionProcess, PE_AddFillAMapToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddFillWithAlphaToPartsConstructionProcess, PE_AddFillWithAlphaToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddFillGradationHorizonToPartsConstructionProcess, PE_AddFillGradationHorizonToPartsConstructionProcess),
+	    HLL_EXPORT(Parts_AddMulAMapGradationHorizonToPartsConstructionProcess, PE_AddMulAMapGradationHorizonToPartsConstructionProcess),
+	    HLL_EXPORT(Parts_AddMulAMapGradationVerticalToPartsConstructionProcess, PE_AddMulAMapGradationVerticalToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddDrawRectToPartsConstructionProcess, PE_AddDrawRectToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddDrawCutCGToPartsConstructionProcess, PE_AddDrawCutCGToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddCopyCutCGToPartsConstructionProcess, PE_AddCopyCutCGToPartsConstructionProcess),
+	    HLL_EXPORT(Parts_AddCutCGAlphaBlendToPartsConstructionProcess, PartsEngine_AddCutCGAlphaBlendToPartsConstructionProcess),
+	    HLL_EXPORT(Parts_AddCutCGOnlyAlphaToPartsConstructionProcess, PartsEngine_AddCutCGOnlyAlphaToPartsConstructionProcess),
+	    HLL_EXPORT(Parts_AddCGBlendToPartsConstructionProcess, PE_AddCGBlendToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddGrayFilterToPartsConstructionProcess, PE_AddGrayFilterToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddAddFilterToPartsConstructionProcess, PE_AddAddFilterToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddMulFilterToPartsConstructionProcess, PE_AddMulFilterToPartsConstructionProcess),
+	    HLL_EXPORT(Parts_AddHBlurFilterToPartsConstructionProcess, PE_AddHBlurFilterToPartsConstructionProcess),
+	    HLL_EXPORT(Parts_AddVBlurFilterToPartsConstructionProcess, PE_AddVBlurFilterToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddDrawLineToPartsConstructionProcess, PE_AddDrawLineToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_BuildPartsConstructionProcess, PE_BuildPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddDrawTextToPartsConstructionProcess, PE_AddDrawTextToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_AddCopyTextToPartsConstructionProcess, PE_AddCopyTextToPartsConstructionProcess),
+	    HLL_EXPORT(Parts_AddDrawTextToPartsConstructionProcess2, PE_Parts_AddDrawTextToPartsConstructionProcess2),
+	    HLL_EXPORT(Parts_AddCopyTextToPartsConstructionProcess2, PE_Parts_AddCopyTextToPartsConstructionProcess2),
+	    HLL_EXPORT(Parts_AddAlphaBlendTextToPartsConstructionProcess, PE_AddAlphaBlendTextToPartsConstructionProcess),
+	    HLL_EXPORT(Parts_AddOnlyAlphaTextToPartsConstructionProcess, PE_AddOnlyAlphaTextToPartsConstructionProcess),
 	    HLL_EXPORT(Parts_SetPartsConstructionSurfaceArea, PE_SetPartsConstructionSurfaceArea),
 	    HLL_EXPORT(GetConstructionSurfaceArea, PartsEngine_GetConstructionSurfaceArea),
 	    HLL_EXPORT(Parts_CreateParts3DLayerPluginID, PE_CreateParts3DLayerPluginID),

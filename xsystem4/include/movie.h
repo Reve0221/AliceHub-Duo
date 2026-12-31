@@ -36,6 +36,7 @@ int movie_get_end_time(struct movie_context *mc);
 int movie_get_width(struct movie_context *mc);
 int movie_get_height(struct movie_context *mc);
 bool movie_set_volume(struct movie_context *mc, int volume /* 0-100 */);
+void movie_set_crop(struct movie_context *mc, int left, int right, int top, int bottom);
 bool movie_has_active_playback(void);
 uint32_t movie_get_playback_seq(void);
 bool movie_skip_active(void);

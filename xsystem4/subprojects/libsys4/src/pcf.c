@@ -58,6 +58,10 @@ static bool pcf_read_pcf(struct buffer *in, struct pcf_header *out)
 	}
 	int32_t pcf_size = buffer_read_int32(in);
 	size_t start = in->index;
+	if (pcf_size < 0 || (size_t)pcf_size > buffer_remaining(in)) {
+		WARNING("Invalid pcf header size: %d", pcf_size);
+		return false;
+	}
 
 	if ((out->version = buffer_read_int32(in)) != 1) {
 		WARNING("Unsupported pcf version");
@@ -66,6 +70,10 @@ static bool pcf_read_pcf(struct buffer *in, struct pcf_header *out)
 
 	out->width = buffer_read_int32(in);
 	out->height = buffer_read_int32(in);
+	if (out->width <= 0 || out->height <= 0 || out->width > 32768 || out->height > 32768) {
+		WARNING("Invalid pcf dimensions: %dx%d", out->width, out->height);
+		return false;
+	}
 	out->bpp = buffer_read_int32(in);
 	out->str = buffer_read_pascal_string(in);
 
@@ -84,6 +92,10 @@ static bool pcf_read_ptdl(struct buffer *in, struct pcf_header *out)
 	}
 	int32_t ptdl_size = buffer_read_int32(in);
 	size_t start = in->index;
+	if (ptdl_size < 0 || (size_t)ptdl_size > buffer_remaining(in)) {
+		WARNING("Invalid ptdl header size: %d", ptdl_size);
+		return false;
+	}
 
 	out->x = buffer_read_int32(in);
 	out->y = buffer_read_int32(in);
@@ -104,7 +116,7 @@ static struct cg *pcf_read_pcgd(struct buffer *in, struct pcf_header *hdr)
 		return NULL;
 	}
 	int32_t pcgd_size = buffer_read_int32(in);
-	if (pcgd_size < 4 || strncmp(buffer_strdata(in), "QNT", 4)) {
+	if (pcgd_size < 4 || buffer_remaining(in) < 4 || memcmp(buffer_strdata(in), "QNT", 4)) {
 		WARNING("pcf CG isn't qnt format");
 		return NULL;
 	}
@@ -139,14 +151,22 @@ bool pcf_extract(const uint8_t *data, size_t size, struct cg *cg)
 		goto error;
 	}
 
-	uint32_t *pixels = xcalloc(hdr.width * hdr.height, 4);
-	for (int row = 0; row < cg_data->metrics.h; row++) {
-		for (int col = 0; col < cg_data->metrics.w; col++) {
-			const int dst_i = (hdr.y + row) * hdr.width + (hdr.x + col);
-			const int src_i = row * cg_data->metrics.w + col;
-			pixels[dst_i] = ((uint32_t*)cg_data->pixels)[src_i];
-		}
+	// Clip the part to the canvas: its position and size come from two
+	// independent headers, so nothing guarantees that it fits.
+	const int64_t src_w = cg_data->metrics.w;
+	const int64_t src_h = cg_data->metrics.h;
+	const int64_t x0 = max((int64_t)hdr.x, 0);
+	const int64_t y0 = max((int64_t)hdr.y, 0);
+	const int64_t x1 = min((int64_t)hdr.x + src_w, (int64_t)hdr.width);
+	const int64_t y1 = min((int64_t)hdr.y + src_h, (int64_t)hdr.height);
+	uint32_t *pixels = xcalloc((size_t)hdr.width * (size_t)hdr.height, 4);
+	const uint32_t *src = cg_data->pixels;
+	for (int64_t y = y0; x0 < x1 && y < y1; y++) {
+		memcpy(pixels + y * hdr.width + x0,
+				src + (y - hdr.y) * src_w + (x0 - hdr.x),
+				(size_t)(x1 - x0) * 4);
 	}
+	cg->type = ALCG_PCF;
 	cg->pixels = pixels;
 	pcf_init_metrics(&hdr, &cg->metrics);
 
@@ -163,8 +183,9 @@ bool pcf_get_metrics(const uint8_t *data, size_t size, struct cg_metrics *dst)
 	struct pcf_header hdr = {0};
 	struct buffer in;
 	buffer_init(&in, (uint8_t*)data, size);
-	if (!pcf_read_pcf(&in, &hdr))
-		return false;
-	pcf_init_metrics(&hdr, dst);
-	return true;
+	bool ok = pcf_read_pcf(&in, &hdr);
+	if (ok)
+		pcf_init_metrics(&hdr, dst);
+	pcf_header_free(&hdr);
+	return ok;
 }

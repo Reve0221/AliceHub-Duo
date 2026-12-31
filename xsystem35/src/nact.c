@@ -44,6 +44,7 @@
 #include "menu.h"
 #include "hankaku.h"
 #include "music.h"
+#include "volume.h"
 
 /*
 
@@ -166,6 +167,8 @@ void nact_main() {
 static void nact_callback() {
 	if (sys_is_quit_requested())
 		nact_quit(false);
+	gfx_servicePendingScreenshot();
+	volume_poll_user_overrides();
 	mus_update();
 	if (nact->is_va_animation) {
 		va_animation();
@@ -173,7 +176,7 @@ static void nact_callback() {
 	if (nact->is_cursor_animation) {
 		/* cursor animation */
 	}
-#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS)
+#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && !defined(ALICEHUB_OHOS)
 	if (nact->is_quit && !nact->restart) {
 		sys_exit(0);
 	}

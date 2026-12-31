@@ -15,11 +15,13 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 #include <time.h>
 
 #include "system4.h"
 #include "system4/ain.h"
+#include "system4/buffer.h"
 #include "system4/cg.h"
 #include "system4/string.h"
 
@@ -39,6 +41,7 @@
 #include "xsystem4.h"
 #include "modifier.h"
 #include "vm.h"
+#include "CharSpriteManager.h"
 
 static enum sprite_engine_type engine_type = UNINITIALIZED_SPRITE_ENGINE;
 static struct sact_sprite **sprites = NULL;
@@ -50,6 +53,7 @@ static const struct ain *s_update_view_ain = NULL;
 static bool s_update_view_present = false;
 static uint32_t s_last_update_ms = 0;
 static bool s_has_last_update = false;
+static uint32_t s_last_idle_mod_ms = 0;
 
 static struct sact_sprite *sact_alloc_sprite(int sp)
 {
@@ -111,29 +115,29 @@ static void sact_on_gl_reset(void *user)
 	if (sprites[-1]) {
 		Texture *ms = gfx_main_surface();
 		sprites[-1]->texture = *ms;
-		gfx_remap_texture(&sprites[-1]->text.texture);
+		bool had_text = sprites[-1]->text.texture.handle != 0;
+		bool text_ok = gfx_remap_texture(&sprites[-1]->text.texture);
+		if (had_text && !text_ok && sprites[-1]->text.nr_ops > 0)
+			sprite_text_refresh_font_scale(sprites[-1]);
 		sprite_dirty(sprites[-1]);
 	}
 	for (int i = 0; i < nr_sprites; i++) {
 		struct sact_sprite *sp = sprites[i];
 		if (!sp)
 			continue;
-		bool had_cg = sp->cg_no > 0;
 		bool remap_ok = gfx_remap_texture(&sp->texture);
-		gfx_remap_texture(&sp->text.texture);
-		if (!remap_ok && had_cg) {
-			struct cg *cg = asset_cg_load(sp->cg_no);
-			if (cg) {
-				gfx_init_texture_with_cg(&sp->texture, cg);
-				cg_free(cg);
-			}
-		}
+		bool had_text = sp->text.texture.handle != 0;
+		bool text_ok = gfx_remap_texture(&sp->text.texture);
+		if (!remap_ok && sp->sp.in_scene)
+			sprite_reload_cg(sp);
+		if (had_text && !text_ok && sp->text.nr_ops > 0)
+			sprite_text_refresh_font_scale(sp);
 		sprite_dirty(sp);
 	}
 	scene_dirty();
 }
 
-int sact_init(possibly_unused int cg_cache_size, enum sprite_engine_type engine)
+int sact_init(int cg_cache_size, enum sprite_engine_type engine)
 {
 	if (engine_type != UNINITIALIZED_SPRITE_ENGINE) {
 		if (engine_type != engine)
@@ -142,6 +146,7 @@ int sact_init(possibly_unused int cg_cache_size, enum sprite_engine_type engine)
 		return 1;
 	}
 	engine_type = engine;
+	sprite_cg_cache_configure(cg_cache_size);
 
 	gfx_init();
 	gfx_font_init();
@@ -185,16 +190,19 @@ static int SACTDX_Init(possibly_unused void *imain_system, int cg_cache_size)
 void sact_ModuleFini(void)
 {
 	sact_SP_DeleteAll();
+	sprite_cg_cache_clear();
 	audio_reset();
 	s_update_view_ain = NULL;
 	s_update_view_present = false;
+	next_z2 = 0;
 	s_last_update_ms = 0;
 	s_has_last_update = false;
+	s_last_idle_mod_ms = 0;
 	StoatSpriteEngine_SYSTEM_SetConfigOverFrameRateSleep(true);
 	StoatSpriteEngine_SYSTEM_SetReadMessageSkipping(false);
 }
 
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 void sact_end_session(void)
 {
 	if (sprites) {
@@ -207,15 +215,19 @@ void sact_end_session(void)
 		}
 		free(sprites - 1);
 	}
+	sprite_cg_cache_reset();
 	sprites = NULL;
 	nr_sprites = 0;
 	engine_type = UNINITIALIZED_SPRITE_ENGINE;
 	view_mode = 0;
 	use_power2_texture = false;
+	next_z2 = 0;
 	s_update_view_ain = NULL;
 	s_update_view_present = false;
 	s_last_update_ms = 0;
 	s_has_last_update = false;
+	s_last_idle_mod_ms = 0;
+	CharSpriteManager_Clear();
 	StoatSpriteEngine_SYSTEM_SetConfigOverFrameRateSleep(true);
 	StoatSpriteEngine_SYSTEM_SetReadMessageSkipping(false);
 }
@@ -264,7 +276,6 @@ static bool sact_ain_has_update_view(void)
 
 int sact_Update(void)
 {
-	static uint32_t s_last_idle_mod_ms = 0;
 	handle_events();
 	sprite_call_plugins();
 	if (scene_is_dirty) {
@@ -292,7 +303,14 @@ int sact_Update(void)
 			if (s_has_last_update) {
 				uint32_t elapsed = now - s_last_update_ms;
 				if (elapsed < 16) {
+#ifdef __EMSCRIPTEN__
+					if (vm_get_game_speed_percent() == 100)
+						gfx_wasm_wait_vsync();
+					else
+						gfx_idle_frame_sleep(16 - elapsed);
+#else
 					gfx_idle_frame_sleep(16 - elapsed);
+#endif
 					now = SDL_GetTicks();
 				}
 			}
@@ -312,6 +330,11 @@ int sact_Effect(int type, int time, possibly_unused int key)
 	scene_is_dirty = false;
 	if (time <= 0) {
 		effect_fini();
+		if (scene_is_dirty) {
+			sprite_call_plugins();
+			scene_render();
+			scene_is_dirty = false;
+		}
 		gfx_clear_frame_presented();
 		gfx_swap();
 		gfx_mark_frame_presented();
@@ -326,7 +349,12 @@ int sact_Effect(int type, int time, possibly_unused int key)
 		effect_update((float)t / (float)time);
 		uint32_t t2 = (uint32_t)vm_time() - start;
 		if (t2 < t + 16) {
+#ifdef __EMSCRIPTEN__
+			if (vm_get_game_speed_percent() < 100)
+				vm_sleep((int)(t + 16 - t2));
+#else
 			vm_sleep((int)(t + 16 - t2));
+#endif
 			t = (uint32_t)vm_time() - start;
 		} else {
 			t = t2;
@@ -334,13 +362,22 @@ int sact_Effect(int type, int time, possibly_unused int key)
 	}
 
 	effect_fini();
+	if (scene_is_dirty) {
+		sprite_call_plugins();
+		scene_render();
+		scene_is_dirty = false;
+	}
 	gfx_clear_frame_presented();
 	gfx_swap();
 	gfx_mark_frame_presented();
 	return 1;
 }
 
-HLL_WARN_UNIMPLEMENTED(1, int, SACT2, EffectSetMask, int cg);
+static int SACT2_EffectSetMask(int cg)
+{
+	return effect_set_mask(cg);
+}
+
 //int SACT2_EffectSetMaskSP(int sp);
 
 void sact_QuakeScreen(int amp_x, int amp_y, int time, int key)
@@ -371,7 +408,12 @@ void sact_QuakeScreen(int amp_x, int amp_y, int time, int key)
 		gfx_swap();
 		uint32_t t2 = (uint32_t)vm_time() - start;
 		if (t2 < t + 16) {
+#ifdef __EMSCRIPTEN__
+			if (vm_get_game_speed_percent() < 100)
+				vm_sleep((int)(t + 16 - t2));
+#else
 			vm_sleep((int)(t + 16 - t2));
+#endif
 			t = (uint32_t)vm_time() - start;
 		} else {
 			t = t2;
@@ -731,12 +773,32 @@ static void sact_text_metrics_to_text_style(struct text_style *ts, union vm_valu
 	};
 }
 
+static bool sact_font_refresh_cb_registered = false;
+
+static void sact_refresh_live_font_scale(void)
+{
+	if (!sprites)
+		return;
+	if (sprites[-1] && sprites[-1]->text.nr_ops > 0)
+		sprite_text_refresh_font_scale(sprites[-1]);
+	for (int i = 0; i < nr_sprites; i++) {
+		struct sact_sprite *sp = sprites[i];
+		if (sp && sp->text.nr_ops > 0)
+			sprite_text_refresh_font_scale(sp);
+	}
+	scene_dirty();
+}
+
 int _sact_SP_TextDraw(int sp_no, struct string *text, struct text_style *ts)
 {
 	// XXX: In AliceSoft's implementation, this function succeeds even with
 	//      a negative sp_no...
 	struct sact_sprite *sp = sact_get_sprite(sp_no);
 	if (!sp || !sp->rect.w || !sp->rect.h) return 0;
+	if (!sact_font_refresh_cb_registered) {
+		sact_font_refresh_cb_registered = true;
+		gfx_register_font_scale_refresh_callback(sact_refresh_live_font_scale);
+	}
 	sprite_text_draw(sp, text, ts);
 	return 1;
 }
@@ -861,7 +923,7 @@ int sact_CG_GetMetrics(int cg_no, struct page **page)
 		return 0;
 	union vm_value *cgm = (*page)->values;
 	struct cg_metrics metrics;
-	if (!asset_cg_get_metrics(cg_no, &metrics))
+	if (!sprite_cg_cache_get_metrics_by_id(cg_no, &metrics) && !asset_cg_get_metrics(cg_no, &metrics))
 		return 0;
 	cgm[0].i = metrics.w;
 	cgm[1].i = metrics.h;
@@ -1263,6 +1325,273 @@ bool sact_DX_GetUsePower2Texture(void)
 void sact_DX_SetUsePower2Texture(bool use)
 {
 	use_power2_texture = use;
+}
+
+uint8_t *sact_quicksave_write(size_t *len_out)
+{
+	if (!len_out)
+		return NULL;
+	*len_out = 0;
+	if (engine_type == UNINITIALIZED_SPRITE_ENGINE || !sprites)
+		return NULL;
+
+	struct buffer w;
+	buffer_init(&w, NULL, 0);
+	buffer_write_int32(&w, 1); // version
+	buffer_write_int32(&w, next_z2);
+	buffer_write_int32(&w, view_mode);
+	size_t count_pos = w.index;
+	buffer_write_int32(&w, 0);
+
+	int count = 0;
+	for (int i = 0; i < nr_sprites; i++) {
+		struct sact_sprite *sp = sprites[i];
+		if (!sp || sp->plugin)
+			continue;
+		buffer_write_int32(&w, sp->no);
+		buffer_write_int32(&w, sp->sp.z);
+		buffer_write_int32(&w, sp->sp.z2);
+		uint8_t flags = 0;
+		if (sp->sp.hidden) flags |= 1u << 0;
+		if (sp->sp.has_pixel) flags |= 1u << 1;
+		if (sp->sp.has_alpha) flags |= 1u << 2;
+		if (sp->suspended) flags |= 1u << 3;
+		buffer_write_int8(&w, flags);
+
+		buffer_write_int8(&w, sp->color.r);
+		buffer_write_int8(&w, sp->color.g);
+		buffer_write_int8(&w, sp->color.b);
+		buffer_write_int8(&w, sp->color.a);
+		buffer_write_int8(&w, sp->multiply_color.r);
+		buffer_write_int8(&w, sp->multiply_color.g);
+		buffer_write_int8(&w, sp->multiply_color.b);
+		buffer_write_int8(&w, sp->multiply_color.a);
+		buffer_write_int8(&w, sp->add_color.r);
+		buffer_write_int8(&w, sp->add_color.g);
+		buffer_write_int8(&w, sp->add_color.b);
+		buffer_write_int8(&w, sp->add_color.a);
+
+		buffer_write_int32(&w, sp->blend_rate);
+		buffer_write_int32(&w, (int32_t)sp->draw_method);
+		buffer_write_int32(&w, sp->cg_no);
+
+		buffer_write_int32(&w, sp->rect.x);
+		buffer_write_int32(&w, sp->rect.y);
+		buffer_write_int32(&w, sp->rect.w);
+		buffer_write_int32(&w, sp->rect.h);
+		buffer_write_int32(&w, sp->surface_area.x);
+		buffer_write_int32(&w, sp->surface_area.y);
+		buffer_write_int32(&w, sp->surface_area.w);
+		buffer_write_int32(&w, sp->surface_area.h);
+
+		buffer_write_int32(&w, sp->text.home.x);
+		buffer_write_int32(&w, sp->text.home.y);
+		buffer_write_int32(&w, sp->text.pos.x);
+		buffer_write_int32(&w, sp->text.pos.y);
+		buffer_write_int32(&w, sp->text.char_space);
+		buffer_write_int32(&w, sp->text.line_space);
+		buffer_write_int32(&w, sp->text.current_line_height);
+		uint32_t text_len = (sp->text.str && sp->text.str->size > 0) ? (uint32_t)sp->text.str->size : 0;
+		buffer_write_int32(&w, text_len);
+		if (text_len > 0)
+			buffer_write_bytes(&w, (const uint8_t *)sp->text.str->text, text_len);
+
+		if (!gfx_remap_texture(&sp->texture))
+			sprite_reload_cg(sp);
+		bool has_tex = sp->texture.handle && sp->texture.w > 0 && sp->texture.h > 0 &&
+		               sp->texture.w <= 4096 && sp->texture.h <= 4096;
+		buffer_write_int8(&w, has_tex ? 1 : 0);
+		if (has_tex) {
+			void *pixels = gfx_get_pixels(&sp->texture);
+			buffer_write_int32(&w, sp->texture.w);
+			buffer_write_int32(&w, sp->texture.h);
+			buffer_write_bytes(&w, (const uint8_t *)pixels, (size_t)sp->texture.w * (size_t)sp->texture.h * 4);
+			free(pixels);
+		}
+
+		gfx_remap_texture(&sp->text.texture);
+		bool has_text_tex = sp->text.texture.handle && sp->text.texture.w > 0 && sp->text.texture.h > 0 &&
+		                    sp->text.texture.w <= 4096 && sp->text.texture.h <= 4096;
+		buffer_write_int8(&w, has_text_tex ? 1 : 0);
+		if (has_text_tex) {
+			void *pixels = gfx_get_pixels(&sp->text.texture);
+			buffer_write_int32(&w, sp->text.texture.w);
+			buffer_write_int32(&w, sp->text.texture.h);
+			buffer_write_bytes(&w, (const uint8_t *)pixels, (size_t)sp->text.texture.w * (size_t)sp->text.texture.h * 4);
+			free(pixels);
+		}
+
+		count++;
+	}
+	if (count == 0) {
+		free(w.buf);
+		return NULL;
+	}
+	buffer_write_int32_at(&w, count_pos, (uint32_t)count);
+	*len_out = w.index;
+	return w.buf;
+}
+
+bool sact_quickload_read(const uint8_t *data, size_t len)
+{
+	if (engine_type == UNINITIALIZED_SPRITE_ENGINE || !sprites)
+		return (!data || len == 0);
+
+	// Pass 1: validate entire payload before mutating live sprites
+	if (data && len > 0) {
+		struct buffer vr;
+		buffer_init(&vr, (uint8_t *)data, len);
+		if (buffer_remaining(&vr) < 16)
+			return false;
+		int32_t ver = buffer_read_int32(&vr);
+		(void)buffer_read_int32(&vr);
+		(void)buffer_read_int32(&vr);
+		int32_t count = buffer_read_int32(&vr);
+		if (ver != 1 || count < 0 || count > 65536)
+			return false;
+		for (int i = 0; i < count; i++) {
+			// 3*i32 + 13*u8 + 19*i32 = 12 + 13 + 76 = 101 bytes fixed before text bytes
+			if (buffer_remaining(&vr) < 101)
+				return false;
+			int32_t sp_no = buffer_read_int32(&vr);
+			if (sp_no < 0 || sp_no > 65536)
+				return false;
+			buffer_skip(&vr, 93);
+			uint32_t text_len = (uint32_t)buffer_read_int32(&vr);
+			if (text_len > 1024 * 1024 || buffer_remaining(&vr) < text_len + 1)
+				return false;
+			buffer_skip(&vr, text_len);
+			uint8_t has_tex = buffer_read_u8(&vr);
+			if (has_tex) {
+				if (buffer_remaining(&vr) < 8)
+					return false;
+				int32_t tw = buffer_read_int32(&vr);
+				int32_t th = buffer_read_int32(&vr);
+				if (tw <= 0 || th <= 0 || tw > 4096 || th > 4096)
+					return false;
+				size_t pbytes = (size_t)tw * (size_t)th * 4;
+				if (buffer_remaining(&vr) < pbytes)
+					return false;
+				buffer_skip(&vr, pbytes);
+			}
+			if (buffer_remaining(&vr) < 1)
+				return false;
+			uint8_t has_text_tex = buffer_read_u8(&vr);
+			if (has_text_tex) {
+				if (buffer_remaining(&vr) < 8)
+					return false;
+				int32_t tw = buffer_read_int32(&vr);
+				int32_t th = buffer_read_int32(&vr);
+				if (tw <= 0 || th <= 0 || tw > 4096 || th > 4096)
+					return false;
+				size_t pbytes = (size_t)tw * (size_t)th * 4;
+				if (buffer_remaining(&vr) < pbytes)
+					return false;
+				buffer_skip(&vr, pbytes);
+			}
+		}
+		if (buffer_remaining(&vr) != 0)
+			return false;
+	}
+
+	// Pass 2: clear existing non-plugin sprites and restore
+	for (int i = 0; i < nr_sprites; i++) {
+		if (sprites[i] && !sprites[i]->plugin)
+			sact_free_sprite(sprites[i]);
+	}
+	if (!data || len == 0) {
+		scene_dirty();
+		return true;
+	}
+
+	struct buffer r;
+	buffer_init(&r, (uint8_t *)data, len);
+	(void)buffer_read_int32(&r);
+	next_z2 = buffer_read_int32(&r);
+	view_mode = buffer_read_int32(&r);
+	int32_t count = buffer_read_int32(&r);
+
+	for (int i = 0; i < count; i++) {
+		int32_t sp_no = buffer_read_int32(&r);
+		int32_t z = buffer_read_int32(&r);
+		int32_t z2 = buffer_read_int32(&r);
+		uint8_t flags = buffer_read_u8(&r);
+
+		struct sact_sprite *sp = sact_get_sprite(sp_no);
+		if (!sp)
+			return false;
+		sprite_init_custom(sp);
+
+		sp->color.r = buffer_read_u8(&r);
+		sp->color.g = buffer_read_u8(&r);
+		sp->color.b = buffer_read_u8(&r);
+		sp->color.a = buffer_read_u8(&r);
+		sp->multiply_color.r = buffer_read_u8(&r);
+		sp->multiply_color.g = buffer_read_u8(&r);
+		sp->multiply_color.b = buffer_read_u8(&r);
+		sp->multiply_color.a = buffer_read_u8(&r);
+		sp->add_color.r = buffer_read_u8(&r);
+		sp->add_color.g = buffer_read_u8(&r);
+		sp->add_color.b = buffer_read_u8(&r);
+		sp->add_color.a = buffer_read_u8(&r);
+
+		sp->blend_rate = buffer_read_int32(&r);
+		sp->draw_method = (enum draw_method)buffer_read_int32(&r);
+		sp->cg_no = buffer_read_int32(&r);
+
+		sp->rect.x = buffer_read_int32(&r);
+		sp->rect.y = buffer_read_int32(&r);
+		sp->rect.w = buffer_read_int32(&r);
+		sp->rect.h = buffer_read_int32(&r);
+		sp->surface_area.x = buffer_read_int32(&r);
+		sp->surface_area.y = buffer_read_int32(&r);
+		sp->surface_area.w = buffer_read_int32(&r);
+		sp->surface_area.h = buffer_read_int32(&r);
+
+		sp->text.home.x = buffer_read_int32(&r);
+		sp->text.home.y = buffer_read_int32(&r);
+		sp->text.pos.x = buffer_read_int32(&r);
+		sp->text.pos.y = buffer_read_int32(&r);
+		sp->text.render_pos_x = (float)sp->text.pos.x;
+		sp->text.char_space = buffer_read_int32(&r);
+		sp->text.line_space = buffer_read_int32(&r);
+		sp->text.current_line_height = buffer_read_int32(&r);
+		uint32_t text_len = (uint32_t)buffer_read_int32(&r);
+		if (sp->text.str) {
+			free_string(sp->text.str);
+			sp->text.str = NULL;
+		}
+		if (text_len > 0) {
+			sp->text.str = make_string((const char *)buffer_data(&r), text_len);
+			buffer_skip(&r, text_len);
+		}
+
+		uint8_t has_tex = buffer_read_u8(&r);
+		if (has_tex) {
+			int32_t tw = buffer_read_int32(&r);
+			int32_t th = buffer_read_int32(&r);
+			size_t pbytes = (size_t)tw * (size_t)th * 4;
+			gfx_init_texture_with_pixels(&sp->texture, tw, th, buffer_data(&r));
+			buffer_skip(&r, pbytes);
+		}
+		uint8_t has_text_tex = buffer_read_u8(&r);
+		if (has_text_tex) {
+			int32_t tw = buffer_read_int32(&r);
+			int32_t th = buffer_read_int32(&r);
+			size_t pbytes = (size_t)tw * (size_t)th * 4;
+			gfx_init_texture_with_pixels(&sp->text.texture, tw, th, buffer_data(&r));
+			buffer_skip(&r, pbytes);
+		}
+
+		sp->sp.has_pixel = (flags & (1u << 1)) != 0;
+		sp->sp.has_alpha = (flags & (1u << 2)) != 0;
+		sp->suspended = (flags & (1u << 3)) != 0;
+		sprite_set_z2(sp, z, z2);
+		sprite_set_show(sp, (flags & (1u << 0)) == 0);
+		sprite_dirty(sp);
+	}
+	scene_dirty();
+	return true;
 }
 
 #define SACT2_EXPORTS \

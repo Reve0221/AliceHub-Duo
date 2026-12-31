@@ -373,6 +373,9 @@ GL_APICALL GLboolean GL_APIENTRY glIsTexture(GLuint id) { return id ? GL_TRUE : 
 GL_APICALL void GL_APIENTRY glTexImage2D(GLenum t, GLint l, GLint ifmt, GLsizei w, GLsizei h, GLint b, GLenum f, GLenum ty, const void *p) {
     (void)t; (void)l; (void)ifmt; (void)w; (void)h; (void)b; (void)f; (void)ty; (void)p;
 }
+GL_APICALL void GL_APIENTRY glTexSubImage2D(GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum ty, const void *p) {
+    (void)t; (void)l; (void)x; (void)y; (void)w; (void)h; (void)f; (void)ty; (void)p;
+}
 GL_APICALL void GL_APIENTRY glTexParameteri(GLenum t, GLenum p, GLint v) { (void)t; (void)p; (void)v; }
 GL_APICALL void GL_APIENTRY glUseProgram(GLuint p) { (void)p; }
 GL_APICALL GLint GL_APIENTRY glGetUniformLocation(GLuint p, const GLchar *n) { (void)p; (void)n; return 0; }
@@ -422,7 +425,7 @@ bool kiwi_unprepare_sound(int ch) { (void)ch; return false; }
 int main(void) {
     struct movie_context *mc = xcalloc(1, sizeof(*mc));
     mc->voice = -1; // Simulate EOF / voice already cleared
-    mc->plm_playing = false;
+    mc->playing = false;
     movie_set_volume(mc, 50);
     assert(g_set_vol_stream_calls == 1);
     movie_free(mc);
@@ -759,7 +762,10 @@ int main(int argc, char **argv) {
         rend3d = (ROOT / "src/3d/renderer.c").read_text(encoding="utf-8")
         self.assertGreaterEqual(rend3d.count("glm_mat4_pick3"), 4)
         self.assertNotIn("glUniformMatrix3fv(s->normal_transform, 1, GL_FALSE, normal_transform[0])", rend3d.replace("mat3 normal_transform;", ""))
-        self.assertIn("glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);\n\tglViewport(0, 0, texture->w, texture->h);", rend3d.replace("\r\n", "\n"))
+        self.assertRegex(
+            rend3d.replace("\r\n", "\n"),
+            r"glBindFramebuffer\(GL_DRAW_FRAMEBUFFER, (?:r->)?fbo\);[\s\S]{0,900}glViewport\(0, 0, texture->w, texture->h\);",
+        )
 
         # 3. Verify 3d/parser.c guards & 3d/model.c sphere index stride at runtime
         harness = r"""
@@ -882,7 +888,8 @@ int main(void) {
         self.assertIn("ry > 0 ? (int)((rand() % ry", eff_src)
 
         draw_src = (ROOT / "src/draw.c").read_text(encoding="utf-8")
-        self.assertGreaterEqual(draw_src.count("if (!dst || !src || w <= 0 || h <= 0)"), 7)
+        guarded = re.findall(r"if \(!dst \|\| !src \|\|[^\n]* w <= 0 \|\| h <= 0\)", draw_src)
+        self.assertGreaterEqual(len(guarded), 7)
         self.assertIn("if (!dst || !src || dst->w <= 0 || dst->h <= 0)", draw_src)
         self.assertIn("if (!dst || dst->w <= 0 || dst->h <= 0)", draw_src)
 
@@ -906,6 +913,8 @@ int main(void) {
 // Stubs for CGManager.c
 bool asset_manager_load_archive(enum asset_type type, const char *name) { (void)type; (void)name; return true; }
 bool asset_exists_by_name(enum asset_type type, const char *name, int *no) { (void)type; (void)name; (void)no; return true; }
+void sprite_cg_cache_configure(int cg_cache_size) { (void)cg_cache_size; }
+bool sprite_cg_cache_get_metrics_by_name(const char *name, struct cg_metrics *dst) { (void)name; (void)dst; return false; }
 bool asset_cg_get_metrics_by_name(const char *name, struct cg_metrics *dst) {
     (void)name;
     memset(dst, 0, sizeof(*dst));
@@ -1065,8 +1074,10 @@ int main(void) {
 
         # 2. Verify iOS teardown ordering in system4.c, vm.c, parts.c, input.c, modifier.c, HLL _ModuleFini
         sys4_src = (ROOT / "src/system4.c").read_text(encoding="utf-8")
-        ios_main = sys4_src[sys4_src.index("int xsystem4_main"):]
-        pos_setjmp = ios_main.index("if (setjmp(target) == 0)")
+        xsystem4_main_src = sys4_src[sys4_src.index("int xsystem4_main"):]
+        pos_setjmp = xsystem4_main_src.index("if (setjmp(target) == 0)")
+        ios_teardown_start = xsystem4_main_src.index("#else", pos_setjmp)
+        ios_main = xsystem4_main_src[ios_teardown_start:]
         pos_clear_exit = ios_main.index("sys_exit_handler = NULL;")
         pos_ini_abort = ios_main.index("ini_abort_parse();")
         pos_audio_end = ios_main.index("audio_end_session();")
@@ -1074,13 +1085,13 @@ int main(void) {
         pos_input_end = ios_main.index("input_end_session();")
         pos_gfx_fini = ios_main.index("gfx_fini();")
         pos_free_ain = ios_main.index("free(resolved_ain_path);")
-        self.assertLess(pos_setjmp, pos_clear_exit)
+        self.assertLess(pos_setjmp, ios_teardown_start)
         self.assertLess(pos_clear_exit, pos_ini_abort)
         self.assertLess(pos_ini_abort, pos_audio_end)
         self.assertLess(pos_audio_end, pos_vm_end)
         self.assertLess(pos_input_end, pos_gfx_fini)
         self.assertGreater(pos_free_ain, pos_gfx_fini)
-        self.assertGreaterEqual(ios_main.count("set_utf8_release(false);"), 2)
+        self.assertGreaterEqual(xsystem4_main_src.count("set_utf8_release(false);"), 2)
 
         ini_src = (LIBSYS4_SRC / "ini.c").read_text(encoding="utf-8")
         ini_hdr = (LIBSYS4_INC / "system4/ini.h").read_text(encoding="utf-8")

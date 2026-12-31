@@ -52,6 +52,9 @@ SDL_Surface *gfx_createSurfaceView(SDL_Surface *sf, int x, int y, int w, int h);
 void gfx_updateArea(SDL_Rect *src, SDL_Point *dst);
 void gfx_updateAll(SDL_Rect *view_rect);
 void gfx_requestRedraw(void);
+struct xsystem35_upscaler_config;
+void gfx_requestUpscalerReload(void);
+void gfx_setUpscalerConfig(const struct xsystem35_upscaler_config *cfg);
 void gfx_handleRenderReset(void);
 void gfx_resetDrawState(void);
 void gfx_updateScreen(void);
@@ -94,14 +97,21 @@ void gfx_FlipSurfaceHorizontal(SDL_Surface *s);
 void gfx_FlipSurfaceVertical(SDL_Surface *s);
 
 bool save_screenshot(const char* path);
+void gfx_servicePendingScreenshot(void);
+void gfx_cancelPendingScreenshot(void);
 
 void gfx_android_on_background(void);
 void gfx_android_on_foreground(void);
+#ifdef ALICEHUB_OHOS
+void gfx_ohos_on_background(void);
+#endif
 void gfx_reset_frame_pacer(void);
 void gfx_android_delay(Uint32 ms);
-void gfx_android_pre_present(void);
+void gfx_android_wait_idle(void);
 void gfx_android_on_pre_swap(void);
 void gfx_android_post_present_wait(void);
+void gfx_desktop_on_pre_swap(void);
+void gfx_desktop_post_present_wait(void);
 uint64_t gfx_android_get_rendered_frame_count(void);
 
 #endif /* __GFX_H__ */

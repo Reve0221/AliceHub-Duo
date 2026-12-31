@@ -6,9 +6,11 @@ Guidance for coding agents working in **AliceHub-Duo** (`Reve0221/AliceHub-Duo`)
 
 - `project/` — Android app (`arm64-v8a`, Kotlin/Java, Gradle, `minSdk 26`, `targetSdk 34`).
 - `archive_jni/` — Native `libarchive` JNI bridge for archive extraction.
+- `sync_jni/` — Native cloud-sync JNI bridge (`libsmb2`, `libnfs`, `libssh2`, `mbedtls`) for SMB/NFS/SFTP save sync.
 - `xsystem4/` — System 4.x engine (C, SDL2 + OpenGL ES); `xsystem4/subprojects/libsys4/` holds format parsers (`.ain`, `.afa`, `.ex`, `.acx`, `.flat`, savefiles).
 - `xsystem35/` — System 3.5–3.9 engine (`xsystem35-sdl2`, C + SDL2).
-- `cmake/system3/` — System 1–3 (`system3-sdl2`) Android build integration.
+- `cmake/system3/` — System 1–3 (`system3-sdl2`) Android build integration; `cmake/android/`, `cmake/sync/`, `cmake/sdl_upscaler.*`, `cmake/sdl_png_save.h` hold shared Android/native helpers.
+- `data/` — Shared catalog metadata (`official_store_links.json`).
 - `build-shared-libs.sh`, `CMakeLists.txt`, `collect-licenses.sh` — Android NDK + CMake native `.so` build & license staging.
 - `docs/` — Android test data (`game-sort-vndb-snapshot.json`) and design notes.
 

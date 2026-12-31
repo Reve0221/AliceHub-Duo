@@ -17,6 +17,8 @@
 #ifndef SYSTEM4_PARTS_INTERNAL_H
 #define SYSTEM4_PARTS_INTERNAL_H
 
+#include <limits.h>
+#include <math.h>
 #include <cglm/types.h>
 #include "system4/flat.h"
 #include "gfx/gfx.h"
@@ -95,12 +97,20 @@ struct parts_text_char {
 	Texture t;
 	Texture t_edge;
 	char ch[4];
+	char display_ch[4];
 	int advance;
+	unsigned height;
+	float orig_advance;
+	unsigned orig_height;
 	int cache_idx;
 	Point off;
 	Point pad;
 	// Message-window timing; ordinary Parts text ignores these fields.
 	double fade_start, fade_time;
+	Rectangle t_rect;
+	Rectangle t_edge_rect;
+	uint32_t cache_gen;
+	size_t raw_offset;
 };
 
 struct parts_text_line {
@@ -109,7 +119,11 @@ struct parts_text_line {
 	int cap_chars;
 	unsigned height;
 	float width;
+	unsigned orig_height;
+	float orig_width;
 	int line_space;
+	int align;
+	size_t raw_offset;
 };
 
 enum parts_type {
@@ -155,15 +169,22 @@ struct parts_cg {
 
 struct parts_text {
 	struct parts_common common;
+	int orig_w;
+	int orig_h;
+	int layout_width_limit; // Optional bound on the width reported to the script.
 	unsigned nr_lines;
 	struct parts_text_line *lines;
+	struct string *raw_text;
 	int line_space;
 	struct { float x; int y; } cursor;
 	struct text_style ts;
 	struct text_style ruby_ts;
+	float x_offset;
+	bool use_float_coordinates;
 	int ruby_char_space;
 	int show_time;
 	int text_pos;
+	int en_wrap_width;
 	bool enable_tag;
 	bool fixed;
 	bool count_return;
@@ -284,6 +305,7 @@ struct parts_cp_text {
 	struct string *text;
 	int x, y;
 	int line_space;
+	float x_offset;
 	struct text_style style;
 };
 
@@ -332,11 +354,38 @@ struct parts_cp_op {
 	};
 };
 
+struct parts_cp_single_char {
+	enum parts_cp_op_type create_type;
+	int create_w;
+	int create_h;
+	bool has_clear_fill;
+	enum parts_cp_op_type clear_fill_type;
+	struct parts_cp_fill clear_fill;
+	enum parts_cp_op_type text_op_type;
+	struct parts_cp_text text;
+};
+
 struct parts_construction_process {
 	struct parts_common common;
 	TAILQ_HEAD(, parts_cp_op) ops;
 	bool needs_build;
 	bool needs_pixel_snapshot;
+	bool single_char_valid;
+	char single_char_raw[4];
+	char single_char_display[4];
+	struct parts_cp_single_char *single_char_snap;
+	// Incremental build tracking for self-contained construction processes.
+	struct parts_cp_op *built_tail;
+	bool built_valid;
+	bool built_is_rgb;
+	bool built_preserve_blur;
+	bool built_fresh_create_rgba;
+	bool built_has_text;
+	int built_font_scale;
+	int built_letter_spacing;
+	bool built_overflow_guard;
+	GLuint built_tex_handle;
+	uint32_t built_ctx_gen;
 };
 
 enum parts_flash_blend_mode {
@@ -428,6 +477,13 @@ struct flat_stop_motion_frames {
 	int count;
 };
 
+struct flat_regions {
+	int count;
+	Rectangle rects[16];
+};
+
+struct flat_regions *flat_regions_build(const uint8_t *rgba, int w, int h);
+
 struct parts_flat_asset {
 	char *name;
 	size_t name_len;
@@ -450,6 +506,7 @@ struct parts_flat_asset {
 	bool origin_centered;
 	struct parts_flat_asset *prev;
 	struct parts_flat_asset *next;
+	struct flat_regions **regions;
 };
 
 struct parts_flat {
@@ -471,6 +528,8 @@ struct parts_flat {
 	struct string **proxy_cg_names;
 	// Indexed by library index. Only entries for STOP_MOTION libraries have lib_indices populated.
 	struct flat_stop_motion_frames *stop_motion_frames;
+	struct string **disabled_layers;
+	size_t nr_disabled_layers;
 };
 
 struct movie_context;
@@ -590,6 +649,9 @@ struct parts_scrollbar {
 
 struct parts_message_window {
 	bool active, fixed, key_show;
+	bool enable_word_wrap;
+	bool wrap_explicitly_set;
+	bool no_area_clip;
 	bool use_read_color;
 	SDL_Color read_color;
 	int inactive_color[3], text_origin, text_speed, flat_wait_frame;
@@ -611,6 +673,7 @@ struct parts {
 	TAILQ_ENTRY(parts) parts_list_entry;
 	TAILQ_ENTRY(parts) child_list_entry;
 	TAILQ_ENTRY(parts) dirty_list_entry;
+	TAILQ_ENTRY(parts) scrollbar_list_entry;
 	struct parts_list_head children;
 	struct parts_params local;
 	struct parts_params global;
@@ -688,6 +751,16 @@ struct parts {
 	mat4 committed_matrix;
 	uint64_t world_matrix_gen;
 	struct parts *world_matrix_self;
+	SDL_FPoint font_scale_offset;
+	float font_scale_fit_x;
+	float font_scale_fit_y;
+	uint64_t font_scale_layout_gen;
+	uint64_t z_seq;
+	bool transform_dirty;
+	bool subtree_dirty;
+	bool in_scrollbar_list;
+	void *activity_owner;
+	int activity_bind_count;
 };
 
 #define PARTS_LIST_FOREACH(iter) TAILQ_FOREACH(iter, &parts_list, parts_list_entry)
@@ -713,7 +786,7 @@ extern bool parts_multi_controller;
 // Select a context only while loading, releasing or rendering that graph. Queue
 // heads stay at fixed addresses, so their intrusive links never need rebasing.
 struct parts_context {
-	struct parts_list_head list, dirty;
+	struct parts_list_head list, dirty, scrollbars;
 	struct hash_table *table;
 	Point origin;
 	struct parts_controller_stack controllers;
@@ -722,9 +795,207 @@ struct parts_context {
 	bool background;
 	struct sprite sprite;
 	int next_free_no;
+	bool z_dirty;
+	uint64_t next_z_seq;
+	uint64_t text_layout_gen;
+	bool full_tree_dirty;
+	bool pending_v2_update;
+	int activity_unlinked_binds;
+	uint32_t ui_transition_gen;
 };
 extern struct parts_context *parts_current;
 extern uint64_t parts_render_gen;
+
+static inline bool parts_subtree_has_text(const struct parts *p)
+{
+	if (!p)
+		return false;
+	for (int i = 0; i < PARTS_NR_STATES; i++) {
+		if (p->states[i].type == PARTS_TEXT)
+			return true;
+		if (p->states[i].type == PARTS_CONSTRUCTION_PROCESS
+				&& p->states[i].cproc.single_char_valid)
+			return true;
+	}
+	struct parts *child;
+	PARTS_FOREACH_CHILD(child, p) {
+		if (parts_subtree_has_text(child))
+			return true;
+	}
+	return false;
+}
+
+static inline void parts_text_layout_dirty(void)
+{
+	if (parts_current)
+		parts_current->text_layout_gen++;
+}
+
+static inline void parts_mark_ui_transition(void)
+{
+	if (parts_current)
+		parts_current->ui_transition_gen++;
+}
+
+static inline uint64_t parts_get_text_layout_gen(void)
+{
+	return parts_current ? (parts_current->text_layout_gen + 1u) : 1u;
+}
+
+#define PARTS_ACTIVITY_MULTI ((void *)(uintptr_t)1)
+
+static inline void parts_activity_bind_part(struct parts *part, void *activity)
+{
+	if (!part)
+		return;
+	if (part->activity_bind_count == 0) {
+		part->activity_owner = activity;
+	} else if (part->activity_owner != activity) {
+		part->activity_owner = PARTS_ACTIVITY_MULTI;
+	}
+	part->activity_bind_count++;
+}
+
+static inline void parts_activity_unbind_part(struct parts *part, void *activity)
+{
+	if (!part || part->activity_bind_count <= 0)
+		return;
+	(void)activity;
+	part->activity_bind_count--;
+	if (part->activity_bind_count == 0)
+		part->activity_owner = NULL;
+}
+
+static inline void parts_scrollbars_ensure_init(struct parts_context *ctx)
+{
+	if (ctx && !ctx->scrollbars.tqh_last)
+		TAILQ_INIT(&ctx->scrollbars);
+}
+
+static inline void parts_mark_subtree_dirty(struct parts *parts)
+{
+	if (!parts)
+		return;
+	parts->subtree_dirty = true;
+	for (struct parts *p = parts->parent; p && !p->subtree_dirty; p = p->parent)
+		p->subtree_dirty = true;
+}
+
+static inline void parts_mark_transform_dirty(struct parts *parts)
+{
+	if (!parts)
+		return;
+	parts->transform_dirty = true;
+	parts_mark_subtree_dirty(parts);
+}
+
+static inline int parts_round_sort_coord(float v)
+{
+	if (!isfinite(v))
+		return 0;
+	if (v > (float)(INT_MAX / 2))
+		return INT_MAX / 2;
+	if (v < (float)(INT_MIN / 2))
+		return INT_MIN / 2;
+	return (int)lroundf(v);
+}
+
+static inline void parts_get_sort_pos(const struct parts *parts, int *out_y, int *out_x)
+{
+	if (!parts_v2) {
+		*out_y = 0;
+		*out_x = 0;
+		return;
+	}
+	*out_y = parts_round_sort_coord(parts->global.pos.y);
+	*out_x = parts_round_sort_coord(parts->global.pos.x);
+}
+
+static inline bool parts_list_le(const struct parts *a, const struct parts *b)
+{
+	if (a->sp.z != b->sp.z)
+		return a->sp.z < b->sp.z;
+	if (a->sp.z2 != b->sp.z2)
+		return a->sp.z2 < b->sp.z2;
+	if (a->sp.use_pos_z_tiebreak != b->sp.use_pos_z_tiebreak)
+		return !a->sp.use_pos_z_tiebreak;
+	if (a->sp.use_pos_z_tiebreak) {
+		if (a->sp.z_sort_y != b->sp.z_sort_y)
+			return a->sp.z_sort_y < b->sp.z_sort_y;
+		if (a->sp.z_sort_x != b->sp.z_sort_x)
+			return a->sp.z_sort_x < b->sp.z_sort_x;
+	}
+	return a->z_seq <= b->z_seq;
+}
+
+static inline void parts_list_ensure_sorted(struct parts_context *ctx)
+{
+	if (!ctx || !ctx->z_dirty)
+		return;
+	ctx->z_dirty = false;
+
+	struct parts *head = ctx->list.tqh_first;
+	if (!head || !head->parts_list_entry.tqe_next)
+		return;
+
+	int insize = 1;
+	for (;;) {
+		struct parts *p = head;
+		struct parts *tail = NULL;
+		head = NULL;
+		int nmerges = 0;
+
+		while (p) {
+			nmerges++;
+			struct parts *q = p;
+			int psize = 0;
+			for (int i = 0; i < insize && q; i++) {
+				psize++;
+				q = q->parts_list_entry.tqe_next;
+			}
+			int qsize = insize;
+
+			while (psize > 0 || (qsize > 0 && q)) {
+				struct parts *e;
+				if (psize == 0) {
+					e = q;
+					q = q->parts_list_entry.tqe_next;
+					qsize--;
+				} else if (qsize == 0 || !q) {
+					e = p;
+					p = p->parts_list_entry.tqe_next;
+					psize--;
+				} else if (parts_list_le(p, q)) {
+					e = p;
+					p = p->parts_list_entry.tqe_next;
+					psize--;
+				} else {
+					e = q;
+					q = q->parts_list_entry.tqe_next;
+					qsize--;
+				}
+				if (tail)
+					tail->parts_list_entry.tqe_next = e;
+				else
+					head = e;
+				tail = e;
+			}
+			p = q;
+		}
+		tail->parts_list_entry.tqe_next = NULL;
+		if (nmerges <= 1)
+			break;
+		insize *= 2;
+	}
+
+	ctx->list.tqh_first = head;
+	struct parts **prev = &ctx->list.tqh_first;
+	for (struct parts *cur = head; cur; cur = cur->parts_list_entry.tqe_next) {
+		cur->parts_list_entry.tqe_prev = prev;
+		prev = &cur->parts_list_entry.tqe_next;
+	}
+	ctx->list.tqh_last = prev;
+}
 
 static inline int parts_get_effective_alpha_clipper(struct parts *parts)
 {
@@ -819,6 +1090,10 @@ void parts_message_window_create(struct parts *parts);
 void parts_message_window_free(struct parts *parts);
 void parts_message_window_rebuild_text(struct parts *parts);
 bool parts_message_window_update(struct parts *parts, int passed_time);
+const char *parts_find_tag_end(const char *p);
+void parts_parse_font_tag(struct parts_text *text, char *tag);
+int parts_parse_pos_tag(const char *arg);
+bool parts_text_wrap_last_char(struct parts_text *t, int max_w, bool word_wrap, int line_align);
 bool parts_state_update(struct parts_state *state, int passed_time);
 struct parts_state *parts_display_state(struct parts *parts);
 struct parts_texture_pixels {
@@ -845,7 +1120,20 @@ void parts_set_mixed_display_text(bool enable);
 void parts_set_allow_mixed_display_text(bool allow);
 bool parts_uses_mixed_display_text(void);
 char *parts_prepare_display_text(const char *text);
+struct parts_mixed_display_ops {
+	bool (*uses_mixed)(void);
+	char *(*prepare_display)(const char *text);
+	bool (*set_text_display)(struct parts *parts, struct parts_text *t, const char *display);
+	bool (*set_cproc_display)(struct parts *parts, struct parts_construction_process *cproc, const char *display);
+};
+void parts_register_mixed_display_ops(const struct parts_mixed_display_ops *ops);
 void parts_text_append(struct parts *parts, struct parts_text *t, struct string *text);
+void parts_text_append_translated(struct parts *parts, struct parts_text *t, struct string *text);
+const char *parts_text_append_display_char_raw(struct parts_text *t, const char *str, const char *display);
+bool parts_text_set_display_override(struct parts *parts, struct parts_text *t, const char *display);
+bool parts_cproc_set_single_char_display(struct parts *parts, struct parts_construction_process *cproc,
+		const char *display);
+void parts_cproc_free_single_char_snap(struct parts_construction_process *cproc);
 bool parts_animation_set_cg_by_index(struct parts *parts, struct parts_animation *anim,
 		int cg_no, int nr_frames, int frame_time);
 bool parts_animation_set_cg(struct parts *parts, struct parts_animation *anim,
@@ -870,6 +1158,7 @@ bool PE_DeletePartsTopTextLine(int parts_no, int state);
 
 // render.c
 void parts_render_init(void);
+void parts_render_end_session(void);
 void parts_render_update(void);
 bool parts_is_dirty(void);
 void parts_engine_dirty(void);
@@ -897,6 +1186,7 @@ void parts_motion_end_session(void);
 void parts_motion_restore_state(bool active, int t, int end_t);
 void parts_activity_end_session(void);
 void parts_scrollbar_end_session(void);
+void parts_message_window_end_session(void);
 void parts_add_motion(struct parts *parts, struct parts_motion *motion);
 
 // input.c
@@ -911,6 +1201,7 @@ struct iarray_reader;
 void parts_input_save_state(struct iarray_writer *w);
 void parts_input_load_state(struct iarray_reader *r, int version);
 void parts_input_load_legacy_state(void);
+void parts_input_load_native_depth(int depth);
 
 // message.c
 enum parts_message_type {
@@ -954,6 +1245,7 @@ bool parts_cp_add_v14(int parts_no, const struct parts_cp_v14 *src, int state);
 bool parts_build_construction_process(struct parts *parts,
 		struct parts_construction_process *cproc);
 bool parts_clear_construction_process(struct parts_construction_process *cproc);
+void parts_cproc_invalidate_build_cache(struct parts_construction_process *cproc);
 void parts_cproc_cache_clear(void);
 void parts_cproc_set_cache_budget(size_t max_bytes, int max_count);
 
@@ -1019,6 +1311,7 @@ struct flat_key_stack {
 	int count;
 	struct parts_flat_asset *asset;
 	const int *timeline_lib_idx;
+	struct parts_flat *flat_instance;
 };
 
 typedef void (*flat_emitter_particle_fn)(const struct flat_emitter_particle *p,

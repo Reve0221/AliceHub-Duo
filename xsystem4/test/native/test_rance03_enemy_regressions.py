@@ -201,6 +201,7 @@ int main(void) {
         """Compile real parts.c transform/matrix/UpperLeftPos functions and verify both modes."""
         code = r'''
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -236,6 +237,7 @@ struct parts_params {
 struct parts_common {
     int w, h;
     Point origin_offset;
+    Rectangle surface_area;
     Rectangle hitbox;
 };
 
@@ -252,9 +254,11 @@ struct parts_scrollbar {
 struct parts {
     int no;
     int component_type;
-    struct { int z, z2; } sp;
+    int state;
+    struct { int z, z2; bool use_pos_z_tiebreak; int z_sort_y, z_sort_x; } sp;
     struct parts *parent;
     struct parts *first_child;
+    struct { struct parts *tqh_first; } children;
     struct parts *next_sibling;
     struct parts_state states[PARTS_NR_STATES];
     struct parts_params local;
@@ -263,6 +267,7 @@ struct parts {
     struct parts_scrollbar *scrollbar;
     bool reverse_lr, reverse_tb;
     bool dirty;
+    bool transform_dirty, subtree_dirty;
     struct parts *world_matrix_self;
     uint64_t world_matrix_gen;
     mat4 world_matrix;
@@ -273,11 +278,15 @@ struct parts {
     for ((child) = (p)->first_child; (child) != NULL; (child) = (child)->next_sibling)
 
 static int dirty_list;
+#define TAILQ_FIRST(head) ((head)->tqh_first)
 #define TAILQ_REMOVE(head, elem, field) do { (void)(head); (void)(elem); } while (0)
 
 static bool parts_v2 = true;
 static bool parts_hierarchical_matrix = true;
 static uint64_t parts_render_gen = 1;
+static struct parts_context { bool full_tree_dirty; } ctx, *parts_current = &ctx, *v2_synced_ctx;
+static int v2_synced_view_w, v2_synced_view_h;
+static struct { int view_width, view_height; } config;
 static Point root_pos = {0, 0};
 
 #define MAX_PARTS 32
@@ -294,6 +303,9 @@ static struct parts *parts_get(int no) {
     struct parts *p = parts_try_get(no);
     assert(p != NULL);
     return p;
+}
+static struct parts_state *parts_display_state(struct parts *p) {
+    return &p->states[p->state];
 }
 static SDL_FPoint parts_local_position(struct parts *p) {
     return p->local.pos;
@@ -351,6 +363,8 @@ static void glm_rotate_y(mat4 m, float a, mat4 out) { rotate_axis(m, a, out, 2, 
 
 void parts_world_matrix(struct parts *parts, mat4 out);
 ''' + "\n".join([
+            extract_function("src/parts/parts_internal.h", "parts_round_sort_coord"),
+            extract_function("src/parts/parts_internal.h", "parts_get_sort_pos"),
             extract_function("src/parts/parts.c", "parts_apply_local_matrix"),
             extract_function("src/parts/parts.c", "parts_apply_local_transform"),
             extract_function("src/parts/parts.c", "parts_update_global_pos_mat"),
@@ -379,6 +393,7 @@ static void init_part(struct parts *p, int no, struct parts *parent) {
     if (parent) {
         p->next_sibling = parent->first_child;
         parent->first_child = p;
+        parent->children.tqh_first = p;
     }
     assert(no > 0 && no < MAX_PARTS);
     parts_registry[no] = p;
@@ -470,7 +485,7 @@ static void test_monster_stand_rance03_vs_hierarchical(void) {
         assert(approx(sprite.global.pos.y, slots[i].exp_r03_y, 0.01f));
 
         parts_render_gen++;
-        parts_update_component_mat(&parent, ident);
+        parts_update_component_mat(&parent, ident, true);
         assert(approx(sprite.global.pos.x, slots[i].exp_r03_x, 0.01f));
         assert(approx(sprite.global.pos.y, slots[i].exp_r03_y, 0.01f));
 
@@ -501,7 +516,7 @@ static void test_monster_stand_rance03_vs_hierarchical(void) {
 
         // After PE_UpdateComponent / UpdateMatrix, committed_matrix holds the hierarchical world matrix.
         parts_render_gen++;
-        parts_update_component_mat(&parent, ident);
+        parts_update_component_mat(&parent, ident, true);
         assert(approx(sprite.global.pos.x, slots[i].exp_v12_x, 0.01f));
         assert(approx(sprite.global.pos.y, slots[i].exp_v12_y, 0.01f));
         assert(PE_GetPartsUpperLeftPosX(3, 1) == slots[i].exp_v12_ulx);
@@ -559,7 +574,7 @@ static void test_ixseal_full_length_create_three_enemies(void) {
 
         // Now run PE_UpdateComponent(0) / PartsEngine.UpdateMatrix().
         parts_render_gen++;
-        parts_update_component_mat(&enemy_slot, ident);
+        parts_update_component_mat(&enemy_slot, ident, true);
 
         // All 3 enemies must land on screen at (640, 740), (150, 740), (1130, 740), never Y=1480.
         assert(approx(full_length.global.pos.x, slot_xs[i], 0.01f));

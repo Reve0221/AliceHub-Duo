@@ -150,10 +150,13 @@ void parts_flat_layer_state_free(struct flat_layer_state *s)
 	free(s);
 }
 
-#ifdef __SWITCH__
+#ifdef __vita__
+#define PARTS_FLAT_IDLE_CACHE_MAX 8
+#define PARTS_FLAT_IDLE_VRAM_DEFAULT (16u * 1024u * 1024u)
+#elif defined(__SWITCH__)
 #define PARTS_FLAT_IDLE_CACHE_MAX 16
 #define PARTS_FLAT_IDLE_VRAM_DEFAULT (32u * 1024u * 1024u)
-#elif defined(__ANDROID__) || defined(ALICEHUB_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#elif defined(__ANDROID__) || defined(ALICEHUB_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(ALICEHUB_OHOS)
 #define PARTS_FLAT_IDLE_CACHE_MAX 32
 #define PARTS_FLAT_IDLE_VRAM_DEFAULT (160u * 1024u * 1024u)
 #else
@@ -319,6 +322,11 @@ static void flat_asset_destroy(struct parts_flat_asset *a)
 		}
 		free(a->base_textures);
 	}
+	if (a->regions) {
+		for (size_t i = 0; i < a->nr_libraries; i++)
+			free(a->regions[i]);
+		free(a->regions);
+	}
 	free(a->base_rects);
 	free(a->base_atlas_idx);
 	if (a->talt_atlases) {
@@ -364,7 +372,7 @@ static void flat_asset_evict_idle(int max_idle, size_t max_vram_bytes)
 		}
 		a = prev;
 	}
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 	if (evicted)
 		emitter_spawn_cache_free_all();
 #else
@@ -429,6 +437,15 @@ void parts_flat_free(struct parts_flat *f)
 				free_string(f->proxy_cg_names[i]);
 		}
 		free(f->proxy_cg_names);
+	}
+	if (f->disabled_layers) {
+		for (size_t i = 0; i < f->nr_disabled_layers; i++) {
+			if (f->disabled_layers[i])
+				free_string(f->disabled_layers[i]);
+		}
+		free(f->disabled_layers);
+		f->disabled_layers = NULL;
+		f->nr_disabled_layers = 0;
 	}
 	if (f->asset) {
 		flat_asset_unref(f->asset);
@@ -501,6 +518,53 @@ static void flat_process_layer_scripts(struct flat_layer_state *state,
 		} else if (key->is_stop) {
 			state->stopped = true;
 		}
+	}
+}
+
+// Pre-sync script key indices to the last key strictly before target_frame so
+// seeking to target_frame only triggers keys placed at target_frame itself,
+// rather than retroactively firing earlier STOP/JUMP keys.
+static void flat_preset_script_keys_before(struct flat_layer_state *state,
+		struct flat_timeline *timelines, size_t nr_timelines, int target_frame)
+{
+	if (!state || !timelines)
+		return;
+	size_t n = min(state->nr_timelines, nr_timelines);
+	for (size_t i = 0; i < n; i++) {
+		if (timelines[i].type != FLAT_TIMELINE_SCRIPT)
+			continue;
+		int matched = -1;
+		for (size_t j = 0; j < timelines[i].script.count; j++) {
+			if ((int)timelines[i].script.keys[j].frame_index < target_frame)
+				matched = (int)j;
+			else
+				break;
+		}
+		state->last_script_keys[i] = matched;
+	}
+}
+
+static bool flat_layer_is_disabled_name(const struct parts_flat *f, const char *name)
+{
+	if (!f || !name || !f->disabled_layers)
+		return false;
+	for (size_t i = 0; i < f->nr_disabled_layers; i++) {
+		if (f->disabled_layers[i] && !strcmp(f->disabled_layers[i]->text, name))
+			return true;
+	}
+	return false;
+}
+
+static void flat_apply_disabled_layers(const struct parts_flat *f,
+		struct flat_layer_state *state,
+		struct flat_timeline *timelines, size_t nr_timelines)
+{
+	if (!f || !f->nr_disabled_layers || !state || !timelines)
+		return;
+	size_t n = min(state->nr_timelines, nr_timelines);
+	for (size_t i = 0; i < n; i++) {
+		if (timelines[i].name && flat_layer_is_disabled_name(f, timelines[i].name->text))
+			state->disabled_timelines[i] = true;
 	}
 }
 
@@ -612,8 +676,13 @@ static bool flat_advance_children(struct flat *fl,
 		if (lib->type != FLAT_LIB_TIMELINE)
 			continue;
 
-		if (!state->children[i])
+		if (!state->children[i]) {
 			state->children[i] = parts_flat_layer_state_new(lib->timeline.nr_timelines);
+			if (key_stack && key_stack->flat_instance) {
+				flat_apply_disabled_layers(key_stack->flat_instance, state->children[i],
+						lib->timeline.timelines, lib->timeline.nr_timelines);
+			}
+		}
 		const struct flat_key_data_graphic *key = parts_flat_key(&timelines[i], local, 0);
 		bool pushed = false;
 		if (key && key_stack->count < FLAT_MAX_ANCESTOR_DEPTH) {
@@ -935,6 +1004,68 @@ static bool flat_asset_detect_origin_centered(const struct flat *fl, const int *
 	return nr_graphic > 0 && nr_cg > 0;
 }
 
+// A few large FLAT effects consist of small islands of nonzero alpha.
+// Find tight, disjoint rectangles once on the decoded standalone image.
+// Include neighbouring texels on BOTH sides of each cell boundary so linear
+// filtering reaches the same pixels without drawing any fragment twice.
+struct flat_regions *flat_regions_build(const uint8_t *rgba, int w, int h)
+{
+	if (!rgba || w < 128 || h < 128 || w > INT_MAX / 4 || h > INT_MAX / 4 ||
+			(size_t)w > SIZE_MAX / 4 / h || (size_t)w * h < 256 * 256)
+		return NULL;
+
+	struct flat_regions out = {0};
+	size_t area = 0;
+	for (int row = 0; row < 4; row++) {
+		int top = h * row / 4, bottom = h * (row + 1) / 4;
+		for (int col = 0; col < 4; col++) {
+			int left = w * col / 4, right = w * (col + 1) / 4;
+			int x0 = right, x1 = left, y0 = bottom, y1 = top;
+			int start = max(0, left - 1), end = min(w - 1, right);
+			for (int y = max(0, top - 1); y < min(h, bottom + 1); y++) {
+				// Only the two extremes matter. Dense rows take two probes.
+				const uint8_t *alpha = rgba + (size_t)y * w * 4 + 3;
+				int first = start, last = end;
+				while (first <= end && !alpha[first * 4])
+					first++;
+				if (first > end)
+					continue;
+				while (last > first && !alpha[last * 4])
+					last--;
+				x0 = min(x0, first - 1);
+				x1 = max(x1, last + 2);
+				y0 = min(y0, y - 1);
+				y1 = y + 2;
+			}
+			if (x0 >= x1)
+				continue;
+			x0 = max(left, x0);
+			x1 = min(right, x1);
+			y0 = max(top, y0);
+			y1 = min(bottom, y1);
+			area += (size_t)(x1 - x0) * (y1 - y0);
+			if (area > (size_t)w * h / 3)
+				return NULL;
+			out.rects[out.count++] = (Rectangle){ x0, y0, x1 - x0, y1 - y0 };
+		}
+	}
+	struct flat_regions *result = malloc(sizeof(out));
+	if (result)
+		*result = out;
+	return result;
+}
+
+static void flat_asset_set_regions(struct parts_flat_asset *asset, size_t i, struct flat_regions *regions)
+{
+	if (!asset->regions) {
+		if (!regions)
+			return;
+		asset->regions = xcalloc(asset->nr_libraries, sizeof(*asset->regions));
+	}
+	free(asset->regions[i]);
+	asset->regions[i] = regions;
+}
+
 static struct parts_flat_asset *flat_asset_load(struct string *filename)
 {
 	size_t len = (size_t)filename->size;
@@ -984,6 +1115,8 @@ static struct parts_flat_asset *flat_asset_load(struct string *filename)
 			continue;
 		}
 		gfx_init_texture_with_cg(&a->base_textures[i], cg);
+		if (cg->metrics.has_alpha && !a->base_textures[i].opaque)
+			flat_asset_set_regions(a, i, flat_regions_build(cg->pixels, cg->metrics.w, cg->metrics.h));
 		a->base_rects[i] = (Rectangle){ 0, 0, a->base_textures[i].w, a->base_textures[i].h };
 		cg_free(cg);
 		// Clear pointer into dfile->data before archive_free_data(dfile).
@@ -1115,6 +1248,10 @@ void parts_flat_recover_widget_skin(struct parts_flat *f, bool suspended)
 			if (source && (size_t)index < source->nr_libraries) {
 				*base = source->base_textures[index];
 				source->base_textures[index].handle = 0;
+				// Reload may have changed the image, even at the same size.
+				flat_asset_set_regions(f->asset, index, source->regions ? source->regions[index] : NULL);
+				if (source->regions)
+					source->regions[index] = NULL;
 			}
 		}
 		*t = *base;
@@ -1167,17 +1304,72 @@ bool parts_flat_update(struct parts_flat *f, int passed_time)
 	if (!f->flat || f->flat->hdr.fps <= 0)
 		return false;
 
-	// Consume pending forward seek (from GoFramePartsFlat).
+	// Consume pending forward seek (from GoFramePartsFlat / JumpFlatLabel).
 	if (f->pending_seek_delta > 0) {
-		for (int i = 0; i < f->pending_seek_delta; i++) {
-			struct flat_key_stack key_stack = {
-				.asset = f->asset,
-				.timeline_lib_idx = f->asset ? f->asset->root_timeline_lib_idx : NULL,
-			};
-			flat_advance_layer(f->flat, f->root_state,
+		int target = min(f->root_state->current_frame + f->pending_seek_delta, f->end_frame);
+		f->pending_seek_delta = 0;
+		f->needs_advance = false;
+		f->root_state->stopped = false;
+		f->root_state->jump_target = -1;
+		struct flat_key_stack key_stack = {
+			.asset = f->asset,
+			.timeline_lib_idx = f->asset ? f->asset->root_timeline_lib_idx : NULL,
+			.flat_instance = f,
+		};
+		// Advance root frame-by-frame through strictly intermediate frames so
+		// active child timelines and emitter birth histories stay synchronized,
+		// without letting intermediate root STOP or JUMP script keys trap the seek.
+		bool stepped_final = false;
+		if (f->root_state->suppress_advance) {
+			f->root_state->suppress_advance = false;
+			if (f->root_state->current_frame < target) {
+				flat_advance_children(f->flat, f->root_state,
+						f->flat->timelines, f->flat->nr_timelines, &key_stack);
+			} else {
+				stepped_final = true;
+			}
+		}
+		while (f->root_state->current_frame + 1 < target) {
+			f->root_state->current_frame++;
+			flat_advance_children(f->flat, f->root_state,
 					f->flat->timelines, f->flat->nr_timelines, &key_stack);
 		}
-		f->pending_seek_delta = 0;
+		if (f->root_state->current_frame < target) {
+			f->root_state->current_frame = target;
+			stepped_final = true;
+		}
+		// Only trigger script keys placed at the exact target frame, and resolve
+		// any JUMP chain before advancing children at the final frame so children
+		// are never advanced twice when the target frame itself carries a JUMP key.
+		flat_preset_script_keys_before(f->root_state,
+				f->flat->timelines, f->flat->nr_timelines,
+				f->root_state->current_frame);
+		flat_process_layer_scripts(f->root_state,
+				f->flat->timelines, f->flat->nr_timelines);
+		bool jumped = false;
+		if (f->root_state->jump_target != -1) {
+			int max_end_frame = max(0, flat_compute_max_frame(
+					f->flat->timelines, f->flat->nr_timelines) - 1);
+			int jump_guard = 0;
+			while (f->root_state->jump_target != -1 && jump_guard++ < 64) {
+				int next_frame = min(max(0, f->root_state->jump_target), max_end_frame);
+				f->root_state->jump_target = -1;
+				if (next_frame < f->root_state->current_frame)
+					parts_flat_clear_emitter_births(f->root_state);
+				f->root_state->current_frame = next_frame;
+				jumped = true;
+				flat_preset_script_keys_before(f->root_state,
+						f->flat->timelines, f->flat->nr_timelines,
+						f->root_state->current_frame);
+				flat_process_layer_scripts(f->root_state,
+						f->flat->timelines, f->flat->nr_timelines);
+			}
+			f->root_state->jump_target = -1;
+		}
+		if (stepped_final || jumped) {
+			flat_advance_children(f->flat, f->root_state,
+					f->flat->timelines, f->flat->nr_timelines, &key_stack);
+		}
 		f->elapsed = 0;
 		return true;
 	}
@@ -1188,6 +1380,7 @@ bool parts_flat_update(struct parts_flat *f, int passed_time)
 		struct flat_key_stack key_stack = {
 			.asset = f->asset,
 			.timeline_lib_idx = f->asset ? f->asset->root_timeline_lib_idx : NULL,
+			.flat_instance = f,
 		};
 		bool changed = flat_advance_layer(f->flat, f->root_state,
 				f->flat->timelines, f->flat->nr_timelines, &key_stack);
@@ -1218,6 +1411,7 @@ bool parts_flat_update(struct parts_flat *f, int passed_time)
 		struct flat_key_stack key_stack = {
 			.asset = f->asset,
 			.timeline_lib_idx = f->asset ? f->asset->root_timeline_lib_idx : NULL,
+			.flat_instance = f,
 		};
 		if (flat_advance_layer(f->flat, f->root_state,
 				f->flat->timelines, f->flat->nr_timelines, &key_stack))
@@ -1420,7 +1614,8 @@ static int emitter_get_birth_count(int birth_frame, int create_count,
 	int active_frames = frame_count - particle_lifetime + 1;
 	if (active_frames <= 1)
 		return create_count;
-	if (create_count == 1)
+	// The original places one particle on the first frame even for a count of 0.
+	if (create_count <= 1)
 		return birth_frame == 0 ? 1 : 0;
 
 	if (create_count >= active_frames) {
@@ -1846,7 +2041,7 @@ void parts_flat_emitter_resolve_layer(
 bool parts_flat_emitter_get_align_offset(struct parts_flat *f, int emitter_lib_idx, vec2 out)
 {
 	struct flat_emitter *em = &f->flat->libraries[emitter_lib_idx].emitter;
-	if (em->particle_lifetime <= 0 || em->create_count <= 0)
+	if (em->particle_lifetime <= 0)
 		return false;
 	if (f->flat->hdr.fps <= 0)
 		return false;
@@ -2098,6 +2293,7 @@ bool PE_BackPartsFlatBeginFrame(int parts_no, int state)
 	f->pending_seek_delta = 0;
 	parts_flat_layer_state_free(f->root_state);
 	f->root_state = parts_flat_layer_state_new(f->flat->nr_timelines);
+	flat_apply_disabled_layers(f, f->root_state, f->flat->timelines, f->flat->nr_timelines);
 	f->needs_advance = true;
 	f->elapsed = 0;
 	parts_dirty(parts);
@@ -2114,13 +2310,16 @@ bool PE_StepPartsFlatFinalFrame(int parts_no, int state)
 	if (!f->flat || !f->root_state)
 		return false;
 
-	// Directly set to end frame.
+	// Directly set to end frame without triggering earlier loop JUMP keys.
 	f->root_state->current_frame = f->end_frame;
 	f->root_state->stopped = false;
 	f->root_state->suppress_advance = true;
+	f->root_state->jump_target = -1;
 	f->pending_seek_delta = 0;
 	f->needs_advance = true;
 	f->elapsed = 0;
+	flat_preset_script_keys_before(f->root_state,
+			f->flat->timelines, f->flat->nr_timelines, f->end_frame);
 	parts_dirty(parts);
 	return true;
 }
@@ -2186,19 +2385,23 @@ bool PE_GoFramePartsFlat(int parts_no, int frame_no, int state)
 		return false;
 
 	int current = f->root_state->current_frame;
-	if (frame_no < current) {
-		// Backward seek: directly set current_frame.
-		f->root_state->current_frame = min(max(0, frame_no), f->end_frame);
+	int target = min(max(0, frame_no), f->end_frame);
+	if (target <= current) {
+		// Backward or same-frame seek: directly set current_frame.
+		f->root_state->current_frame = target;
 		f->root_state->stopped = false;
 		f->root_state->suppress_advance = true;
+		f->root_state->jump_target = -1;
 		f->root_state->has_looped = false;
 		f->pending_seek_delta = 0;
 		f->needs_advance = true;
+		flat_preset_script_keys_before(f->root_state,
+				f->flat->timelines, f->flat->nr_timelines, target);
 	} else {
 		// Forward seek: clamp to end_frame and defer to next update.
-		int target = min(max(0, frame_no), f->end_frame);
 		f->root_state->stopped = false;
-		f->pending_seek_delta = max(0, target - current);
+		f->root_state->jump_target = -1;
+		f->pending_seek_delta = target - current;
 	}
 	f->elapsed = 0;
 	parts_dirty(parts);
@@ -2549,6 +2752,24 @@ void PE_SetFlatEnableLayer(int parts_no, struct string *name, bool enable, int s
 	struct parts_flat *f = &parts->states[state].flat;
 	if (!f->flat || !f->root_state)
 		return;
+	// Persist disabled layer names so nested FLAT_LIB_TIMELINE layers that have
+	// not been allocated yet (or are recreated on frame re-entry / reset)
+	// honor the enable state.
+	if (!enable) {
+		if (!flat_layer_is_disabled_name(f, name->text)) {
+			f->disabled_layers = xrealloc(f->disabled_layers,
+					(f->nr_disabled_layers + 1) * sizeof(*f->disabled_layers));
+			f->disabled_layers[f->nr_disabled_layers++] = string_dup(name);
+		}
+	} else if (f->disabled_layers) {
+		for (size_t i = 0; i < f->nr_disabled_layers; i++) {
+			if (f->disabled_layers[i] && !strcmp(f->disabled_layers[i]->text, name->text)) {
+				free_string(f->disabled_layers[i]);
+				f->disabled_layers[i] = f->disabled_layers[--f->nr_disabled_layers];
+				break;
+			}
+		}
+	}
 	flat_set_enable_layer_recursive(f, f->root_state, f->flat->timelines,
 			f->flat->nr_timelines,
 			f->asset ? f->asset->root_timeline_lib_idx : NULL,
@@ -2602,10 +2823,11 @@ bool PE_IsFlatEnableLayer(int parts_no, struct string *name, int state)
 	if (!f->flat || !f->root_state)
 		return false;
 	bool found = false;
-	return flat_is_enable_layer_recursive(f, f->root_state, f->flat->timelines,
+	bool enabled = flat_is_enable_layer_recursive(f, f->root_state, f->flat->timelines,
 			f->flat->nr_timelines,
 			f->asset ? f->asset->root_timeline_lib_idx : NULL,
 			name->text, &found, 0);
+	return found ? enabled : !flat_layer_is_disabled_name(f, name->text);
 }
 
 int PE_GetFlatGameViewWidth(int parts_no, int state)

@@ -2,6 +2,7 @@
 #define SYSTEM4_MODIFIER_API_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +27,10 @@ char *modifier_api_read_local_save_summary(const char *path);
 bool modifier_api_write_local_save_mod(const char *path, const char *mod_json);
 char *modifier_api_read_global_save_summary(const char *global_path, const char *collection_path);
 bool modifier_api_write_global_save_mod(const char *global_path, const char *collection_path, const char *mod_json);
+#ifdef ALICEHUB_WINDOWS
+char *modifier_api_read_rsm_comments(const char *path, const char *encoding);
+bool modifier_api_write_rsm_comments(const char *path, const char *encoding, const char *mod_json);
+#endif
 
 /* Running game ("rance10", "dohnadohna", ...), or "" before a game is identified. */
 const char *modifier_api_current_game(void);
@@ -42,13 +47,34 @@ int modifier_api_read_streamer_mode(const char *config_path);
 bool modifier_api_write_streamer_mode(const char *config_path, bool enabled);
 void modifier_api_set_ctrl_skip(bool enabled);
 bool modifier_api_get_ctrl_skip(void);
+bool modifier_api_is_movie_playing(void);
+uint32_t modifier_api_movie_playback_seq(void);
+bool modifier_api_request_movie_skip(void);
 void modifier_api_restart_game(void);
+void modifier_api_quit_game(void);
+bool modifier_api_is_quit_requested(void);
 void modifier_api_set_ui_scale_game_key(const char *game_key);
 void modifier_api_set_ui_scale(int font_pct, int scrollbar_pct);
 int modifier_api_get_font_scale(void);
 int modifier_api_get_scrollbar_scale(void);
+#define MODIFIER_API_HAS_FONT_ADJUSTMENTS 1
+void modifier_api_set_letter_spacing(int pct);
+int modifier_api_get_letter_spacing(void);
+void modifier_api_set_line_spacing(int pct);
+int modifier_api_get_line_spacing(void);
+void modifier_api_set_overflow_guard(bool enabled);
+bool modifier_api_get_overflow_guard(void);
 void modifier_api_set_game_speed(int speed_pct);
 int modifier_api_get_game_speed(void);
+void modifier_api_set_audio_mixer(int master_pct, int bgm_pct, int se_pct, int voice_pct, unsigned mute_mask);
+char *modifier_api_get_audio_mixer_json(void);
+char *modifier_api_quicksave_save(int slot);
+char *modifier_api_quicksave_load(int slot);
+char *modifier_api_quicksave_list_json(void);
+char *modifier_api_quicksave_delete(int slot);
+char *modifier_api_save_screenshot(const char *path);
+void modifier_api_reload_upscaler(void);
+bool modifier_api_set_upscaler_json(const char *json);
 bool modifier_api_export_pc_save_file(const char *src_path, const char *dst_path);
 
 #ifdef __cplusplus

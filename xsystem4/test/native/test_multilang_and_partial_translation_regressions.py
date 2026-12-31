@@ -7,12 +7,13 @@ import subprocess
 import tempfile
 import unittest
 
+from native_harness import DEV_ROOT
 from test_evenicle2_regressions import LIBSYS4_CORE, ROOT, compile_and_run
 
 REPO = ROOT.parent
 LIBSYS4_SRC = ROOT / "subprojects" / "libsys4" / "src"
 XSYS35_SRC = REPO / "xsystem35" / "src"
-SYS3_BUILD = Path("/root/Rance10_CN/host-build/system3")
+SYS3_BUILD = DEV_ROOT / "host-build/system3"
 SYS3_UPSTREAM = SYS3_BUILD / "_deps" / "system3_source-src" / "src"
 
 
@@ -26,8 +27,9 @@ def _compile_and_run_c(code: str, sources: list[Path], include_dirs: list[Path],
         src = Path(td) / "harness.c"
         exe = Path(td) / "harness"
         src.write_text(code, encoding="utf-8")
+        (Path(td) / "config.h").write_text("/* xsystem35's portab.h includes the generated one. */\n", encoding="utf-8")
         cmd = [
-            "cc", "-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined",
+            "cc", "-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined", f"-I{td}",
             *[f"-I{d}" for d in include_dirs],
             str(src), *[str(s) for s in sources],
             "-o", str(exe),
@@ -442,7 +444,7 @@ int main(void) {
         out = _compile_and_run_c(
             harness,
             [XSYS35_SRC / "utfsjis.c", XSYS35_SRC / "hankaku.c"],
-            [XSYS35_SRC, Path("/root/Rance10_CN/host-build/xsystem35")],
+            [XSYS35_SRC],
         )
         self.assertEqual(out, "OK")
 
@@ -682,7 +684,7 @@ int main(void) {{
             out = _compile_and_run_c(
                 harness,
                 [LIBSYS4_SRC / "ini.c", tab_c, lex_c, *LIBSYS4_CORE],
-                [tdp, LIBSYS4_SRC, ROOT / "include", ROOT / "subprojects/libsys4/include", Path("/root/Rance10_CN/host-build/xsystem4")],
+                [tdp, LIBSYS4_SRC, ROOT / "include", ROOT / "subprojects/libsys4/include"],
                 ["-lz", "-lm"],
             )
             self.assertEqual(out, "OK")

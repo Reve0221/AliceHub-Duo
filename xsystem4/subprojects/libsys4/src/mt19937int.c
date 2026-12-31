@@ -62,6 +62,17 @@ void mt19937_init(struct mt19937 *mt, uint32_t seed)
     mt->i = N;
 }
 
+/* The 2002 initializer accepts the full seed, including zero. */
+void mt19937_init_2002(struct mt19937 *mt, uint32_t seed)
+{
+    mt->st[0] = seed;
+    for (int i = 1; i < N; i++) {
+        uint32_t prev = mt->st[i - 1];
+        mt->st[i] = 1812433253u * (prev ^ (prev >> 30)) + (uint32_t)i;
+    }
+    mt->i = N;
+}
+
 uint32_t mt19937_genrand(struct mt19937 *mt)
 {
     uint32_t y;

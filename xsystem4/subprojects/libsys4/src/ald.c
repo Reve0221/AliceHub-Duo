@@ -19,12 +19,17 @@
  */
 
 #include <stdbool.h>
+#include <inttypes.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "little_endian.h"
 #include "system4.h"
 #include "system4/ald.h"
@@ -54,11 +59,30 @@ struct archive_ops ald_archive_ops = {
 	.free = ald_free,
 };
 
-/* Get the size of a file in bytes. */
-static long get_file_size(FILE *fp)
+static inline int archive_fseek64(FILE *fp, int64_t off, int whence)
 {
-	fseek(fp, 0L, SEEK_END);
-	return ftell(fp);
+#ifdef _WIN32
+	return _fseeki64(fp, (__int64)off, whence);
+#else
+	return fseeko(fp, (off_t)off, whence);
+#endif
+}
+
+static inline int64_t archive_ftell64(FILE *fp)
+{
+#ifdef _WIN32
+	return (int64_t)_ftelli64(fp);
+#else
+	return (int64_t)ftello(fp);
+#endif
+}
+
+/* Get the size of a file in bytes. */
+static int64_t get_file_size(FILE *fp)
+{
+	if (archive_fseek64(fp, 0, SEEK_END) != 0)
+		return -1;
+	return archive_ftell64(fp);
 }
 
 /* Get the size of the pointer table and the link table. */
@@ -67,7 +91,7 @@ static bool get_table_sizes(struct ald_archive *archive, bool detect_magic, FILE
 	uint8_t header[6];
 
 	// read top 6 bytes
-	fseek(fp, 0L, SEEK_SET);
+	archive_fseek64(fp, 0, SEEK_SET);
 	if (fread(header, 1, 6, fp) != 6)
 		return false;
 
@@ -111,10 +135,10 @@ static bool get_table_sizes(struct ald_archive *archive, bool detect_magic, FILE
 static bool file_check(struct ald_archive *archive, int volume, FILE *fp)
 {
 	int mapsize, ptrsize;
-	long filesize;
-
-	// get filesize / 256
-	filesize = (get_file_size(fp) + 255) >> 8;
+	int64_t raw_size = get_file_size(fp);
+	if (raw_size < 0)
+		return false;
+	int64_t filesize = (raw_size + 255) >> 8;
 
 	// get ptrsize and mapsize
 	if (!get_table_sizes(archive, volume == 0, fp, &ptrsize, &mapsize))
@@ -141,7 +165,7 @@ static bool get_filemap(struct ald_archive *archive, FILE *fp)
 	b = malloc(mapsize * 256);
 
 	// read filemap
-	fseek(fp, ptrsize * 256L, SEEK_SET);
+	archive_fseek64(fp, (int64_t)ptrsize * 256, SEEK_SET);
 	if (fread(b, 256 * mapsize, 1, fp) != 1) {
 		WARNING("fread failed: %s", strerror(errno));
 		free(b);
@@ -180,7 +204,7 @@ static bool get_ptrmap(struct ald_archive *archive, FILE *fp, int disk)
 	b = malloc(ptrsize * 256);
 
 	// read pointers
-	fseek(fp, 0L, SEEK_SET);
+	archive_fseek64(fp, 0, SEEK_SET);
 	if (fread(b, 256 * ptrsize, 1, fp) != 1) {
 		WARNING("fread failed: %s", strerror(errno));
 		free(b);
@@ -197,7 +221,7 @@ static bool get_ptrmap(struct ald_archive *archive, FILE *fp, int disk)
 
 	// store pointers
 	for (int i = 0; i < filecnt - 1; i++) {
-		*(archive->fileptr[disk] + i) = (LittleEndian_get3B(b, i * 3 + 3) * 256);
+		*(archive->fileptr[disk] + i) = (int)((uint32_t)LittleEndian_get3B(b, i * 3 + 3) << 8);
 	}
 
 	free(b);
@@ -240,7 +264,7 @@ static int __attribute__((optimize("O0"))) _ald_get(struct ald_archive *ar, int 
 
 	*dataptr_out = dataptr;
 	*disk_out = disk;
-	return dataptr2 - dataptr;
+	return ((uint32_t)dataptr2 > (uint32_t)dataptr) ? 1 : 0;
 }
 
 static bool ald_exists(struct archive *ar, int no)
@@ -264,21 +288,29 @@ struct archive_data *ald_get_descriptor(struct archive *_ar, int no)
 	}
 
 	// read header
+	uint64_t fsize = (uint64_t)ar->files[dfile->disk].size;
+	uint64_t dataptr = (uint64_t)(uint32_t)dfile->dataptr;
+	if (dataptr > fsize || fsize - dataptr < 16) {
+		free(dfile);
+		return NULL;
+	}
 	if (ar->ar.mmapped) {
-		size_t fsize = ar->files[dfile->disk].size;
-		if ((size_t)dfile->dataptr + 16 > fsize) {
+		uint8_t *hdr = ar->files[dfile->disk].data + dataptr;
+		uint32_t hdr_size = (uint32_t)LittleEndian_getDW(hdr, 0);
+		uint32_t data_size = (uint32_t)LittleEndian_getDW(hdr, 4);
+		if (hdr_size < 16 || hdr_size > (uint32_t)INT_MAX || (uint64_t)hdr_size > fsize - dataptr) {
+			WARNING("Invalid ALD header size: %u", hdr_size);
 			free(dfile);
 			return NULL;
 		}
-		uint8_t *hdr  = ar->files[dfile->disk].data + dfile->dataptr;
-		dfile->hdr_size = LittleEndian_getDW(hdr, 0);
-		dfile->data.size = LittleEndian_getDW(hdr, 4);
-		if (dfile->hdr_size < 16 || (size_t)dfile->dataptr + (size_t)dfile->hdr_size > fsize) {
-			WARNING("Invalid ALD header size: %d", dfile->hdr_size);
+		if ((uint64_t)data_size > fsize - dataptr - (uint64_t)hdr_size) {
+			WARNING("Invalid ALD entry size: %u (remaining %" PRIu64 ")", data_size, fsize - dataptr - (uint64_t)hdr_size);
 			free(dfile);
 			return NULL;
 		}
-		size_t name_len = (size_t)(dfile->hdr_size - 16);
+		dfile->hdr_size = (int)hdr_size;
+		dfile->data.size = (size_t)data_size;
+		size_t name_len = (size_t)(hdr_size - 16);
 		if (name_len == 0) {
 			dfile->data.name = ar->conv("");
 		} else {
@@ -288,28 +320,36 @@ struct archive_data *ald_get_descriptor(struct archive *_ar, int no)
 			free(tmp_name);
 		}
 	} else {
-		uint8_t *hdr = xmalloc(16);
+		uint8_t hdr[16];
 		FILE *fp = ar->files[dfile->disk].fp;
+		if (!fp) {
+			free(dfile);
+			return NULL;
+		}
 
 		// read header size, file size
-		fseek(fp, dfile->dataptr, SEEK_SET);
-		if (fread(hdr, 16, 1, fp) != 1) {
+		if (archive_fseek64(fp, (int64_t)dataptr, SEEK_SET) != 0 || fread(hdr, 16, 1, fp) != 1) {
 			WARNING("fread failed: %s", strerror(errno));
-			free(hdr);
 			free(dfile);
 			return NULL;
 		}
-		dfile->hdr_size = LittleEndian_getDW(hdr, 0);
-		dfile->data.size = LittleEndian_getDW(hdr, 4);
-		if (dfile->hdr_size < 16) {
-			WARNING("Invalid ALD header size: %d", dfile->hdr_size);
-			free(hdr);
+		uint32_t hdr_size = (uint32_t)LittleEndian_getDW(hdr, 0);
+		uint32_t data_size = (uint32_t)LittleEndian_getDW(hdr, 4);
+		if (hdr_size < 16 || hdr_size > (uint32_t)INT_MAX || (uint64_t)hdr_size > fsize - dataptr) {
+			WARNING("Invalid ALD header size: %u", hdr_size);
 			free(dfile);
 			return NULL;
 		}
+		if ((uint64_t)data_size > fsize - dataptr - (uint64_t)hdr_size) {
+			WARNING("Invalid ALD entry size: %u (remaining %" PRIu64 ")", data_size, fsize - dataptr - (uint64_t)hdr_size);
+			free(dfile);
+			return NULL;
+		}
+		dfile->hdr_size = (int)hdr_size;
+		dfile->data.size = (size_t)data_size;
 
 		// read name
-		size_t name_len = (size_t)(dfile->hdr_size - 16);
+		size_t name_len = (size_t)(hdr_size - 16);
 		if (name_len == 0) {
 			dfile->data.name = ar->conv("");
 		} else {
@@ -317,15 +357,12 @@ struct archive_data *ald_get_descriptor(struct archive *_ar, int no)
 			if (fread(tmp_name, name_len, 1, fp) != 1) {
 				WARNING("fread failed: %s", strerror(errno));
 				free(tmp_name);
-				free(hdr);
 				free(dfile);
 				return NULL;
 			}
 			dfile->data.name = ar->conv(tmp_name);
 			free(tmp_name);
 		}
-
-		free(hdr);
 	}
 
 	dfile->data.no = no;
@@ -386,22 +423,27 @@ static bool ald_load_file(struct archive_data *data)
 {
 	struct ald_archive *ar = (struct ald_archive*)data->archive;
 	struct ald_archive_data *dfile = (struct ald_archive_data*)data;
+	uint64_t fsize = (uint64_t)ar->files[dfile->disk].size;
+	uint64_t dataptr = (uint64_t)(uint32_t)dfile->dataptr;
+	uint64_t hdr_size = (dfile->hdr_size >= 0) ? (uint64_t)(uint32_t)dfile->hdr_size : 0;
+	if (dfile->hdr_size < 16 || dataptr > fsize || hdr_size > fsize - dataptr ||
+	    (uint64_t)data->size > fsize - dataptr - hdr_size) {
+		WARNING("ALD entry out of bounds: off=%" PRIu64 " size=%zu fsize=%" PRIu64,
+			dataptr + hdr_size, data->size, fsize);
+		return false;
+	}
+	uint64_t data_off = dataptr + hdr_size;
 	if (data->archive->mmapped) {
-		size_t fsize = ar->files[dfile->disk].size;
-		size_t data_off = (size_t)dfile->dataptr + (size_t)dfile->hdr_size;
-		if (data_off > fsize || data->size > fsize - data_off) {
-			WARNING("ALD entry out of bounds: off=%zu size=%zu fsize=%zu",
-				data_off, data->size, fsize);
-			return false;
-		}
 		data->data = ar->files[dfile->disk].data + data_off;
 	} else {
 		FILE *fp = ar->files[dfile->disk].fp;
+		if (!fp)
+			return false;
 		data->data = xmalloc(data->size ? data->size : 1);
 
 		if (data->size > 0) {
-			fseek(fp, dfile->dataptr + dfile->hdr_size, SEEK_SET);
-			if (fread(data->data, data->size, 1, fp) != 1) {
+			if (archive_fseek64(fp, (int64_t)data_off, SEEK_SET) != 0 ||
+			    fread(data->data, data->size, 1, fp) != 1) {
 				WARNING("fread failed: %s", strerror(errno));
 				free(data->data);
 				data->data = NULL;
@@ -474,15 +516,21 @@ static void ald_free(struct archive *_ar)
 struct archive *ald_open_conv(char **files, int count, int flags, int *error, char*(*conv)(const char*))
 {
 	FILE *fp;
-	long filesize;
+	int64_t filesize;
 	bool gotmap = false;
 	struct ald_archive *ar = calloc(1, sizeof(struct ald_archive));
+	ar->ar.type = ARCHIVE_ALD;
 	ar->conv = conv;
 
-#if defined(_WIN32) || defined(__SWITCH__)
+#if defined(_WIN32) || defined(__SWITCH__) || defined(__EMSCRIPTEN__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 	flags &= ~ARCHIVE_MMAP;
 #endif
 	ar->ar.mmapped = flags & ARCHIVE_MMAP;
+
+	if (count < 0 || count > ALD_FILEMAX) {
+		*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+		goto exit_err;
+	}
 
 	for (int i = 0; i < count; i++) {
 		if (!files[i])
@@ -512,26 +560,35 @@ struct archive *ald_open_conv(char **files, int count, int flags, int *error, ch
 			fclose(fp);
 			goto exit_err;
 		}
-		// get file size for mmap
+		// get file size
 		filesize = get_file_size(fp);
+		if (filesize < 0 || (uint64_t)filesize > (uint64_t)SIZE_MAX) {
+			*error = ARCHIVE_FILE_ERROR;
+			fclose(fp);
+			goto exit_err;
+		}
+		ar->files[i].size = (size_t)filesize;
 		// copy filename
 		ar->files[i].name = strdup(files[i]);
 		// close
 		fclose(fp);
 		if (flags & ARCHIVE_MMAP) {
+			if (filesize == 0) {
+				*error = ARCHIVE_BAD_ARCHIVE_ERROR;
+				goto exit_err;
+			}
 			int fd;
 			if (0 > (fd = open(files[i], O_RDONLY))) {
 				*error = ARCHIVE_FILE_ERROR;
 				goto exit_err;
 			}
-			ar->files[i].data = mmap(0, filesize, PROT_READ, MAP_SHARED, fd, 0);
+			ar->files[i].data = mmap(0, (size_t)filesize, PROT_READ, MAP_SHARED, fd, 0);
 			close(fd);
 			if (ar->files[i].data == MAP_FAILED) {
 				ar->files[i].data = NULL;
 				*error = ARCHIVE_FILE_ERROR;
 				goto exit_err;
 			}
-			ar->files[i].size = filesize;
 		} else {
 			// get a file descriptor for each file
 			if (!(ar->files[i].fp = file_open_utf8(files[i], "rb"))) {

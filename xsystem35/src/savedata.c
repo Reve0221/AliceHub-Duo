@@ -28,7 +28,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <io.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #else
@@ -119,7 +127,9 @@ static enum save_format save_format = SAVEFMT_SYS38;
 
 #ifdef __EMSCRIPTEN__
 EM_JS(void, scheduleSync, (), {
-	xsystem35.shell.syncfs();
+	if (globalThis.xsystem35?.shell?.syncfs) {
+		globalThis.xsystem35.shell.syncfs();
+	}
 });
 #else
 #define scheduleSync()
@@ -140,6 +150,56 @@ static int saveStack(enum save_format format, FILE *fp) {
 		fwrite(data, size, 1, fp);
 	free(data);
 	return sizeof(head) + size;
+}
+
+#define SAVE_MAX_STACK_SIZE (16 * 1024 * 1024)
+
+static bool validateStackData(enum save_format format, const uint8_t *data, int size) {
+	if (size < 0 || size > SAVE_MAX_STACK_SIZE)
+		return false;
+	if (format != SAVEFMT_XSYS35)
+		return true;
+	if ((size_t)size % sizeof(int) != 0)
+		return false;
+	size_t count = (size_t)size / sizeof(int);
+	while (count > 0) {
+		if (count < 2u)
+			return false;
+		int raw_len, tag;
+		memcpy(&raw_len, data + (count - 2u) * sizeof(int), sizeof(int));
+		memcpy(&tag, data + (count - 1u) * sizeof(int), sizeof(int));
+		if (raw_len < 0 || (size_t)raw_len > count - 2u)
+			return false;
+		size_t len = (size_t)raw_len + 2u;
+		size_t frame_start = count - len;
+		switch (tag) {
+		case 1: /* SAVE_NEARJMP */
+			if (len != 3u)
+				return false;
+			break;
+		case 2: /* SAVE_FARJMP */
+			if (len != 4u)
+				return false;
+			break;
+		case 3: /* SAVE_VARIABLE */
+			if (len < 5u)
+				return false;
+			break;
+		case 4: { /* SAVE_TXXSTATE */
+			if (len != 5u)
+				return false;
+			int txx_type;
+			memcpy(&txx_type, data + (frame_start + 2u) * sizeof(int), sizeof(int));
+			if (txx_type < 1 || txx_type > 3)
+				return false;
+			break;
+		}
+		default:
+			return false;
+		}
+		count = frame_start;
+	}
+	return true;
 }
 
 static void loadStack(enum save_format format, const char *buf) {
@@ -307,7 +367,7 @@ static char *save_resolve_slot_path(int no) {
 	if (no < 0 || no >= SAVE_MAXNUMBER || !nact->files.save_fname[no])
 		return NULL;
 	const char *canonical = nact->files.save_fname[no];
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__) || defined(ALICEHUB_VITA)
 	if (access(canonical, F_OK) != 0) {
 		size_t n = strlen(canonical) + 5;
 		char *bak = malloc(n);
@@ -322,14 +382,42 @@ static char *save_resolve_slot_path(int no) {
 	return fc_resolve_existing_path(canonical);
 }
 
-#ifdef __SWITCH__
+#ifndef __EMSCRIPTEN__
+#ifdef _WIN32
+static bool save_utf8_to_wide(const char *path, wchar_t *out, size_t cap) {
+	if (!path || !*path || cap == 0)
+		return false;
+	if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, out, (int)cap) > 0)
+		return true;
+	return MultiByteToWideChar(CP_ACP, 0, path, -1, out, (int)cap) > 0;
+}
+
+static void save_remove_file(const char *path) {
+	wchar_t wpath[PATH_MAX + 1];
+	if (save_utf8_to_wide(path, wpath, PATH_MAX + 1)) {
+		if (_wremove(wpath) == 0)
+			return;
+	}
+	remove(path);
+}
+#else
+static void save_remove_file(const char *path) {
+	remove(path);
+}
+#endif
+
 static FILE *save_open_atomic_target(const char *canonical, char **tmp_out) {
 	size_t n = strlen(canonical) + 5;
 	char *tmp = malloc(n);
 	if (!tmp)
 		return NULL;
 	snprintf(tmp, n, "%s.tmp", canonical);
+#ifdef _WIN32
+	wchar_t wtmp[PATH_MAX + 1];
+	FILE *fp = save_utf8_to_wide(tmp, wtmp, PATH_MAX + 1) ? _wfopen(wtmp, L"wb") : fopen(tmp, "wb");
+#else
 	FILE *fp = fopen(tmp, "wb");
+#endif
 	if (!fp) {
 		free(tmp);
 		return NULL;
@@ -340,50 +428,123 @@ static FILE *save_open_atomic_target(const char *canonical, char **tmp_out) {
 
 static bool save_commit_atomic_target(FILE *fp, const char *canonical, char *tmp, bool write_ok) {
 	bool ok = write_ok && !ferror(fp) && fflush(fp) == 0;
-	if (ok && fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS)
+#ifdef _WIN32
+	if (ok && _commit(_fileno(fp)) != 0)
 		ok = false;
+#elif !defined(__SWITCH__) && !defined(__vita__) && !defined(ALICEHUB_VITA)
+	if (ok && fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS && errno != ENOSYS)
+		ok = false;
+#endif
 	if (fclose(fp) != 0)
 		ok = false;
 	if (!ok) {
-		remove(tmp);
+		save_remove_file(tmp);
 		free(tmp);
 		return false;
 	}
-	size_t bn = strlen(canonical) + 5;
-	char *bak = malloc(bn);
-	bool had_existing = (access(canonical, F_OK) == 0);
-	bool backed_up = false;
-	if (had_existing && bak) {
+#ifdef _WIN32
+	wchar_t wtmp[PATH_MAX + 1];
+	wchar_t wdst[PATH_MAX + 1];
+	bool renamed = false;
+	if (save_utf8_to_wide(tmp, wtmp, PATH_MAX + 1) && save_utf8_to_wide(canonical, wdst, PATH_MAX + 1)) {
+		DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+		for (int attempt = 0; attempt < 5; attempt++) {
+			if (MoveFileExW(wtmp, wdst, flags)) {
+				renamed = true;
+				break;
+			}
+			DWORD win_err = GetLastError();
+			if (win_err != ERROR_ACCESS_DENIED && win_err != ERROR_SHARING_VIOLATION)
+				break;
+			Sleep((DWORD)(10u * (unsigned)(attempt + 1)));
+		}
+	}
+	if (!renamed) {
+		save_remove_file(tmp);
+		free(tmp);
+		return false;
+	}
+#elif defined(__vita__) || defined(ALICEHUB_VITA)
+	/* VitaSDK newlib _rename_r() unlinks dst before renaming src -> dst;
+	 * move any existing save aside to .bak first so a power loss never leaves no save. */
+	struct stat st;
+	if (stat(canonical, &st) == 0) {
+		if (!S_ISREG(st.st_mode)) {
+			remove(tmp);
+			free(tmp);
+			return false;
+		}
+		size_t bn = strlen(canonical) + 5;
+		char *bak = malloc(bn);
+		if (!bak) {
+			remove(tmp);
+			free(tmp);
+			return false;
+		}
 		snprintf(bak, bn, "%s.bak", canonical);
 		remove(bak);
-		backed_up = (rename(canonical, bak) == 0);
-	}
-	if (rename(tmp, canonical) != 0) {
-		if (backed_up && bak)
+		if (rename(canonical, bak) != 0) {
+			remove(tmp);
+			free(bak);
+			free(tmp);
+			return false;
+		}
+		if (rename(tmp, canonical) != 0) {
 			rename(bak, canonical);
-		remove(tmp);
+			remove(tmp);
+			free(bak);
+			free(tmp);
+			return false;
+		}
+		remove(bak);
 		free(bak);
+	} else if (rename(tmp, canonical) != 0) {
+		remove(tmp);
 		free(tmp);
 		return false;
 	}
-	if (backed_up && bak)
+#elif defined(__SWITCH__)
+	if (rename(tmp, canonical) != 0) {
+		struct stat st;
+		if (stat(canonical, &st) != 0 || !S_ISREG(st.st_mode)) {
+			remove(tmp);
+			free(tmp);
+			return false;
+		}
+		size_t bn = strlen(canonical) + 5;
+		char *bak = malloc(bn);
+		if (!bak) {
+			remove(tmp);
+			free(tmp);
+			return false;
+		}
+		snprintf(bak, bn, "%s.bak", canonical);
 		remove(bak);
-	free(bak);
+		if (rename(canonical, bak) != 0) {
+			remove(tmp);
+			free(bak);
+			free(tmp);
+			return false;
+		}
+		if (rename(tmp, canonical) != 0) {
+			rename(bak, canonical);
+			remove(tmp);
+			free(bak);
+			free(tmp);
+			return false;
+		}
+		remove(bak);
+		free(bak);
+	}
+#else
+	if (rename(tmp, canonical) != 0) {
+		remove(tmp);
+		free(tmp);
+		return false;
+	}
+#endif
 	free(tmp);
 	return true;
-}
-#endif
-
-#ifndef __SWITCH__
-static bool save_prepare_write(int no) {
-	if (no < 0 || no >= SAVE_MAXNUMBER || !nact->files.save_fname[no])
-		return false;
-	const char *canonical = nact->files.save_fname[no];
-	if (access(canonical, F_OK) == 0) {
-		fc_backup_oldfile(canonical);
-		return true;
-	}
-	return false;
 }
 #endif
 
@@ -394,7 +555,7 @@ static void save_finalize_write(int no, bool backed_up) {
 #ifndef __EMSCRIPTEN__
 	char *backup_path = NULL;
 	if (!backed_up) {
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__) || defined(ALICEHUB_VITA) || defined(_WIN32)
 		backup_path = malloc(strlen(canonical) + 5);
 		if (backup_path) {
 			strcpy(backup_path, canonical);
@@ -468,31 +629,30 @@ static int saveGameData(int no, char *buf, int size) {
 	if (no < 0 || no >= SAVE_MAXNUMBER || !nact->files.save_fname[no])
 		return SAVE_SAVEERR;
 
-#ifdef __SWITCH__
+#ifndef __EMSCRIPTEN__
 	char *tmp_path = NULL;
 	fp = save_open_atomic_target(nact->files.save_fname[no], &tmp_path);
 	if (fp == NULL)
 		return SAVE_SAVEERR;
-	bool write_ok = (1 == fwrite(buf, size, 1, fp));
+	bool write_ok = (size <= 0) || (1 == fwrite(buf, (size_t)size, 1, fp));
 	if (!save_commit_atomic_target(fp, nact->files.save_fname[no], tmp_path, write_ok))
 		return SAVE_SAVEERR;
 	save_finalize_write(no, true);
 	scheduleSync();
-	return SAVE_SAVEOK1;
+	return status;
 #else
-	bool backed_up = save_prepare_write(no);
 	fp = fopen(nact->files.save_fname[no], "wb");
 	if (fp == NULL) {
 		return SAVE_SAVEERR;
 	}
-	if (1 != fwrite(buf, size, 1, fp)) {
+	if (size > 0 && 1 != fwrite(buf, (size_t)size, 1, fp)) {
 		status = SAVE_SAVEERR;
 	}
 	if (fclose(fp) != 0) {
 		status = SAVE_SAVEERR;
 	}
 	if (status == SAVE_SAVEOK1) {
-		save_finalize_write(no, backed_up);
+		save_finalize_write(no, false);
 		scheduleSync();
 	}
 	return status;
@@ -546,7 +706,7 @@ int save_delete_file(int index) {
 		return 0;
 	const char *canonical = nact->files.save_fname[index];
 	fc_remove_case_variants(canonical, false, NULL);
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__) || defined(ALICEHUB_VITA)
 	size_t n = strlen(canonical) + 5;
 	char *bak = malloc(n);
 	if (bak) {
@@ -587,29 +747,39 @@ int save_vars_to_file(char *fname_utf8, struct VarRef *src, int cnt) {
 
 // LE command
 int load_vars_from_file(char *fname_utf8, struct VarRef *dest, int cnt) {
+	if (!dest || dest->page < 0 || dest->page >= 256 || !varPage[dest->page].value || dest->index < 0 || cnt <= 0)
+		return SAVE_LOADERR;
+	int slice = v_sliceSize(dest);
+	if (slice <= 0)
+		return SAVE_LOADERR;
+	vmvar_t *start = v_resolveRef(dest);
+	if (!start)
+		return SAVE_LOADERR;
+
 	FILE *fp = fc_open(fname_utf8, 'r');
 	if (!fp)
 		return SAVE_LOADERR;
 
-	uint16_t *tmp = malloc(cnt * sizeof(uint16_t));
-	if (!tmp)
-		NOMEMERR();
+	if (cnt > slice) {
+		WARNING("LE: array size too small (size = %d, data count = %d)", slice, cnt);
+		cnt = slice;
+	}
 
-	size_t size = fread(tmp, sizeof(uint16_t), cnt, fp);
+	uint16_t *tmp = malloc((size_t)cnt * sizeof(uint16_t));
+	if (!tmp) {
+		fclose(fp);
+		NOMEMERR();
+	}
+
+	size_t size = fread(tmp, sizeof(uint16_t), (size_t)cnt, fp);
 	fclose(fp);
 
-	if (size != cnt) {
-		WARNING("LE: data file too small (requested = %d, loaded = %d)", cnt, size);
-		cnt = size;
+	if (size != (size_t)cnt) {
+		WARNING("LE: data file too small (requested = %d, loaded = %zu)", cnt, size);
+		cnt = (int)size;
 		// NOTE: System39.exe never returns SAVE_LOADSHORTAGE (254).
 	}
 
-	if (cnt > v_sliceSize(dest)) {
-		WARNING("LE: array size too small (size = %d, data count = %d)", v_sliceSize(dest), cnt);
-		cnt = v_sliceSize(dest);
-	}
-
-	vmvar_t *start = v_resolveRef(dest);
 	for (int i = 0; i < cnt; i++)
 		start[i] = SDL_Swap16LE(tmp[i]);
 
@@ -631,20 +801,35 @@ int save_strs_to_file(char *fname_utf8, int start, int cnt) {
 }
 
 int load_strs_from_file(char *fname_utf8, int start, int cnt) {
+	if (cnt <= 0)
+		return SAVE_LOADERR;
 	FILE *fp = fc_open(fname_utf8, 'r');
 	if (!fp)
 		return SAVE_LOADERR;
 	
-	fseek(fp, 0L, SEEK_END);
+	if (fseek(fp, 0L, SEEK_END) != 0) {
+		fclose(fp);
+		return SAVE_LOADERR;
+	}
 	long filesize = ftell(fp);
-	char *buf = malloc(filesize + 1);
-	if (!buf)
+	if (filesize <= 0) {
+		fclose(fp);
+		return SAVE_LOADERR;
+	}
+	char *buf = malloc((size_t)filesize + 1);
+	if (!buf) {
+		fclose(fp);
 		NOMEMERR();
+	}
 
-	fseek(fp, 0L, SEEK_SET);
-	int r = fread(buf, filesize, 1, fp);
+	if (fseek(fp, 0L, SEEK_SET) != 0) {
+		free(buf);
+		fclose(fp);
+		return SAVE_LOADERR;
+	}
+	size_t r = fread(buf, (size_t)filesize, 1, fp);
 	fclose(fp);
-	if (!r) {
+	if (r != 1) {
 		free(buf);
 		return SAVE_LOADERR;
 	}
@@ -825,17 +1010,15 @@ int save_loadAll(int no) {
 		WARNING("unterminated save signature");
 		goto errexit;
 	}
-	enum save_format format = (enum save_format)-1;
-	for (size_t i = 0; i < sizeof(save_signature) / sizeof(save_signature[0]); i++) {
-		if (!strcmp(save_signature[i], save_base->ID)) {
-			format = (enum save_format)i;
-			break;
-		}
-	}
-	if (format < 0) {
+	const size_t nr_formats = sizeof(save_signature) / sizeof(save_signature[0]);
+	size_t format_no = 0;
+	while (format_no < nr_formats && strcmp(save_signature[format_no], save_base->ID))
+		format_no++;
+	if (format_no == nr_formats) {
 		WARNING("unrecognized save format");
 		goto errexit;
 	}
+	enum save_format format = (enum save_format)format_no;
 
 	if (save_base->stackinfo < (int)sizeof(asd_baseHdr) ||
 	    (size_t)save_base->stackinfo + sizeof(asd_stackHdr) > (size_t)filesize ||
@@ -848,6 +1031,12 @@ int save_loadAll(int no) {
 	if (stack_hdr.size < 0 ||
 	    (size_t)stack_hdr.size > (size_t)filesize - (size_t)save_base->stackinfo - sizeof(asd_stackHdr)) {
 		WARNING("Invalid stack section size in savedata: %d", stack_hdr.size);
+		goto errexit;
+	}
+	if (!validateStackData(format,
+	                       (const uint8_t *)(saveTop + save_base->stackinfo + sizeof(asd_stackHdr)),
+	                       stack_hdr.size)) {
+		WARNING("Invalid stack section frames in savedata");
 		goto errexit;
 	}
 
@@ -946,12 +1135,12 @@ int save_saveAll(int no) {
 	if (no < 0 || no >= SAVE_MAXNUMBER || !nact->files.save_fname[no])
 		return SAVE_SAVEERR;
 	
-#ifdef __SWITCH__
+#ifndef __EMSCRIPTEN__
 	char *tmp_path = NULL;
 	FILE *fp = save_open_atomic_target(nact->files.save_fname[no], &tmp_path);
 	bool backed_up = true;
 #else
-	bool backed_up = save_prepare_write(no);
+	bool backed_up = false;
 	FILE *fp = fopen(nact->files.save_fname[no], "wb");
 #endif
 	if (!fp)
@@ -1028,7 +1217,7 @@ int save_saveAll(int no) {
 	if (ferror(fp))
 		goto errexit;
 
-#ifdef __SWITCH__
+#ifndef __EMSCRIPTEN__
 	if (!save_commit_atomic_target(fp, nact->files.save_fname[no], tmp_path, true))
 		return SAVE_SAVEERR;
 #else
@@ -1041,7 +1230,7 @@ int save_saveAll(int no) {
 	return SAVE_SAVEOK1;
 	
  errexit:
-#ifdef __SWITCH__
+#ifndef __EMSCRIPTEN__
 	save_commit_atomic_target(fp, nact->files.save_fname[no], tmp_path, false);
 #else
 	fclose(fp);

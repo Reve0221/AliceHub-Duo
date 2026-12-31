@@ -812,6 +812,19 @@ int main(void) {
     assert(save_loadAll(0) == SAVE_LOADOK);
     assert(sysVar[0] == 2222);
 
+    // 2b. A save with an unknown signature is rejected and does not touch the variables.
+    // The signature is at the start of the file.
+    FILE *sig = fopen(lower_path, "r+b");
+    assert(sig != NULL);
+    char first = (char)fgetc(sig);
+    rewind(sig); fputc('X', sig); fclose(sig);
+    sysVar[0] = 77;
+    assert(save_loadAll(0) == SAVE_LOADERR);
+    assert(sysVar[0] == 77);
+    sig = fopen(lower_path, "r+b"); assert(sig != NULL); fputc(first, sig); fclose(sig);
+    assert(save_loadAll(0) == SAVE_LOADOK);
+    assert(sysVar[0] == 2222);
+
     // 3. save_savePartial on page with varSys[page]==0 must fail safely without corrupting file
     assert(v_allocatePage(5, 16, true));
     struct VarRef ref5 = { .page = 5, .index = 0 };
@@ -1065,6 +1078,19 @@ int main(void) {
     svar_fromVars(2, vars);
     assert(strcmp(svar_get(2), "\xe4\xb8\xad\xe6\x96\x87" "A") == 0);
 
+    // strGetCharType must agree with strGetLengthASCII even when UTF-8
+    // represents a single-column character with two or three bytes.
+    svar_set(3, "AｱéЯ中Ａ");
+    assert(svar_length(3) == 6);
+    assert(svar_width(3) == 8);
+    assert(svar_getCharType(3, 0) == 1);
+    assert(svar_getCharType(3, 1) == 1);
+    assert(svar_getCharType(3, 2) == 1);
+    assert(svar_getCharType(3, 3) == 1);
+    assert(svar_getCharType(3, 4) == 2);
+    assert(svar_getCharType(3, 5) == 2);
+    assert(svar_getCharType(3, 6) == 0);
+
     // 3. sjis2utf invalid trail byte (< 0x40) must not OOB read s2u
     const uint8_t bad_sjis[] = { 0x81, 0x01, 0x82, 0x3f, 0x00 };
     uint8_t *u = sjis2utf(bad_sjis);
@@ -1096,6 +1122,23 @@ int main(void) {
             extra_cflags=_pkg_flags("sdl2", "--cflags"),
             asan=True,
         )
+
+    def test_utf8_to_gbk_advances_across_multibyte_input_in_release_build(self):
+        harness = r"""
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "utfsjis.h"
+
+int main(void) {
+    uint8_t *gbk = utf2gbk((const uint8_t *)"A\xe4\xb8\xad\xe6\x96\x87\xf0\x9f\x98\x80" "Z");
+    assert(gbk != NULL && strcmp((const char *)gbk, "A\xd6\xd0\xce\xc4?Z") == 0);
+    free(gbk);
+    return 0;
+}
+"""
+        compile_and_run_c(harness, [XSYS35_SRC / "utfsjis.c"], extra_cflags=["-O3"])
 
     def test_sys35_source_audit_invariants(self):
         """Verify remaining xsystem35 module/source fixes (NFD kaerunyo, sprite_msg, cmd2F60, oujimisc, dDemo, Sh*, sactlog, profile, cdrom.mp3, iOS relaunch)."""
@@ -1551,6 +1594,8 @@ int main(void) {
 #include <stdarg.h>
 
 typedef uint8_t jboolean;
+typedef int8_t jbyte;
+typedef int64_t jlong;
 typedef uint16_t jchar;
 typedef int32_t jint;
 typedef int32_t jsize;
@@ -1558,8 +1603,12 @@ typedef float jfloat;
 typedef void *jobject;
 typedef jobject jclass;
 typedef jobject jstring;
+typedef jobject jbyteArray;
 typedef void *jmethodID;
 
+#define JNI_VERSION_1_6 0x00010006
+#define JNI_OK 0
+#define JNI_EDETACHED (-2)
 #define JNI_FALSE 0
 #define JNI_TRUE 1
 #define JNIEXPORT
@@ -1568,7 +1617,23 @@ typedef void *jmethodID;
 struct JNINativeInterface_;
 typedef const struct JNINativeInterface_ *JNIEnv;
 
+typedef const struct JNIInvokeInterface_ *JavaVM;
+struct JNIInvokeInterface_ {
+    jint (*GetEnv)(JavaVM *, void **, jint);
+    jint (*AttachCurrentThread)(JavaVM *, JNIEnv **, void *);
+    jint (*DetachCurrentThread)(JavaVM *);
+};
+
 struct JNINativeInterface_ {
+    jint (*GetJavaVM)(JNIEnv *, JavaVM **);
+    jobject (*NewGlobalRef)(JNIEnv *, jobject);
+    jmethodID (*GetStaticMethodID)(JNIEnv *, jclass, const char *, const char *);
+    jobject (*CallStaticObjectMethod)(JNIEnv *, jclass, jmethodID, ...);
+    void (*CallStaticVoidMethod)(JNIEnv *, jclass, jmethodID, ...);
+    jbyteArray (*NewByteArray)(JNIEnv *, jsize);
+    jsize (*GetArrayLength)(JNIEnv *, jbyteArray);
+    void (*GetByteArrayRegion)(JNIEnv *, jbyteArray, jsize, jsize, jbyte *);
+    void (*SetByteArrayRegion)(JNIEnv *, jbyteArray, jsize, jsize, const jbyte *);
     jint (*PushLocalFrame)(JNIEnv *env, jint capacity);
     jobject (*PopLocalFrame)(JNIEnv *env, jobject result);
     void (*DeleteLocalRef)(JNIEnv *env, jobject ref);
@@ -2017,8 +2082,12 @@ int main(void) {
 
 #include "sdl_compat.h"
 #include "alicehub_bridge.h"
+#include "nact.h"
+
+extern jlong Java_io_github_kichikuou_xsystem4_DeveloperDebugHud_nativeGetRenderedFrameCount(JNIEnv *, jclass);
 
 extern void Java_io_github_kichikuou_xsystem4_GamepadBridge_nativeSetGamepadConfigJson(JNIEnv *, jclass, jstring);
+extern void Java_io_github_kichikuou_xsystem4_GamepadBridge_nativeSetAndroidControllerKey(JNIEnv *, jclass, jint, jint, jboolean);
 extern void Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeApplyLiveAction(JNIEnv *, jclass, jstring);
 extern void Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeSetCtrlSkip(JNIEnv *, jclass, jboolean);
 extern jboolean Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeGetCtrlSkip(JNIEnv *, jclass);
@@ -2027,11 +2096,28 @@ extern jint Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeGetGameSp
 extern jboolean Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeExportPcSaveFile(JNIEnv *, jclass, jstring, jstring);
 
 // Stubs for xsystem35 runtime hooks used by alicehub_bridge.c
+NACTINFO *nact;
+int font_user_font_status(void) { return 0; }
+uint64_t gfx_android_get_rendered_frame_count(void) { return UINT64_C(0x100000005); }
+void texthook_android_set_capture_enabled(bool enabled) { (void)enabled; }
+uint8_t *texthook_android_poll_captured(int64_t seq, size_t *len) {
+    (void)seq; *len = 0; return NULL;
+}
+bool sys_is_quit_requested(void) { return false; }
+void SDL_PumpEvents(void) {}
+void SDL_Delay(Uint32 ms) { (void)ms; }
+void event_drain_stale_input_after_wait(void) {}
 static int stub_game_speed = 100;
 int sys_set_game_speed_percent(int pct) { stub_game_speed = pct; return pct; }
 int sys_get_game_speed_percent(void) { return stub_game_speed; }
 void event_inject_mouse_motion(int x, int y) { (void)x; (void)y; }
-void event_inject_mouse_button(int b, bool p, int x, int y) { (void)b; (void)p; (void)x; (void)y; }
+static int left_edges;
+void event_inject_mouse_button(int b, bool p, int x, int y) {
+    (void)x; (void)y;
+    assert(b == SDL_BUTTON_LEFT);
+    assert(p == (left_edges == 0));
+    left_edges++;
+}
 void event_inject_mouse_wheel(int d) { (void)d; }
 void event_inject_rawkey(int k, bool p) { (void)k; (void)p; }
 void event_inject_joy_mask(int m, bool p) { (void)m; (void)p; }
@@ -2042,6 +2128,22 @@ void xsystem35_modifier_set_locks(int m) { (void)m; }
 int xsystem35_modifier_get_locks(void) { return 0; }
 void xsystem35_modifier_apply_action(const char *a) { (void)a; }
 const char *xsystem35_modifier_current_game(void) { return ""; }
+void xsystem35_set_font_scale(int pct) { (void)pct; }
+int xsystem35_get_font_scale(void) { return 100; }
+void font_set_user_letter_spacing(int pct) { (void)pct; }
+int font_get_user_letter_spacing(void) { return 100; }
+void font_set_user_line_spacing(int pct) { (void)pct; }
+int font_get_user_line_spacing(void) { return 100; }
+void font_set_overflow_guard_enabled(bool enabled) { (void)enabled; }
+bool font_overflow_guard_enabled(void) { return true; }
+void xsystem35_reload_upscaler(void) {}
+#include "volume.h"
+void volume_set_user_overrides(int master_pct, int bgm_pct, int se_pct, int voice_pct, unsigned mute_mask) {
+    (void)master_pct; (void)bgm_pct; (void)se_pct; (void)voice_pct; (void)mute_mask;
+}
+void volume_get_user_overrides(struct volume_user_state *out) {
+    if (out) memset(out, 0, sizeof(*out));
+}
 SDL_Window *gfx_getWindow(void) { return NULL; }
 void gfx_getViewSize(int *w, int *h) { *w = 640; *h = 480; }
 SDL_Rect gfx_viewToWindowRect(SDL_Rect r) { return r; }
@@ -2140,6 +2242,21 @@ int main(void) {
     // 5. Game speed JNI bridge round-trip
     Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeSetGameSpeed(&g_env, NULL, 250);
     assert(Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeGetGameSpeed(&g_env, NULL) == 250);
+
+    // The HUD's JNI return type must preserve frame counts beyond 32 bits.
+    assert(Java_io_github_kichikuou_xsystem4_DeveloperDebugHud_nativeGetRenderedFrameCount(
+               &g_env, NULL) == INT64_C(0x100000005));
+
+    // A quick Android confirm tap must wake the game and inject one left click.
+    Java_io_github_kichikuou_xsystem4_GamepadBridge_nativeSetGamepadConfigJson(
+        &g_env, NULL, (jstring)"{\"physical\":{\"enabled\":true,\"bindings\":{\"0\":{\"type\":2,\"code\":1}}}}");
+    Java_io_github_kichikuou_xsystem4_GamepadBridge_nativeSetAndroidControllerKey(&g_env, NULL, 7, 96, JNI_TRUE);
+    Java_io_github_kichikuou_xsystem4_GamepadBridge_nativeSetAndroidControllerKey(&g_env, NULL, 7, 96, JNI_FALSE);
+    assert(alicehub_has_active_continuous_input());
+    alicehub_pump_events();
+    assert(left_edges == 1 && alicehub_has_active_continuous_input());
+    alicehub_pump_events();
+    assert(left_edges == 2 && !alicehub_has_active_continuous_input());
     return 0;
 }
 """
@@ -2247,6 +2364,245 @@ int main(void) {
         self.assertIn("static pthread_mutex_t esc_cache_lock = PTHREAD_MUTEX_INITIALIZER;", esc)
         refresh_block = esc[esc.index("refresh_escalayer_cache_locked"):esc.index("static const char *game_id_str")]
         self.assertLess(refresh_block.index("detect_sco_game("), refresh_block.index("esc_cache.checked = true;"))
+
+    def test_xsystem35_bgi_ogg_and_wav_loop_injection(self):
+        """Issue #442: Rance 5D / System 3.9 BGI loop points injected cleanly into Ogg Vorbis & WAV."""
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "audio_meta.h"
+#include "bgm_loop.h"
+
+void sys_message(int lv, char *fmt, ...) { (void)lv; (void)fmt; }
+
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+static void wr64(uint8_t *p, uint64_t v) {
+    wr32(p, (uint32_t)(v & 0xffffffffu));
+    wr32(p + 4, (uint32_t)(v >> 32));
+}
+static uint32_t ogg_crc(const uint8_t *buf, size_t len) {
+    uint32_t crc = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = (i >= 22 && i < 26) ? 0 : buf[i];
+        crc ^= (uint32_t)b << 24;
+        for (int k = 0; k < 8; k++)
+            crc = (crc & 0x80000000u) ? ((crc << 1) ^ 0x04c11db7u) : (crc << 1);
+    }
+    return crc;
+}
+
+static size_t append_ogg_page(uint8_t *dst, uint8_t flags, uint64_t granule,
+                              uint32_t serial, uint32_t seq,
+                              const uint8_t *p1, size_t l1,
+                              const uint8_t *p2, size_t l2) {
+    uint8_t *p = dst;
+    memcpy(p, "OggS", 4);
+    p[4] = 0;
+    p[5] = flags;
+    wr64(p + 6, granule);
+    wr32(p + 14, serial);
+    wr32(p + 18, seq);
+    wr32(p + 22, 0);
+    size_t n1 = l1 / 255 + 1;
+    size_t n2 = p2 ? (l2 / 255 + 1) : 0;
+    assert(n1 + n2 <= 255);
+    p[26] = (uint8_t)(n1 + n2);
+    size_t off = 27;
+    for (size_t i = 0; i < l1 / 255; i++) p[off++] = 255;
+    p[off++] = (uint8_t)(l1 % 255);
+    if (p2) {
+        for (size_t i = 0; i < l2 / 255; i++) p[off++] = 255;
+        p[off++] = (uint8_t)(l2 % 255);
+    }
+    memcpy(p + off, p1, l1); off += l1;
+    if (p2) { memcpy(p + off, p2, l2); off += l2; }
+    wr32(p + 22, ogg_crc(p, off));
+    return off;
+}
+
+static size_t build_comment_pkt(uint8_t *buf, const char *vendor, const char **comments, uint32_t n) {
+    size_t pos = 0;
+    memcpy(buf + pos, "\x03vorbis", 7); pos += 7;
+    uint32_t vlen = (uint32_t)strlen(vendor);
+    wr32(buf + pos, vlen); pos += 4;
+    memcpy(buf + pos, vendor, vlen); pos += vlen;
+    wr32(buf + pos, n); pos += 4;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t clen = (uint32_t)strlen(comments[i]);
+        wr32(buf + pos, clen); pos += 4;
+        memcpy(buf + pos, comments[i], clen); pos += clen;
+    }
+    buf[pos++] = 1; // framing bit
+    return pos;
+}
+
+static bool buf_contains_str(const uint8_t *buf, size_t len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen > len) return false;
+    for (size_t i = 0; i <= len - nlen; i++) {
+        if (memcmp(buf + i, needle, nlen) == 0)
+            return true;
+    }
+    return false;
+}
+
+int main(void) {
+    // 1. audio_meta.c: >100 entries, 6-column format, and plaintext fallback
+    char bgi_path[] = "/tmp/test_bgi_442_XXXXXX";
+    int fd = mkstemp(bgi_path);
+    assert(fd >= 0);
+    FILE *fp = fdopen(fd, "wb");
+    assert(fp != NULL);
+    for (int i = 1; i <= 140; i++) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "%d, 0, %d, %d, 0, 100\n", i, i * 1000, i * 2000);
+        for (int k = 0; k < n; k++) {
+            unsigned char c = (unsigned char)line[k];
+            fputc((c >> 4) | ((c & 0xf) << 4), fp);
+        }
+    }
+    fclose(fp);
+    assert(bgi_read(bgi_path));
+    bgi_t *e140 = bgi_find(140);
+    assert(e140 != NULL && e140->looptop == 140000 && e140->len == 280000);
+
+    // Plaintext fallback
+    fp = fopen(bgi_path, "wb");
+    assert(fp != NULL);
+    fprintf(fp, "5, 0, 44100, 88200, -1\n");
+    fclose(fp);
+    assert(bgi_read(bgi_path));
+    bgi_t *e5 = bgi_find(5);
+    assert(e5 != NULL && e5->looptop == 44100 && e5->len == 88200);
+    audio_meta_fini();
+    unlink(bgi_path);
+
+    // 2. Ogg Vorbis: BGI loop injection, clamping past EOF, separate header pages reseq, & LOOPSTART-only repair
+    uint8_t id_pkt[30] = { 1, 'v','o','r','b','i','s' };
+    uint8_t setup_pkt[32] = { 5, 'v','o','r','b','i','s', 0x42 };
+    uint8_t audio_pkt[32] = { 0x10, 0x20, 0x30 };
+    uint8_t comment_pkt[512];
+    const char *orig_tags[] = { "TITLE=Rance5D", "LOOPSTART=1111" };
+    size_t clen = build_comment_pkt(comment_pkt, "test", orig_tags, 2);
+
+    // Build Ogg with 2 separate header pages (forcing seq renumbering of audio page 3 -> 2) + trailing ALD padding
+    uint8_t ogg[2048];
+    size_t ogg_len = 0;
+    ogg_len += append_ogg_page(ogg + ogg_len, 0x02, 0, 0x1234, 0, id_pkt, sizeof(id_pkt), NULL, 0);
+    ogg_len += append_ogg_page(ogg + ogg_len, 0x00, 0, 0x1234, 1, comment_pkt, clen, NULL, 0);
+    ogg_len += append_ogg_page(ogg + ogg_len, 0x00, 0, 0x1234, 2, setup_pkt, sizeof(setup_pkt), NULL, 0);
+    ogg_len += append_ogg_page(ogg + ogg_len, 0x04, 100000, 0x1234, 3, audio_pkt, sizeof(audio_pkt), NULL, 0);
+    memset(ogg + ogg_len, 0, 16);
+    ogg_len += 16;
+
+    bgm_patched_t patched = {0};
+    // BGI len > 100000 clamps to 100000, replaces old LOOPSTART=1111, keeps TITLE=Rance5D
+    assert(bgm_apply_loop_points(ogg, ogg_len, true, 44100, 120000, 0, &patched));
+    assert(patched.data != NULL && !patched.loop_embedded);
+    assert(buf_contains_str(patched.data, patched.size, "TITLE=Rance5D"));
+    assert(buf_contains_str(patched.data, patched.size, "LOOPSTART=44100"));
+    assert(buf_contains_str(patched.data, patched.size, "LOOPEND=100000"));
+    assert(!buf_contains_str(patched.data, patched.size, "LOOPSTART=1111"));
+    // Verify every Ogg page CRC and monotonic sequence numbers
+    size_t off = 0;
+    uint32_t expected_seq = 0;
+    while (off + 27 <= patched.size && memcmp(patched.data + off, "OggS", 4) == 0) {
+        uint8_t nseg = patched.data[off + 26];
+        size_t plen = 0;
+        for (uint8_t i = 0; i < nseg; i++) plen += patched.data[off + 27 + i];
+        size_t pg_len = 27u + nseg + plen;
+        assert(off + pg_len <= patched.size);
+        assert(rd32(patched.data + off + 18) == expected_seq++);
+        assert(rd32(patched.data + off + 22) == ogg_crc(patched.data + off, pg_len));
+        off += pg_len;
+    }
+    assert(expected_seq == 3); // page 0 (id), page 1 (comment+setup), page 2 (audio renumbered from 3!)
+    free(patched.data);
+
+    // Without BGI, LOOPSTART=1111 without LOOPEND is auto-repaired to LOOPEND=100000
+    assert(bgm_apply_loop_points(ogg, ogg_len, false, 0, 0, 0, &patched));
+    assert(buf_contains_str(patched.data, patched.size, "LOOPSTART=1111"));
+    assert(buf_contains_str(patched.data, patched.size, "LOOPEND=100000"));
+    free(patched.data);
+
+    // Single play (loop_count == 1) leaves stream untouched
+    assert(!bgm_apply_loop_points(ogg, ogg_len, true, 44100, 88200, 1, &patched));
+
+    // 3. WAV smpl out-of-bounds end repair (when !has_bgi)
+    uint8_t wav[44 + 400 * 4 + 68];
+    memset(wav, 0, sizeof(wav));
+    memcpy(wav, "RIFF", 4);
+    wr32(wav + 4, (uint32_t)(sizeof(wav) - 8));
+    memcpy(wav + 8, "WAVEfmt ", 8);
+    wr32(wav + 16, 16);
+    wav[20] = 1; wav[22] = 2; wr32(wav + 24, 44100); wr32(wav + 28, 176400);
+    wav[32] = 4; wav[34] = 16;
+    memcpy(wav + 36, "data", 4);
+    wr32(wav + 40, 400 * 4);
+    size_t smpl_off = 44 + 400 * 4;
+    memcpy(wav + smpl_off, "smpl", 4);
+    wr32(wav + smpl_off + 4, 60);
+    wr32(wav + smpl_off + 36, 1);
+    wr32(wav + smpl_off + 52, 100);
+    wr32(wav + smpl_off + 56, 400); // off-by-one == total_frames!
+    assert(bgm_apply_loop_points(wav, sizeof(wav), false, 0, 0, 0, &patched));
+    assert(!patched.loop_embedded);
+    assert(rd32(patched.data + smpl_off + 52) == 100u);
+    assert(rd32(patched.data + smpl_off + 56) == 399u);
+    assert(rd32(patched.data + smpl_off + 64) == 0u);
+    free(patched.data);
+
+    // Finite caller loop_count=3 must be preserved when repairing out-of-bounds smpl end
+    assert(bgm_apply_loop_points(wav, sizeof(wav), false, 0, 0, 3, &patched));
+    assert(patched.loop_embedded);
+    assert(rd32(patched.data + smpl_off + 52) == 100u);
+    assert(rd32(patched.data + smpl_off + 56) == 399u);
+    assert(rd32(patched.data + smpl_off + 64) == 3u);
+    free(patched.data);
+
+    // 4. WAV with an empty zero-length JUNK chunk before data still gets BGI smpl injected
+    uint8_t junk_wav[44 + 8 + 400 * 4];
+    memset(junk_wav, 0, sizeof(junk_wav));
+    memcpy(junk_wav, "RIFF", 4);
+    wr32(junk_wav + 4, (uint32_t)(sizeof(junk_wav) - 8));
+    memcpy(junk_wav + 8, "WAVEfmt ", 8);
+    wr32(junk_wav + 16, 16);
+    junk_wav[20] = 1; junk_wav[22] = 2; wr32(junk_wav + 24, 44100); wr32(junk_wav + 28, 176400);
+    junk_wav[32] = 4; junk_wav[34] = 16;
+    memcpy(junk_wav + 36, "JUNK", 4);
+    wr32(junk_wav + 40, 0); // zero-length ancillary chunk!
+    memcpy(junk_wav + 44, "data", 4);
+    wr32(junk_wav + 48, 400 * 4);
+    assert(bgm_apply_loop_points(junk_wav, sizeof(junk_wav), true, 120, 360, 0, &patched));
+    assert(patched.size == 44 + 400 * 4 + 68); // empty JUNK stripped, smpl appended
+    assert(memcmp(patched.data + 44 + 400 * 4, "smpl", 4) == 0);
+    assert(rd32(patched.data + 44 + 400 * 4 + 52) == 120u);
+    assert(rd32(patched.data + 44 + 400 * 4 + 56) == 359u);
+    free(patched.data);
+
+    return 0;
+}
+"""
+        compile_and_run_c(
+            harness,
+            [XSYS35_SRC / "bgm_loop.c", XSYS35_SRC / "audio_meta.c"],
+            extra_cflags=_pkg_flags("sdl2", "--cflags"),
+            asan=True,
+        )
 
 
 class System3AuditRegressionTests(unittest.TestCase):
@@ -2652,11 +3008,21 @@ int main() {
         ags_cpp = (sys3_build / "ags.cpp").read_text(encoding="utf-8")
         self.assertIn("ags_setAntialiasedStringMode(!config.no_antialias);", ags_cpp)
         self.assertIn("SDL_DestroyTexture(scanline_texture);", ags_cpp)
-        self.assertIn("SDL_QueryTexture(sdlTexture, NULL, NULL, &tex_w, &tex_h)", ags_cpp)
+        self.assertIn("g_ags_tex_w != screen_width || g_ags_tex_h != screen_height", ags_cpp)
+        self.assertIn("g_ags_tex_w = sdlTexture ? screen_width : 0;", ags_cpp)
+        self.assertIn("g_ags_tex_h = sdlTexture ? screen_height : 0;", ags_cpp)
+        cache = sys3_build / "CMakeCache.txt"
+        if cache.exists() and "CMAKE_ANDROID_ARCH_ABI:" in cache.read_text():
+            self.assertIn("\talicehub_sys3_reset_pacing();", ags_cpp)
+            self.assertIn("\talicehub_sys3_frame_presented();", ags_cpp)
+            self.assertLess(ags_cpp.index("\talicehub_sys3_before_present();"),
+                            ags_cpp.index("SDL_RenderPresent(g_renderer);"))
+            self.assertLess(ags_cpp.index("SDL_RenderPresent(g_renderer);"),
+                            ags_cpp.index("\talicehub_sys3_frame_presented();"))
         self.assertIn("if (SDL_LockTextureToSurface(sdlTexture, &dirty_rect, &sf) != 0 || !sf)", ags_cpp)
 
         mako_cpp = (sys3_build / "mako.cpp").read_text(encoding="utf-8")
-        self.assertIn("if (g_device && !midi->is_available())", mako_cpp)
+        self.assertIn("if (!midi->is_available())\n\t\tuse_fm = true;", mako_cpp)
         self.assertIn("data.size() < 4 + 9 * 4", mako_cpp)
 
         nact_input = (sys3_build / "nact_input.cpp").read_text(encoding="utf-8")

@@ -39,7 +39,7 @@ data class GameDescriptor @JvmOverloads constructor(
     val hasChinese: Boolean = false
 ) {
     val effectiveOverlayCdnUrl: String?
-        get() = overlayCdnBaseUrl ?: onlineBaseCdnUrl
+        get() = if (supportsOnlineMod) (overlayCdnBaseUrl ?: onlineBaseCdnUrl) else null
 
     val overlayKind: String
         get() = if (isCnPatch) InstalledModInfo.KIND_CN_PATCH else InstalledModInfo.KIND_MOD
@@ -1622,6 +1622,11 @@ object GameCatalog {
     private const val RUNNING_LAUNCH_TARGET_FILE = ".running_launch_target"
     private const val RUNNING_TEXT_ENCODING_FILE = ".running_text_encoding"
     private const val RUNNING_GAME_FONT_FILE = ".running_game_font"
+    private const val RUNNING_UPSCALING_FILE = ".running_upscaling"
+    private const val RUNNING_TARGET_FPS_FILE = ".running_target_fps"
+
+    /** Broadcast (same package) after a game Activity cleared its running markers. */
+    const val ACTION_GAME_PROCESS_EXITED = "io.github.kichikuou.xsystem4.action.GAME_PROCESS_EXITED"
     private val RANCE01_CN_ALIAS_REGEX = Regex("(?<![0-9０-９])兰斯0?1(?![0-9０-９])")
     private val RANCE02_CN_ALIAS_REGEX = Regex("(?<![0-9０-９])兰斯0?2(?![0-9０-９])")
     private val RANCE03_CN_ALIAS_REGEX = Regex("(?<![0-9０-９])兰斯0?3(?![0-9０-９])")
@@ -8887,7 +8892,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DOHNA_DOHNA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 supportsUncensoredPatch = true,
                 hasChinese = true
@@ -8960,7 +8965,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE01_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 supportsUncensoredPatch = true,
                 hasChinese = true
@@ -8977,7 +8982,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE02_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 supportsUncensoredPatch = true,
                 hasChinese = true
@@ -8994,7 +8999,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE03_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 supportsUncensoredPatch = true,
                 hasChinese = true
@@ -9011,7 +9016,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE04_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9027,7 +9032,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE41_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9043,7 +9048,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE42_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9059,7 +9064,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE5D_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 supportsUncensoredPatch = true,
                 hasChinese = true
@@ -9076,7 +9081,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE06_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 supportsUncensoredPatch = true,
                 hasChinese = true
@@ -9093,7 +9098,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE08_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 supportsUncensoredPatch = true,
                 hasChinese = true
@@ -9110,7 +9115,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE09_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 supportsUncensoredPatch = true,
                 hasChinese = true
@@ -9127,7 +9132,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.ESCALAYER_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_ESCALAYER_REBOOT -> GameDescriptor(
@@ -9142,7 +9147,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.ESCALAYER_REBOOT_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9158,7 +9163,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.GALZOO_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9174,7 +9179,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.IXSEAL_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9190,7 +9195,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.HARUKA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 supportsUncensoredPatch = true,
                 hasChinese = true
@@ -9207,7 +9212,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TSUMASHIBORI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9223,7 +9228,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TSUMAMIGUI3_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9239,7 +9244,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.KICHIKUOU_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9255,7 +9260,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DAIAKUJI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9271,7 +9276,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DAIBANCHOU_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9287,7 +9292,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DAITEIKOKU_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9303,7 +9308,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TSUMAMIGUI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9319,7 +9324,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.KAERUNYO_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9335,7 +9340,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.ATLACHNACHA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9351,7 +9356,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.REISHIKI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9367,7 +9372,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.HARUURARE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9383,7 +9388,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.OKUSAMAJUN_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9399,7 +9404,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.OKUSAMANTR_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9415,7 +9420,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.EVENICLE2RANCE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9431,7 +9436,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.EVENICLEGAIDEN_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9447,7 +9452,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.WAIDONYO_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9463,7 +9468,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE6AFTER_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9479,7 +9484,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.YAKATA2_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9495,7 +9500,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.SDPSMARIA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9511,7 +9516,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TOUSHIN3_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9527,7 +9532,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.OYAKORANKAN_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9543,7 +9548,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.YORUGAKURU_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9559,7 +9564,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE1DIGEST_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9575,7 +9580,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MAMAN_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9591,7 +9596,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.EVENICLERANCE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9607,7 +9612,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.HAHARANMAN_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9623,7 +9628,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TSUMAMIGUI2_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9639,7 +9644,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TSUMAMIGUI3JUN_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9655,7 +9660,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TSUMAMIGUI3NTR_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9671,7 +9676,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DIABOLIQUE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_GAKUENKING -> GameDescriptor(
@@ -9686,7 +9691,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.GAKUENKING_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_GAKUENKINGEX -> GameDescriptor(
@@ -9701,7 +9706,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.GAKUENKINGEX_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_OUDOUYUUSHA -> GameDescriptor(
@@ -9716,7 +9721,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.OUDOUYUUSHA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_TOUSHIN1 -> GameDescriptor(
@@ -9731,7 +9736,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TOUSHIN1_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_TOUSHIN2 -> GameDescriptor(
@@ -9746,7 +9751,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TOUSHIN2_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DARCROWS -> GameDescriptor(
@@ -9761,7 +9766,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DARCROWS_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9777,7 +9782,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.IKUSAMIKO_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_ONLYYOU -> GameDescriptor(
@@ -9792,7 +9797,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.ONLYYOU_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_SANBIKI -> GameDescriptor(
@@ -9807,7 +9812,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.SANBIKI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -9823,7 +9828,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.PERSIOM_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_SEEINAO -> GameDescriptor(
@@ -9838,7 +9843,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.SEEINAO_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_HUSHABY -> GameDescriptor(
@@ -9853,7 +9858,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.HUSHABY_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_AYUMI -> GameDescriptor(
@@ -9868,7 +9873,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.AYUMI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_CIELCLAIRE -> GameDescriptor(
@@ -9883,7 +9888,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.CIELCLAIRE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_NIGHTDEMON -> GameDescriptor(
@@ -9898,7 +9903,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.NIGHTDEMON_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_KATSUMI -> GameDescriptor(
@@ -9913,7 +9918,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.KATSUMI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DRSTOP -> GameDescriptor(
@@ -9928,7 +9933,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DRSTOP_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DPSALL -> GameDescriptor(
@@ -9943,7 +9948,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DPSALL_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_KOREDPS -> GameDescriptor(
@@ -9958,7 +9963,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.KOREDPS_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_KAERUALICE -> GameDescriptor(
@@ -9973,7 +9978,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.KAERUALICE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_PROSTUDENTG -> GameDescriptor(
@@ -9988,7 +9993,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.PROSTUDENTG_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_PROSTUDENTGOOD -> GameDescriptor(
@@ -10003,7 +10008,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.PROSTUDENTGOOD_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_PASTELCHIME -> GameDescriptor(
@@ -10018,7 +10023,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.PASTELCHIME_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_PASTELCHIME2 -> GameDescriptor(
@@ -10033,7 +10038,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.PASTELCHIME2_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_YAKATA3 -> GameDescriptor(
@@ -10048,7 +10053,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.YAKATA3_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DALK -> GameDescriptor(
@@ -10063,7 +10068,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DALK_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_NINGENGARI -> GameDescriptor(
@@ -10078,7 +10083,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.NINGENGARI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_PASCHACPP -> GameDescriptor(
@@ -10093,7 +10098,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.PASCHACPP_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_PASCHA3 -> GameDescriptor(
@@ -10108,7 +10113,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.PASCHA3_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -10124,7 +10129,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MAMATOTO_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_ONLYYOURECROSS -> GameDescriptor(
@@ -10139,7 +10144,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.ONLYYOURECROSS_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_MAMORIGAMI -> GameDescriptor(
@@ -10154,7 +10159,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MAMORIGAMI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_AMBIVALENZ -> GameDescriptor(
@@ -10169,7 +10174,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.AMBIVALENZ_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_FUNNYBEE -> GameDescriptor(
@@ -10184,7 +10189,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.FUNNYBEE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_TOUSHIN2SP -> GameDescriptor(
@@ -10199,7 +10204,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TOUSHIN2SP_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_MUGENHOUYOU -> GameDescriptor(
@@ -10214,7 +10219,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MUGENHOUYOU_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_OTOMESENKI -> GameDescriptor(
@@ -10229,7 +10234,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.OTOMESENKI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_GAKUENHYOURYUU -> GameDescriptor(
@@ -10244,7 +10249,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.GAKUENHYOURYUU_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_MAIDNOSUSUME -> GameDescriptor(
@@ -10259,7 +10264,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MAIDNOSUSUME_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DALKGAIDEN -> GameDescriptor(
@@ -10274,7 +10279,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DALKGAIDEN_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_MAMANYONYO -> GameDescriptor(
@@ -10289,7 +10294,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MAMANYONYO_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_MAJONOSHOKUZAI -> GameDescriptor(
@@ -10304,7 +10309,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MAJONOSHOKUZAI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_SABOTEN -> GameDescriptor(
@@ -10319,7 +10324,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.SABOTEN_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DOUBLESENSEI -> GameDescriptor(
@@ -10334,7 +10339,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DOUBLESENSEI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_OJOUSAMA -> GameDescriptor(
@@ -10349,7 +10354,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.OJOUSAMA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_EDORANZE -> GameDescriptor(
@@ -10364,7 +10369,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.EDORANZE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_VANISH -> GameDescriptor(
@@ -10379,7 +10384,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.VANISH_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_HOKENSHITSU -> GameDescriptor(
@@ -10394,7 +10399,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.HOKENSHITSU_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_KAMUNAGARA -> GameDescriptor(
@@ -10409,7 +10414,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.KAMUNAGARA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_ERUMEIFLOWER -> GameDescriptor(
@@ -10424,7 +10429,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.ERUMEIFLOWER_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_ERUMEIWAKARE -> GameDescriptor(
@@ -10439,7 +10444,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.ERUMEIWAKARE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_MANANA1 -> GameDescriptor(
@@ -10454,7 +10459,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MANANA1_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_MANANA2 -> GameDescriptor(
@@ -10469,7 +10474,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MANANA2_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_MANANA3 -> GameDescriptor(
@@ -10484,7 +10489,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MANANA3_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_MANANA4 -> GameDescriptor(
@@ -10499,7 +10504,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MANANA4_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_MANANA5 -> GameDescriptor(
@@ -10514,7 +10519,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MANANA5_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_TSUMASAKURA -> GameDescriptor(
@@ -10529,7 +10534,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TSUMASAKURA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_SHAMANSSANCTUARY -> GameDescriptor(
@@ -10544,7 +10549,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.SHAMANSSANCTUARY_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_ALIVEZ -> GameDescriptor(
@@ -10559,7 +10564,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.ALIVEZ_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DUNGEONSDOLLS -> GameDescriptor(
@@ -10574,7 +10579,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DUNGEONSDOLLS_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_SUZUMIYA -> GameDescriptor(
@@ -10589,7 +10594,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.SUZUMIYA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_SHIMAIMA -> GameDescriptor(
@@ -10604,7 +10609,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.SHIMAIMA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DAIBANCHOUGAIDEN -> GameDescriptor(
@@ -10619,7 +10624,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DAIBANCHOUGAIDEN_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_COSPLAYLEMON -> GameDescriptor(
@@ -10634,7 +10639,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.COSPLAYLEMON_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_WHIPHONEY -> GameDescriptor(
@@ -10649,7 +10654,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.WHIPHONEY_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_ONIMUSU -> GameDescriptor(
@@ -10664,7 +10669,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.ONIMUSU_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_PROGRX -> GameDescriptor(
@@ -10679,7 +10684,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.PROGRX_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DPSVERN -> GameDescriptor(
@@ -10694,7 +10699,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DPSVERN_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_SUKIIRONO -> GameDescriptor(
@@ -10709,7 +10714,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.SUKIIRONO_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_GIRLS -> GameDescriptor(
@@ -10724,7 +10729,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.GIRLS_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DEBUT -> GameDescriptor(
@@ -10739,7 +10744,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DEBUT_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_HARUKAVSESCA -> GameDescriptor(
@@ -10754,7 +10759,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.HARUKAVSESCA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_HARUKANINJA -> GameDescriptor(
@@ -10769,7 +10774,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.HARUKANINJA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_MEGANE -> GameDescriptor(
@@ -10784,7 +10789,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MEGANE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_RACHELSAKURA -> GameDescriptor(
@@ -10799,7 +10804,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RACHELSAKURA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_SABAKUNIKA -> GameDescriptor(
@@ -10814,7 +10819,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.SABAKUNIKA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_VANISHPALM -> GameDescriptor(
@@ -10829,7 +10834,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.VANISHPALM_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_BLADEBRIDERS -> GameDescriptor(
@@ -10844,7 +10849,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.BLADEBRIDERS_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -10860,7 +10865,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DORAPEKO_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = false
             )
@@ -10876,7 +10881,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.HANIWAPETIT_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -10892,7 +10897,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.YAKATA456_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_UMINIOCHITE -> GameDescriptor(
@@ -10907,7 +10912,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.UMINIOCHITE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_GAKUENHYOURYUU2 -> GameDescriptor(
@@ -10922,7 +10927,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.GAKUENHYOURYUU2_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_YOUSEI -> GameDescriptor(
@@ -10937,7 +10942,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.YOUSEI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_TOBIRA -> GameDescriptor(
@@ -10952,7 +10957,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TOBIRA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_BUROBURO -> GameDescriptor(
@@ -10967,7 +10972,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.BUROBURO_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_KUDAKERO -> GameDescriptor(
@@ -10982,7 +10987,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.KUDAKERO_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_LITTLEVAMPIRE -> GameDescriptor(
@@ -10997,7 +11002,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.LITTLEVAMPIRE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_INTRUDER -> GameDescriptor(
@@ -11012,7 +11017,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.INTRUDER_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_CRESCENT -> GameDescriptor(
@@ -11027,7 +11032,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.CRESCENT_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_TENGU -> GameDescriptor(
@@ -11042,7 +11047,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TENGU_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DPS -> GameDescriptor(
@@ -11057,7 +11062,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DPS_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_YAKATA1 -> GameDescriptor(
@@ -11072,7 +11077,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.YAKATA1_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_SDPSTONO -> GameDescriptor(
@@ -11087,7 +11092,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.SDPSTONO_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_SDPSKAIZOKU -> GameDescriptor(
@@ -11102,7 +11107,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.SDPSKAIZOKU_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_PROGOMAKE -> GameDescriptor(
@@ -11117,7 +11122,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.PROGOMAKE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_AYUMIHINT -> GameDescriptor(
@@ -11132,7 +11137,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.AYUMIHINT_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_AYUMILIVE -> GameDescriptor(
@@ -11147,7 +11152,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.AYUMILIVE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_NISENAGURI -> GameDescriptor(
@@ -11162,7 +11167,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.NISENAGURI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_CAROL -> GameDescriptor(
@@ -11177,7 +11182,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.CAROL_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_OTHELLOT -> GameDescriptor(
@@ -11192,7 +11197,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.OTHELLOT_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_MASQUERADE -> GameDescriptor(
@@ -11207,7 +11212,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MASQUERADE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DEKIRUKANA -> GameDescriptor(
@@ -11222,7 +11227,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DEKIRUKANA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_TATAKIKOROSHI -> GameDescriptor(
@@ -11237,7 +11242,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.TATAKIKOROSHI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_BALLOONPOP -> GameDescriptor(
@@ -11252,7 +11257,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.BALLOONPOP_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_HIYOKO2 -> GameDescriptor(
@@ -11267,7 +11272,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.HIYOKO2_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_SELFGAME -> GameDescriptor(
@@ -11282,7 +11287,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.SELFGAME_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_MOMOIROGUARDIAN -> GameDescriptor(
@@ -11297,7 +11302,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.MOMOIROGUARDIAN_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_RANCE1CLASSIC -> GameDescriptor(
@@ -11312,7 +11317,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE1CLASSIC_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_RANCE2CLASSIC -> GameDescriptor(
@@ -11327,7 +11332,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE2CLASSIC_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_RANCE3CLASSIC -> GameDescriptor(
@@ -11342,7 +11347,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.RANCE3CLASSIC_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DPSSGFAHREN -> GameDescriptor(
@@ -11357,7 +11362,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DPSSGFAHREN_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DPSSGKATEI -> GameDescriptor(
@@ -11372,7 +11377,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DPSSGKATEI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DPSSGNOBUNAGA -> GameDescriptor(
@@ -11387,7 +11392,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DPSSGNOBUNAGA_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DPSSG2ANTIQUE -> GameDescriptor(
@@ -11402,7 +11407,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DPSSG2ANTIQUE_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DPSSG2IKENAI -> GameDescriptor(
@@ -11417,7 +11422,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DPSSG2IKENAI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DPSSG2AKAI -> GameDescriptor(
@@ -11432,7 +11437,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DPSSG2AKAI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DPSSG3RABBIT -> GameDescriptor(
@@ -11447,7 +11452,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DPSSG3RABBIT_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DPSSG3SHINKON -> GameDescriptor(
@@ -11462,7 +11467,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DPSSG3SHINKON_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_DPSSG3SOTSUGYOU -> GameDescriptor(
@@ -11477,7 +11482,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.DPSSG3SOTSUGYOU_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_FUKEI -> GameDescriptor(
@@ -11492,7 +11497,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.FUKEI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false,
                 hasChinese = true
             )
@@ -11508,7 +11513,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.BUNKASAI_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             ID_NINGYO -> GameDescriptor(
@@ -11523,7 +11528,7 @@ object GameCatalog {
                 supportsOnlineBaseInstall = true,
                 onlineBaseCdnUrl = OnlineInstaller.NINGYO_CDN_URL,
                 supportsOnlineMod = false,
-                supportsLocalMod = false,
+                supportsLocalMod = true,
                 isRance10 = false
             )
             else -> {
@@ -11548,7 +11553,7 @@ object GameCatalog {
                     supportsOnlineBaseInstall = false,
                     onlineBaseCdnUrl = null,
                     supportsOnlineMod = false,
-                    supportsLocalMod = false,
+                    supportsLocalMod = true,
                     isRance10 = false
                 )
             }
@@ -11934,6 +11939,31 @@ object GameCatalog {
         }
     }
 
+    fun writeRunningUpscaling(context: Context, mode: GameUpscaling) {
+        writeRunningUpscaling(context, GameUpscalingConfig.forMode(mode))
+    }
+
+    fun writeRunningUpscaling(context: Context, config: GameUpscalingConfig) {
+        try {
+            File(context.filesDir, RUNNING_UPSCALING_FILE).writeText(config.serialize(), Charsets.UTF_8)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun writeRunningTargetFps(context: Context, fps: Int) {
+        try {
+            File(context.filesDir, RUNNING_TARGET_FPS_FILE).writeText(fps.toString(), Charsets.UTF_8)
+        } catch (_: Throwable) {
+        }
+    }
+
+    // Only check on a same-game relaunch. Older sessions may have no FPS marker.
+    private fun runningTargetFpsChanged(context: Context): Boolean {
+        val runningFps = readRunningMarkerFile(context, RUNNING_TARGET_FPS_FILE)
+            ?.toIntOrNull()?.takeIf { it in DeveloperConfig.TARGET_FPS_OPTIONS } ?: return false
+        return runningFps != DeveloperConfig.load(context).targetFps
+    }
+
     fun clearRunningGameRoot(context: Context) {
         try {
             File(context.filesDir, RUNNING_GAME_FILE).delete()
@@ -11951,6 +11981,14 @@ object GameCatalog {
             File(context.filesDir, RUNNING_GAME_FONT_FILE).delete()
         } catch (_: Throwable) {
         }
+        try {
+            File(context.filesDir, RUNNING_UPSCALING_FILE).delete()
+        } catch (_: Throwable) {
+        }
+        try {
+            File(context.filesDir, RUNNING_TARGET_FPS_FILE).delete()
+        } catch (_: Throwable) {
+        }
     }
 
     data class RunningGameState(
@@ -11958,7 +11996,8 @@ object GameCatalog {
         val root: String?,
         val launchTarget: String?,
         val textEncoding: String?,
-        val font: String?
+        val font: String?,
+        val upscaling: String?
     )
 
     private fun readRunningMarkerFile(context: Context, fileName: String): String? {
@@ -11974,14 +12013,17 @@ object GameCatalog {
     fun getRunningGameState(context: Context): RunningGameState {
         if (!isGameProcessRunning(context)) {
             clearRunningGameRoot(context)
-            return RunningGameState(running = false, root = null, launchTarget = null, textEncoding = null, font = null)
+            return RunningGameState(
+                running = false, root = null, launchTarget = null, textEncoding = null, font = null, upscaling = null
+            )
         }
         return RunningGameState(
             running = true,
             root = readRunningMarkerFile(context, RUNNING_GAME_FILE),
             launchTarget = readRunningMarkerFile(context, RUNNING_LAUNCH_TARGET_FILE),
             textEncoding = readRunningMarkerFile(context, RUNNING_TEXT_ENCODING_FILE),
-            font = readRunningMarkerFile(context, RUNNING_GAME_FONT_FILE)
+            font = readRunningMarkerFile(context, RUNNING_GAME_FONT_FILE),
+            upscaling = readRunningMarkerFile(context, RUNNING_UPSCALING_FILE)
         )
     }
 
@@ -12031,7 +12073,7 @@ object GameCatalog {
 
     fun waitForGameProcessExit(
         activity: Activity,
-        maxRetries: Int = 30,
+        maxRetries: Int = 45,
         intervalMs: Long = 50L,
         onExited: () -> Unit,
         onTimeout: () -> Unit = { showGameStopFailedToast(activity) }
@@ -12076,12 +12118,17 @@ object GameCatalog {
     }
 
     fun launchGameItem(activity: Activity, item: Item) {
+        if (activity.isFinishing || activity.isDestroyed) return
         if (item.error != null) {
             AlertDialog.Builder(activity)
                 .setTitle(R.string.error)
                 .setMessage(item.error)
                 .setPositiveButton(R.string.ok, null)
                 .show()
+                .also {
+                    HighRefreshRate.apply(it)
+                    (activity as? ThemedActivity)?.trackHostedDialog(it)
+                }
             return
         }
         if (item.savedir == null) return
@@ -12091,6 +12138,10 @@ object GameCatalog {
                 .setMessage(R.string.link_error_not_readable)
                 .setPositiveButton(R.string.ok, null)
                 .show()
+                .also {
+                    HighRefreshRate.apply(it)
+                    (activity as? ThemedActivity)?.trackHostedDialog(it)
+                }
             return
         }
         val cachedEngine = item.cachedEngine
@@ -12121,7 +12172,22 @@ object GameCatalog {
         val selectedFont = if (isLegacySys3) null else GameFontSettings.resolveFontPath(activity, item.path)
         val saveDir = Item.resolveSaveDirForTarget(activity, item.path, launchTarget).also { it.mkdirs() }
         val instanceKey = LinkedGameStorage.resolveSaveDirBaseName(activity, item.path)
+        val upscaling = GameUpscaling.getConfig(activity, item.path)
         val targetRoot = item.path.path
+        fun startGame(clearTask: Boolean) {
+            if (activity.isFinishing || activity.isDestroyed) return
+            startXSystem4Activity(
+                context = activity,
+                gameRoot = targetRoot,
+                saveDir = saveDir.path,
+                bootEntry = effectiveBootEntry,
+                textEncoding = selectedEncoding,
+                gameFont = selectedFont,
+                instanceKey = instanceKey,
+                upscaling = upscaling,
+                clearTask = clearTask
+            )
+        }
         val runningState = getRunningGameState(activity)
         val running = runningState.running
         val runningRoot = runningState.root
@@ -12132,7 +12198,8 @@ object GameCatalog {
             runningRoot != targetRoot ||
                 (!isSys3x && !isLegacySys3 && runningTarget != null && runningTarget != launchTarget.path) ||
                 (!isLegacySys3 && runningEncoding != null && runningEncoding != GameTextEncoding.runningMarkerValue(selectedEncoding)) ||
-                (!isLegacySys3 && runningFont != null && runningFont != GameFontSettings.runningMarkerValue(selectedFont))
+                (!isLegacySys3 && runningFont != null && runningFont != GameFontSettings.runningMarkerValue(selectedFont)) ||
+                runningTargetFpsChanged(activity)
             )
 
         if (running && targetMismatch) {
@@ -12145,24 +12212,35 @@ object GameCatalog {
                     waitForGameProcessExit(
                         activity = activity,
                         onExited = {
-                            WebDavSettingsDialog.syncBeforeLaunch(activity, saveDir) {
-                                startXSystem4Activity(activity, targetRoot, saveDir.path, effectiveBootEntry, selectedEncoding, selectedFont, instanceKey)
+                            if (!activity.isFinishing && !activity.isDestroyed) {
+                                WebDavSettingsDialog.syncBeforeLaunch(activity, saveDir) {
+                                    startGame(clearTask = true)
+                                }
                             }
                         }
                     )
                 }
                 .setNegativeButton(R.string.cancel, null)
                 .show()
+                .also {
+                    HighRefreshRate.apply(it)
+                    (activity as? ThemedActivity)?.trackHostedDialog(it)
+                }
             return
         }
 
         if (running && runningRoot == null) {
-            // Previous :game process is in final teardown; wait until it fully exits before launching.
+            // A marker-less :game process is either in final teardown or is a stale process
+            // left behind after its task was dismissed. Never just wait on such a process:
+            // actively terminate it so it cannot block every relaunch with a timeout toast.
+            killRunningGameProcess(activity)
             waitForGameProcessExit(
                 activity = activity,
                 onExited = {
-                    WebDavSettingsDialog.syncBeforeLaunch(activity, saveDir) {
-                        startXSystem4Activity(activity, targetRoot, saveDir.path, effectiveBootEntry, selectedEncoding, selectedFont, instanceKey)
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        WebDavSettingsDialog.syncBeforeLaunch(activity, saveDir) {
+                            startGame(clearTask = true)
+                        }
                     }
                 }
             )
@@ -12171,12 +12249,37 @@ object GameCatalog {
 
         if (!running) {
             WebDavSettingsDialog.syncBeforeLaunch(activity, saveDir) {
-                startXSystem4Activity(activity, targetRoot, saveDir.path, effectiveBootEntry, selectedEncoding, selectedFont, instanceKey)
+                startGame(clearTask = true)
             }
             return
         }
 
-        startXSystem4Activity(activity, targetRoot, saveDir.path, effectiveBootEntry, selectedEncoding, selectedFont, instanceKey)
+        startGame(clearTask = false)
+    }
+
+    internal fun removeGameTasks(context: Context) {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+        val gameClassName = XSystem4Activity::class.java.name
+        try {
+            for (task in am.appTasks.orEmpty()) {
+                val info = try {
+                    task.taskInfo
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                val matchesGameTask =
+                    info.baseIntent.component?.className == gameClassName ||
+                        info.baseActivity?.className == gameClassName ||
+                        info.topActivity?.className == gameClassName
+                if (matchesGameTask) {
+                    try {
+                        task.finishAndRemoveTask()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     fun killRunningGameProcess(context: Context) {
@@ -12189,6 +12292,7 @@ object GameCatalog {
         } catch (_: Throwable) {
         }
         clearRunningGameRoot(context)
+        removeGameTasks(context)
     }
 
     /** Shows the standard local-game import chooser for an archive/image, directory copy, or direct path link. */
@@ -12200,6 +12304,7 @@ object GameCatalog {
         dirReqCode: Int,
         onLinkDirectPath: (() -> Unit)? = null
     ) {
+        if (activity.isFinishing || activity.isDestroyed) return
         val options = if (onLinkDirectPath != null) {
             arrayOf(
                 activity.getString(R.string.game_opt_zip),
@@ -12217,29 +12322,36 @@ object GameCatalog {
             .setItems(options) { _, which ->
                 when (which) {
                     0 -> {
-                        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                            addCategory(Intent.CATEGORY_OPENABLE)
-                            type = "*/*"
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        if (!DocumentPickerLauncher.launch(
+                                activity,
+                                archiveReqCode,
+                                allowMultiple = false,
+                                fallbackChooserTitle = activity.getString(R.string.choose_a_file)
+                            )
+                        ) {
+                            DocumentPickerLauncher.showUnavailable(activity)
                         }
-                        activity.startActivityForResult(
-                            Intent.createChooser(i, activity.getString(R.string.choose_a_file)),
-                            archiveReqCode
-                        )
                     }
                     1 -> {
-                        activity.startActivityForResult(
-                            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            },
-                            dirReqCode
-                        )
+                        if (!FolderPickerLauncher.launch(
+                                activity,
+                                dirReqCode,
+                                allowWrite = false,
+                                persistable = false
+                            )
+                        ) {
+                            FolderPickerLauncher.showUnavailable(activity)
+                        }
                     }
                     2 -> onLinkDirectPath?.invoke()
                 }
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
+            .also {
+                HighRefreshRate.apply(it)
+                (activity as? ThemedActivity)?.trackHostedDialog(it)
+            }
     }
 
     private fun startXSystem4Activity(
@@ -12249,13 +12361,24 @@ object GameCatalog {
         bootEntry: String = "",
         textEncoding: String = GameTextEncoding.AUTO,
         gameFont: String? = null,
-        instanceKey: String? = null
+        instanceKey: String? = null,
+        upscaling: GameUpscalingConfig,
+        clearTask: Boolean = false
     ) {
         WebDavSaveSync.markGameSessionStarted(context, File(saveDir))
         val normalizedEncoding = GameTextEncoding.normalize(textEncoding)
         val i = Intent().apply {
             setClass(context.applicationContext, XSystem4Activity::class.java)
-            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            // XSystem4Activity has its own taskAffinity, so NEW_TASK puts the running game in a
+            // separate task/window. On a fresh or restarted launch, CLEAR_TASK discards any stale
+            // dead-process ActivityRecord/icicle so Android creates a fresh instance with the new
+            // game and launch settings; resuming the active session uses SINGLE_TOP to reuse it.
+            val taskFlags = if (clearTask) {
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+            } else {
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            addFlags(taskFlags)
             putExtra(XSystem4Activity.EXTRA_GAME_ROOT, gameRoot)
             putExtra(XSystem4Activity.EXTRA_SAVE_DIR, saveDir)
             if (!instanceKey.isNullOrBlank()) {
@@ -12269,6 +12392,12 @@ object GameCatalog {
             }
             // Always present so a running game can tell "default font" from "no change".
             putExtra(XSystem4Activity.EXTRA_GAME_FONT, gameFont.orEmpty())
+            if (!gameFont.isNullOrBlank()) {
+                FontAdjustments.peekCachedFontIdForPath(context, gameFont)?.let { cachedFontId ->
+                    putExtra(XSystem4Activity.EXTRA_GAME_FONT_ID, cachedFontId)
+                }
+            }
+            putExtra(XSystem4Activity.EXTRA_UPSCALING, upscaling.serialize())
         }
         val dualCfg = DualScreenConfig.load(context)
         if (dualCfg.enabled && dualCfg.preferGameOnSecondaryDisplay) {

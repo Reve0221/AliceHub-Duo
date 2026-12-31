@@ -41,7 +41,8 @@ enum cg_type {
 	ALCG_JPEG    = 9,
 	ALCG_PCF     = 10,
 	ALCG_ROU     = 11,
-	ALCG_TGA     = 12,
+	ALCG_TGA      = 12,
+	ALCG_PNG_FAST = 13,
 	_ALCG_NR_FORMATS
 };
 
@@ -93,6 +94,7 @@ bool cg_get_metrics(struct archive *ar, int no, struct cg_metrics *dst);
 bool cg_get_metrics_file(const char *filename, struct cg_metrics *dst);
 struct cg *cg_load_data(struct archive_data *dfile);
 struct cg *cg_load(struct archive *ar, int no);
+struct cg *cg_load_by_name(struct archive *ar, const char *name);
 struct cg *cg_load_file(const char *filename);
 struct cg *cg_load_buffer(uint8_t *buf, size_t buf_size);
 int cg_write(struct cg *cg, enum cg_type type, FILE *f);

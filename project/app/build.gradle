@@ -113,7 +113,7 @@ android {
                 storePassword releaseStorePassword
                 keyAlias releaseKeyAlias
                 keyPassword releaseKeyPassword
-                enableV1Signing true
+                enableV1Signing false
                 enableV2Signing true
                 enableV3Signing true
             }
@@ -134,7 +134,14 @@ android {
     testOptions {
         unitTests.includeAndroidResources = true
         unitTests.all {
-            if (!System.getenv('CI')?.equalsIgnoreCase('true')) {
+            // The CI log is all there is to go by when a test fails there.
+            testLogging { exceptionFormat 'full' }
+            // Robolectric downloads the Android runtimes itself, without retries, and
+            // Maven Central often answers runners with "429 Too Many Requests".
+            if (System.getenv('CI')?.equalsIgnoreCase('true')) {
+                systemProperty 'robolectric.dependency.repo.id', 'maven-central-mirror'
+                systemProperty 'robolectric.dependency.repo.url', 'https://maven-central.storage-download.googleapis.com/maven2'
+            } else {
                 systemProperty 'robolectric.dependency.repo.id', 'aliyun'
                 systemProperty 'robolectric.dependency.repo.url', 'https://maven.aliyun.com/repository/public'
             }
@@ -172,4 +179,5 @@ dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlin_version"
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.6.4'
+    implementation 'org.commonmark:commonmark:0.24.0'
 }

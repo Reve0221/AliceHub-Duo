@@ -24,6 +24,8 @@ import subprocess
 import tempfile
 import unittest
 
+from native_harness import LINK_STUBS
+
 ROOT = Path(__file__).resolve().parents[2]
 LIBSYS4_INC = ROOT / "subprojects/libsys4/include"
 LIBSYS4_SRC = ROOT / "subprojects/libsys4/src"
@@ -81,6 +83,7 @@ def compile_and_run(
             str(src_path),
             *[str(p) for p in (extra_sources or [])],
             *(extra_flags or []),
+            *LINK_STUBS,
             "-o",
             str(bin_path),
         ]
@@ -103,6 +106,7 @@ def compile_and_run(
 MOCK_VIDEO_GL_H = r"""
 #ifndef MOCK_VIDEO_GL_H
 #define MOCK_VIDEO_GL_H
+#define GFX_UNIFORM_VALID(loc) ((loc) >= 0)
 #include <stddef.h>
 #include <stdint.h>
 
@@ -137,6 +141,7 @@ typedef char GLchar;
 #define GL_FLOAT 0x1406
 #define GL_RGB 0x1907
 #define GL_RGBA 0x1908
+#define GL_RGBA8 0x8058
 #define GL_RED 0x1903
 #define GL_R8 0x8229
 #define GL_ALPHA 0x1906
@@ -153,6 +158,7 @@ typedef char GLchar;
 
 #define GL_TEXTURE_2D 0x0DE1
 #define GL_TEXTURE0 0x84C0
+#define GL_TEXTURE1 0x84C1
 #define GL_TEXTURE_MAG_FILTER 0x2800
 #define GL_TEXTURE_MIN_FILTER 0x2801
 #define GL_TEXTURE_WRAP_S 0x2802
@@ -275,6 +281,9 @@ void glAttachShader(GLuint program, GLuint shader);
 void glDetachShader(GLuint program, GLuint shader);
 void glBindAttribLocation(GLuint program, GLuint index, const GLchar *name);
 void glLinkProgram(GLuint program);
+void glProgramParameteri(GLuint program, GLenum pname, GLint value);
+void glGetProgramBinary(GLuint program, GLsizei bufSize, GLsizei *length, GLenum *binaryFormat, void *binary);
+void glProgramBinary(GLuint program, GLenum binaryFormat, const void *binary, GLsizei length);
 void glGetProgramiv(GLuint program, GLenum pname, GLint *params);
 void glGetProgramInfoLog(GLuint program, GLsizei maxLength, GLsizei *length, GLchar *infoLog);
 void glUseProgram(GLuint program);
@@ -334,6 +343,12 @@ static int g_prog_unbind_calls = 0;
 static int g_attrib_ptr_calls = 0;
 static int g_enable_attrib_calls = 0;
 static int g_draw_elements_calls = 0;
+static int g_create_program_calls = 0;
+static int g_delete_program_calls = 0;
+static int g_gen_textures_calls = 0;
+static int g_delete_textures_calls = 0;
+static int g_tex_image_2d_calls = 0;
+static int g_tex_sub_image_2d_calls = 0;
 static GLuint g_vao_at_draw = 0;
 static uint8_t g_read_pixel_override_rgba[4] = { 0, 0, 0, 0 };
 static bool g_use_read_pixel_override = false;
@@ -353,6 +368,12 @@ static void mock_gl_reset_counters(void) {
     g_attrib_ptr_calls = 0;
     g_enable_attrib_calls = 0;
     g_draw_elements_calls = 0;
+    g_create_program_calls = 0;
+    g_delete_program_calls = 0;
+    g_gen_textures_calls = 0;
+    g_delete_textures_calls = 0;
+    g_tex_image_2d_calls = 0;
+    g_tex_sub_image_2d_calls = 0;
     g_vao_at_draw = 0;
 }
 
@@ -464,6 +485,7 @@ void glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum 
     }
 }
 void glGenTextures(GLsizei n, GLuint *textures) {
+    g_gen_textures_calls += n;
     for (GLsizei i = 0; i < n; i++) {
         GLuint id = g_next_tex++;
         assert(id < 512);
@@ -476,6 +498,7 @@ void glGenTextures(GLsizei n, GLuint *textures) {
 void glDeleteTextures(GLsizei n, const GLuint *textures) {
     for (GLsizei i = 0; i < n; i++) {
         if (textures[i] > 0 && textures[i] < 512) {
+            g_delete_textures_calls++;
             g_tex[textures[i]].alive = false;
             free(g_tex[textures[i]].pixels);
             g_tex[textures[i]].pixels = NULL;
@@ -491,6 +514,7 @@ void glBindTexture(GLenum target, GLuint tex) { (void)target; g_bound_tex = tex;
 void glActiveTexture(GLenum tex) { (void)tex; }
 void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w, GLsizei h, GLint border, GLenum format, GLenum type, const void *data) {
     (void)target; (void)level; (void)internalformat; (void)border; (void)format; (void)type;
+    g_tex_image_2d_calls++;
     if (g_bound_tex > 0 && g_bound_tex < 512) {
         free(g_tex[g_bound_tex].pixels);
         g_tex[g_bound_tex].w = w;
@@ -505,6 +529,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w, G
 }
 void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *data) {
     (void)target; (void)level; (void)xoffset; (void)yoffset; (void)w; (void)h; (void)format; (void)type; (void)data;
+    g_tex_sub_image_2d_calls++;
 }
 void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei w, GLsizei h, GLint border) {
     (void)target; (void)level; (void)internalformat; (void)x; (void)y; (void)w; (void)h; (void)border;
@@ -585,12 +610,18 @@ void glCompileShader(GLuint s) { (void)s; }
 void glGetShaderiv(GLuint s, GLenum p, GLint *out) { (void)s; *out = (p == GL_COMPILE_STATUS) ? GL_TRUE : 0; }
 void glGetShaderInfoLog(GLuint s, GLsizei m, GLsizei *l, GLchar *b) { (void)s; (void)m; if (l) *l = 0; if (b && m > 0) b[0] = 0; }
 GLuint glCreateProgram(void) {
+    g_create_program_calls++;
     GLuint id = g_next_prog++;
     assert(id < 64);
     g_prog_alive[id] = true;
     return id;
 }
-void glDeleteProgram(GLuint p) { if (p > 0 && p < 64) g_prog_alive[p] = false; }
+void glDeleteProgram(GLuint p) {
+    if (p > 0 && p < 64) {
+        g_delete_program_calls++;
+        g_prog_alive[p] = false;
+    }
+}
 GLboolean glIsProgram(GLuint p) {
     g_is_program_calls++;
     if (g_force_dead_prog) return GL_FALSE;
@@ -600,6 +631,9 @@ void glAttachShader(GLuint p, GLuint s) { (void)p; (void)s; }
 void glDetachShader(GLuint p, GLuint s) { (void)p; (void)s; }
 void glBindAttribLocation(GLuint p, GLuint i, const GLchar *n) { (void)p; (void)i; (void)n; }
 void glLinkProgram(GLuint p) { (void)p; }
+void glProgramParameteri(GLuint p, GLenum pname, GLint v) { (void)p; (void)pname; (void)v; }
+void glGetProgramBinary(GLuint p, GLsizei b, GLsizei *l, GLenum *f, void *d) { (void)p; (void)b; (void)f; (void)d; if (l) *l = 0; }
+void glProgramBinary(GLuint p, GLenum f, const void *d, GLsizei l) { (void)p; (void)f; (void)d; (void)l; }
 void glGetProgramiv(GLuint p, GLenum pn, GLint *out) { (void)p; *out = (pn == GL_LINK_STATUS) ? GL_TRUE : 0; }
 void glGetProgramInfoLog(GLuint p, GLsizei m, GLsizei *l, GLchar *b) { (void)p; (void)m; if (l) *l = 0; if (b && m > 0) b[0] = 0; }
 void glUseProgram(GLuint p) {
@@ -858,6 +892,16 @@ void gfx_font_init(void) {}
 int gfx_render_text(Texture *dst, float x, int y, char *msg, struct text_style *ts, bool blend) {
     (void)dst; (void)x; (void)y; (void)msg; (void)ts; (void)blend; return 0;
 }
+float gfx_render_textf(Texture *dst, float x, int y, char *msg, struct text_style *ts, bool blend) {
+    (void)dst; (void)x; (void)y; (void)msg; (void)ts; (void)blend; return 0.f;
+}
+float gfx_size_char(struct text_style *ts, const char *ch) { (void)ts; (void)ch; return 0.f; }
+float gfx_size_text(struct text_style *ts, const char *text) { (void)ts; (void)text; return 0.f; }
+int gfx_get_modifier_font_scale(void) { return 100; }
+int gfx_get_letter_spacing_pct(void) { return 100; }
+int gfx_get_line_spacing_pct(void) { return 100; }
+float gfx_scale_line_pitch(float pitch) { return pitch; }
+int gfx_overflow_guard_enabled(void) { return 1; }
 void gfx_draw_text_to_pm(Texture *dst, int x, int y, char *text) { (void)dst; (void)x; (void)y; (void)text; }
 void gfx_draw_text_to_am(Texture *dst, int x, int y, char *text) { (void)dst; (void)x; (void)y; (void)text; }
 void gfx_copy(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h) {
@@ -886,6 +930,7 @@ void gfx_blend_amap(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, 
 }
 struct cg *asset_cg_load(int no) { (void)no; return NULL; }
 struct cg *asset_cg_load_by_name(const char *name, int *cg_no) { (void)name; (void)cg_no; return NULL; }
+uint64_t asset_cg_archive_gen(void) { return 1; }
 void cg_free(struct cg *cg) { (void)cg; }
 void audio_update(void) {}
 void handle_events(void) {}
@@ -912,6 +957,7 @@ void gfx_copy_stretch_with_alpha_map(Texture *dst, int dx, int dy, int dw, int d
 }
 struct cg *cg_load_file(const char *filename) { (void)filename; return NULL; }
 
+#include "shader_cache.c"
 #include "video.c"
 #include "sprite.c"
 
@@ -1342,6 +1388,7 @@ static void mock_SDL_GL_GetDrawableSize(SDL_Window *w, int *dw, int *dh) { (void
 #define SDL_GL_SwapWindow mock_SDL_GL_SwapWindow
 #define SDL_GL_GetDrawableSize mock_SDL_GL_GetDrawableSize
 
+#include "shader_cache.c"
 #include "video.c"
 
 int main(void) {
@@ -1489,6 +1536,8 @@ int main(void) {
 
 struct config config = {0};
 bool game_rance03 = false;
+bool game_rance03_mg = false;
+bool game_evenicle_mg = false;
 bool game_rance6 = false;
 bool game_rance6_mg = false;
 bool game_rance02_mg = false;
@@ -2067,6 +2116,180 @@ int main(void) {
             pkgs=("sdl2", "cglm"),
         )
         self.assertEqual(out_cull.strip(), "OK")
+
+    def test_n7_upscaler_inplace_params_and_switch_menu_cached_texture(self):
+        harness = r"""
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define USE_GLES 1
+#define ALICEHUB_RUNTIME_MENU 1
+#define XSYS4_DATA_DIR """ + f'"{ROOT}"' + r"""
+
+#include "gfx/gl.h"
+#include <SDL.h>
+""" + MOCK_VIDEO_GL_IMPL + r"""
+
+#include "system4.h"
+#include "system4/cg.h"
+#include "system4/file.h"
+#include "system4/string.h"
+#include "gfx/gfx.h"
+#include "gfx/font.h"
+#include "scene.h"
+#include "xsystem4.h"
+
+struct config config = { .view_width = 800, .view_height = 600 };
+const char *display_utf0(const char *s) { return s; }
+void scene_render(void) {}
+void modifier_on_frame(void) {}
+void gfx_font_init(void) {}
+void audio_update(void) {}
+void handle_events(void) {}
+int vm_time(void) { return 0; }
+void vm_sleep(int ms) { (void)ms; }
+void vm_update_fps(void) {}
+void dbg_log(const char *log, const char *fmt, ...) { (void)log; (void)fmt; }
+bool gfx_set_icon(void) { return true; }
+char *gamedir_path(const char *p) { return strdup(p); }
+char *savedir_path(const char *p) { return strdup(p); }
+int cg_write(struct cg *cg, enum cg_type type, FILE *f) { (void)cg; (void)type; (void)f; return 0; }
+char *xsystem4_data_path(const char *p) {
+    size_t n = strlen(XSYS4_DATA_DIR) + 1 + strlen(p) + 1;
+    char *out = malloc(n);
+    snprintf(out, n, "%s/%s", XSYS4_DATA_DIR, p);
+    return out;
+}
+void gfx_draw_init(void) {}
+void icon_init(void) {}
+void icon_fini(void) {}
+
+static int g_mock_ctx_token = 1;
+static int g_mock_win_token = 1;
+static SDL_GLContext mock_SDL_GL_GetCurrentContext(void) { return (SDL_GLContext)&g_mock_ctx_token; }
+static void mock_SDL_GL_SwapWindow(SDL_Window *w) { (void)w; }
+static void mock_SDL_GL_GetDrawableSize(SDL_Window *w, int *dw, int *dh) { (void)w; if (dw) *dw = 800; if (dh) *dh = 600; }
+#define SDL_GL_GetCurrentContext mock_SDL_GL_GetCurrentContext
+#define SDL_GL_SwapWindow mock_SDL_GL_SwapWindow
+#define SDL_GL_GetDrawableSize mock_SDL_GL_GetDrawableSize
+
+#include "shader_cache.c"
+#include "video.c"
+
+int main(void) {
+    mock_gl_reset_all();
+    sdl.w = 800;
+    sdl.h = 600;
+    sdl.viewport = (SDL_Rect){ 0, 0, 800, 600 };
+    sdl.window = (SDL_Window *)&g_mock_win_token;
+    sdl.gl.context = (SDL_GLContext)&g_mock_ctx_token;
+    sdl.format = SDL_AllocFormat(SDL_PIXELFORMAT_RGBA32);
+    gl_initialize();
+    main_surface_init(800, 600);
+    gfx_initialized = true;
+
+    // 1. Initial upscaler activation compiles FSR shader once.
+    mock_gl_reset_counters();
+    gfx_set_upscaler_override("fsr", 85, 0, 15, 0, 1, 0, 100, 100);
+    assert(reload_upscaler_if_pending() == true);
+    assert(upscaler.mode == UPSCALER_FSR);
+    assert(upscaler.output.program != 0);
+    GLuint fsr_prog = upscaler.output.program;
+    assert(g_create_program_calls == 1);
+    assert(g_delete_program_calls == 0);
+    assert(fabsf(upscaler.strength - 0.85f) < 0.001f);
+
+    // 2. Updating strength/vibrance/gamma/min_scale with SAME mode ("fsr") updates params
+    //    in-place with ZERO shader recompilations or deletions!
+    mock_gl_reset_counters();
+    gfx_set_upscaler_override("fsr", 145, 0, 22, 10, 0, 25, 115, 130);
+    assert(reload_upscaler_if_pending() == true);
+    assert(upscaler.mode == UPSCALER_FSR);
+    assert(upscaler.output.program == fsr_prog);
+    assert(g_create_program_calls == 0);
+    assert(g_delete_program_calls == 0);
+    assert(fabsf(upscaler.strength - 1.45f) < 0.001f);
+    assert(fabsf(upscaler.edge_threshold - 0.22f) < 0.001f);
+    assert(fabsf(upscaler.softness - 0.10f) < 0.001f);
+    assert(fabsf(upscaler.anti_ring - 0.0f) < 0.001f);
+    assert(fabsf(upscaler.vibrance - 0.25f) < 0.001f);
+    assert(fabsf(upscaler.gamma_val - 1.15f) < 0.001f);
+    assert(upscaler.min_scale_pct == 130);
+
+    // 3. Switching mode ("fsr" -> "cas") DOES release old program and compile new program.
+    mock_gl_reset_counters();
+    gfx_set_upscaler_override("cas", 75, 0, 10, 0, 1, 0, 100, 100);
+    assert(reload_upscaler_if_pending() == true);
+    assert(upscaler.mode == UPSCALER_CAS);
+    assert(upscaler.output.program != 0 && upscaler.output.program != fsr_prog);
+    assert(g_delete_program_calls == 1);
+    assert(g_create_program_calls == 1);
+
+    // 4. Switching mode to "default" releases upscaler; repeating "default" is a no-op!
+    mock_gl_reset_counters();
+    gfx_set_upscaler_override("default", -1000, -1000, -1000, -1000, -1000, -1000, -1000, -1000);
+    assert(reload_upscaler_if_pending() == true);
+    assert(upscaler.mode == UPSCALER_NONE && upscaler.output.program == 0);
+    assert(g_delete_program_calls == 1 && g_create_program_calls == 0);
+    mock_gl_reset_counters();
+    gfx_set_upscaler_override("default", -1000, -1000, -1000, -1000, -1000, -1000, -1000, -1000);
+    assert(reload_upscaler_if_pending() == true);
+    assert(g_delete_program_calls == 0 && g_create_program_calls == 0);
+
+    // 5. gfx_switch_menu_present() reuses cached switch_menu_tex via glTexSubImage2D!
+    SDL_Surface *panel_a = SDL_CreateRGBSurfaceWithFormat(0, 64, 32, 32, SDL_PIXELFORMAT_RGBA32);
+    SDL_Surface *panel_b = SDL_CreateRGBSurfaceWithFormat(0, 128, 64, 32, SDL_PIXELFORMAT_RGBA32);
+    assert(panel_a && panel_b);
+    mock_gl_reset_counters();
+    for (int i = 0; i < 5; i++)
+        assert(gfx_switch_menu_present(NULL, panel_a) == true);
+    assert(g_gen_textures_calls == 1);
+    assert(g_delete_textures_calls == 0);
+    assert(g_tex_image_2d_calls == 1);
+    assert(g_tex_sub_image_2d_calls == 4);
+    GLuint first_menu_tex = switch_menu_tex.handle;
+    assert(first_menu_tex != 0 && switch_menu_tex.w == 64 && switch_menu_tex.h == 32);
+
+    // Dimension change deletes old cached texture once and reallocates at new size.
+    mock_gl_reset_counters();
+    assert(gfx_switch_menu_present(NULL, panel_b) == true);
+    assert(gfx_switch_menu_present(NULL, panel_b) == true);
+    assert(g_delete_textures_calls == 1);
+    assert(g_gen_textures_calls == 1);
+    assert(g_tex_image_2d_calls == 1);
+    assert(g_tex_sub_image_2d_calls == 1);
+    assert(switch_menu_tex.handle != 0 && switch_menu_tex.handle != first_menu_tex);
+    assert(switch_menu_tex.w == 128 && switch_menu_tex.h == 64);
+
+    // Cleanup
+    SDL_FreeSurface(panel_a);
+    SDL_FreeSurface(panel_b);
+    gfx_delete_texture(&switch_menu_tex);
+    gfx_delete_texture(&main_surface);
+    SDL_FreeFormat(sdl.format);
+    puts("OK");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            mock_inc = Path(td) / "mock_inc"
+            (mock_inc / "gfx").mkdir(parents=True)
+            (mock_inc / "gfx" / "gl.h").write_text(MOCK_VIDEO_GL_H, encoding="utf-8")
+            (mock_inc / "GLES2").mkdir(parents=True)
+            (mock_inc / "GLES2" / "gl2ext.h").write_text("/* mock */\n", encoding="utf-8")
+            out = compile_and_run(
+                harness,
+                extra_sources=[*LIBSYS4_CORE],
+                extra_flags=[*pkg_flags("sdl2", mode="--libs"), "-lz", "-lm"],
+                extra_includes=[mock_inc, ROOT.parent / "cmake/switch"],
+                pkgs=("sdl2", "cglm"),
+            )
+            self.assertEqual(out.strip().splitlines()[-1], "OK")
 
 
 if __name__ == "__main__":

@@ -63,8 +63,10 @@ static void free_activity_intents_and_funcs(struct activity *a)
 		struct activity_intent *it = a->intents;
 		a->intents = it->next;
 		free_string(it->src);
-		for (int i = 0; i < it->nr_dests; i++)
-			free_string(it->dests[i]);
+		for (int i = 0; i < it->nr_dests; i++) {
+			if (it->dests[i])
+				free_string(it->dests[i]);
+		}
 		free(it->dests);
 		free(it);
 	}
@@ -140,7 +142,8 @@ bool PE_AddActivityParts(struct string *name, struct string *part_name, int no)
 	p->no = no;
 	p->next = *at;
 	*at = p;
-	parts_get(no);
+	struct parts *part = parts_get(no);
+	parts_activity_bind_part(part, a);
 	return true;
 }
 
@@ -151,6 +154,13 @@ bool PE_RemoveActivityParts(struct string *name, struct string *part_name)
 	for (struct activity_part **at = &a->parts; *at; at = &(*at)->next) {
 		struct activity_part *p = *at;
 		if (!activity_name_eq(p->name->text, part_name->text)) continue;
+		struct parts *part = parts_try_get(p->no);
+		if (part && part->activity_bind_count > 0
+				&& (part->activity_owner == a || part->activity_owner == PARTS_ACTIVITY_MULTI)) {
+			parts_activity_unbind_part(part, a);
+		} else if (parts_current && parts_current->activity_unlinked_binds > 0) {
+			parts_current->activity_unlinked_binds--;
+		}
 		*at = p->next;
 		free_string(p->name);
 		free(p);
@@ -179,10 +189,18 @@ bool PE_ReleaseActivity(struct string *name, struct page **erased)
 			struct parts *part = parts_try_get(p->no);
 			if (part && erased)
 				*erased = array_pushback(*erased, vm_int(part->delegate_index), AIN_ARRAY_INT, -1);
+			if (part && part->activity_bind_count > 0
+					&& (part->activity_owner == a || part->activity_owner == PARTS_ACTIVITY_MULTI)) {
+				parts_activity_unbind_part(part, a);
+			} else if (parts_current && parts_current->activity_unlinked_binds > 0) {
+				parts_current->activity_unlinked_binds--;
+			}
 			parts_release(p->no);
 			free_string(p->name);
 			free(p);
 		}
+		if (!activities && parts_current)
+			parts_current->activity_unlinked_binds = 0;
 		mainex_v12_unregister_activity(a->ex_id);
 		free_activity_intents_and_funcs(a);
 		free_string(a->name);
@@ -204,6 +222,28 @@ void parts_activity_on_part_released(int no)
 {
 	if (!activities)
 		return;
+	struct parts *part = parts_try_get(no);
+	int unlinked = parts_current ? parts_current->activity_unlinked_binds : 0;
+	if (part && part->activity_bind_count == 0 && unlinked == 0)
+		return;
+	if (!part && unlinked == 0)
+		return;
+	if (part && unlinked == 0 && part->activity_owner
+			&& part->activity_owner != PARTS_ACTIVITY_MULTI) {
+		struct activity *a = (struct activity *)part->activity_owner;
+		for (struct activity_part **at = &a->parts; *at; ) {
+			struct activity_part *p = *at;
+			if (p->no == no) {
+				*at = p->next;
+				free_string(p->name);
+				free(p);
+				parts_activity_unbind_part(part, a);
+			} else {
+				at = &p->next;
+			}
+		}
+		return;
+	}
 	for (struct activity *a = activities; a; a = a->next) {
 		for (struct activity_part **at = &a->parts; *at; ) {
 			struct activity_part *p = *at;
@@ -211,6 +251,12 @@ void parts_activity_on_part_released(int no)
 				*at = p->next;
 				free_string(p->name);
 				free(p);
+				if (part && part->activity_bind_count > 0
+						&& (part->activity_owner == a || part->activity_owner == PARTS_ACTIVITY_MULTI)) {
+					parts_activity_unbind_part(part, a);
+				} else if (parts_current && parts_current->activity_unlinked_binds > 0) {
+					parts_current->activity_unlinked_binds--;
+				}
 			} else {
 				at = &p->next;
 			}
@@ -247,7 +293,15 @@ bool PE_IsExistActivityPartsByName(struct string *name, struct string *part_name
 bool PE_IsExistActivityPartsByNumber(struct string *name, int no)
 {
 	struct activity *a = find_activity(name);
-	if (a) for (struct activity_part *p = a->parts; p; p = p->next)
+	if (!a) return false;
+	struct parts *part = parts_try_get(no);
+	if (part && (!parts_current || parts_current->activity_unlinked_binds == 0)) {
+		if (part->activity_bind_count == 0)
+			return false;
+		if (part->activity_owner != PARTS_ACTIVITY_MULTI)
+			return part->activity_owner == a;
+	}
+	for (struct activity_part *p = a->parts; p; p = p->next)
 		if (p->no == no) return true;
 	return false;
 }
@@ -334,10 +388,8 @@ static struct activity_intent *find_intent(struct activity *a, struct string *pa
 	return NULL;
 }
 
-void PE_SetActivityIntentData(struct string *name, struct string *part_name, struct string *dest, int type)
+static struct activity_intent *upsert_activity_intent(struct activity *a, struct string *part_name, int type)
 {
-	struct activity *a = find_activity(name);
-	if (!a) return;
 	struct activity_intent *it = find_intent(a, part_name);
 	if (!it) {
 		struct activity_intent **at = &a->intents;
@@ -352,6 +404,14 @@ void PE_SetActivityIntentData(struct string *name, struct string *part_name, str
 		it->nr_dests = 0;
 	}
 	it->type = type;
+	return it;
+}
+
+void PE_SetActivityIntentData(struct string *name, struct string *part_name, struct string *dest, int type)
+{
+	struct activity *a = find_activity(name);
+	if (!a) return;
+	struct activity_intent *it = upsert_activity_intent(a, part_name, type);
 	it->dests = xmalloc(sizeof(*it->dests));
 	it->dests[0] = string_dup(dest);
 	it->nr_dests = 1;
@@ -1090,6 +1150,7 @@ static void load_state(struct parts *p, struct ex_tree *tree, int state)
 		pt->enable_tag = !!number(tree, "タグ処理有効", 0);
 		pt->show_time = number(tree, "一文字辺りの表示時間", 0);
 		pt->count_return = !!number(tree, "改行を表示する", 0);
+		pt->en_wrap_width = (int)number(tree, "英文自動折り返しサイズ", 0);
 		struct ex_tree *rstyle = node(tree, "ルビ装飾");
 		if (rstyle) {
 			pt->ruby_ts.face = number2(rstyle, "字体类型", "フォントタイプ", 0);
@@ -1478,6 +1539,8 @@ static void load_part(struct activity *a, struct ex_tree *tree, int parent, bool
 		PE_SetMessageWindowTextSpeed(no, number(info, "字速度", 23));
 		PE_SetMessageWindowTextSpace(no, number2(info, "文字间距", "文字間隔", 0),
 				number2(info, "行间距", "行間隔", 3));
+		if (field2(info, "折り返し", "自動折り返し"))
+			PE_SetEnableMessageWindowTextWrapping(no, !!number2(info, "折り返し", "自動折り返し", 1));
 		struct ex_tree *ruby = node(info, "ルビ");
 		if (ruby) {
 			PE_SetMessageWindowRubyFont(no,
@@ -1782,6 +1845,7 @@ void parts_activity_end_session(void)
 	nr_pact_misses = 0;
 	has_asra_dir = -1;
 	has_config_dir = -1;
+	current_pact_sjis_under_gbk = false;
 }
 
 static bool pact_lookup_asset(const char *orig, struct archive_data **data_out, char **fs_path_out)
@@ -2080,6 +2144,7 @@ static struct parts *find_best_binary_pact_part(const struct pact_bin_part_links
 	struct parts *best = NULL;
 	int best_score = -1;
 	int tie_count = 0;
+	parts_list_ensure_sorted(parts_current);
 	struct parts *p;
 	PARTS_LIST_FOREACH(p) {
 		int score = binary_pact_tree_match_score(plinks, nr_parts, root_idx, p, 0);
@@ -2140,6 +2205,59 @@ static struct activity_part *find_part_cstr(struct activity *a, const char *cstr
 	for (struct activity_part *p = a->parts; p; p = p->next)
 		if (activity_name_eq(p->name->text, cstr)) return p;
 	return NULL;
+}
+
+static struct activity_part *find_part_utf8(struct activity *a, const char *utf8)
+{
+	struct activity_part *p = find_part_cstr(a, parts_utf8_to_cjk_literal(utf8));
+	if (!p && sys4_text_is_gbk)
+		p = find_part_cstr(a, parts_utf8_to_cjk_literal_enc(utf8, false));
+	if (!p)
+		p = find_part_cstr(a, utf8);
+	return p;
+}
+
+// Evenicle uses the width of a hidden text sample for every backlog row.
+// With wider fonts the transparent ends of these higher-z rows intercept
+// clicks on the scrollbar and the close button. Keep the column in the
+// space the layout leaves before the scrollbar, even after a font change.
+static void limit_evenicle_backlog_width(struct activity *a)
+{
+	if (!game_evenicle && !game_evenicle_rance && !game_evenicle_gaiden)
+		return;
+	struct activity_part *sample = find_part_utf8(a, "SYS_通常テキスト");
+	struct activity_part *scroll = find_part_utf8(a, "SYS_縦スクロールバー");
+	if (!sample || !scroll || !find_part_utf8(a, "SYS_音声ありテキスト"))
+		return;
+	struct parts *text = parts_try_get(sample->no);
+	struct parts *bar = parts_try_get(scroll->no);
+	if (!text || !bar || text->parent != bar->parent || !bar->scrollbar || bar->scrollbar->horizontal
+			|| text->states[0].type != PARTS_TEXT || text->position_is_ratio || bar->position_is_ratio)
+		return;
+	float width = bar->local.pos.x - text->local.pos.x;
+	if (width >= 1 && width <= config.view_width)
+		text->states[0].text.layout_width_limit = (int)width;
+}
+
+static void reset_activity_committed_matrices(struct activity *a)
+{
+	if (!a || !parts_v2)
+		return;
+	bool any = false;
+	for (struct activity_part *ap = a->parts; ap; ap = ap->next) {
+		struct parts *p = parts_try_get(ap->no);
+		if (!p)
+			continue;
+		memset(p->committed_matrix, 0, sizeof(p->committed_matrix));
+		p->committed_matrix[0][0] = 1.0f;
+		p->committed_matrix[1][1] = 1.0f;
+		p->committed_matrix[2][2] = 1.0f;
+		p->committed_matrix[3][3] = 1.0f;
+		parts_mark_transform_dirty(p);
+		any = true;
+	}
+	if (any && parts_current)
+		parts_current->pending_v2_update = true;
 }
 
 static bool parse_binary_pact_stream_impl(struct string *act_name, const uint8_t *buf, size_t size,
@@ -2536,7 +2654,7 @@ static bool parse_binary_pact_stream_impl(struct string *act_name, const uint8_t
 						for (int j = 0; j < 5; j++) pbr_i32(r);
 					const char *tx_c = pbr_cstr(r);
 					bool b1 = pbr_bool(r), b2 = pbr_bool(r);
-					(void)b1;
+					(void)b2;
 					if (apply) {
 						PE_SetPartsFontType(no, f1.type, state);
 						PE_SetPartsFontSize(no, f1.size, state);
@@ -2549,8 +2667,8 @@ static bool parse_binary_pact_stream_impl(struct string *act_name, const uint8_t
 						struct parts_text *pt = parts_get_text(p, state - 1);
 						pt->show_time = v7[1];
 						pt->text_pos = v7[2];
-						pt->enable_tag = b0;
-						pt->count_return = b2;
+						pt->count_return = b0;
+						pt->enable_tag = b1;
 						pt->ruby_ts.face = f2.type;
 						pt->ruby_ts.size = f2.size;
 						pt->ruby_ts.color = (SDL_Color){ f2.r, f2.g, f2.b, 255 };
@@ -2973,6 +3091,10 @@ static bool parse_binary_pact_stream_impl(struct string *act_name, const uint8_t
 			if (bad) {
 				while (bad->parts) {
 					struct activity_part *next = bad->parts->next;
+					struct parts *part = parts_try_get(bad->parts->no);
+					if (part && part->activity_bind_count > 0
+							&& (part->activity_owner == bad || part->activity_owner == PARTS_ACTIVITY_MULTI))
+						parts_activity_unbind_part(part, bad);
 					free_string(bad->parts->name);
 					free(bad->parts);
 					bad->parts = next;
@@ -2982,8 +3104,11 @@ static bool parse_binary_pact_stream_impl(struct string *act_name, const uint8_t
 		PE_ReleaseActivity(act_name, NULL);
 		return false;
 	}
-	if (!recover_only)
+	if (!recover_only) {
 		PE_UpdateComponent(0);
+		reset_activity_committed_matrices(a);
+	}
+	limit_evenicle_backlog_width(a);
 	return true;
 }
 
@@ -3114,6 +3239,8 @@ bool PE_ReadActivityFile(struct string *name, struct string *file, bool edit)
 	for (unsigned i = 0; i < layout->tree->nr_children; i++) load_part_links(a, &layout->tree->children[i]);
 	current_pact_sjis_under_gbk = prev_sjis_under_gbk;
 	PE_UpdateComponent(0);
+	reset_activity_committed_matrices(a);
+	limit_evenicle_backlog_width(a);
 	ex_free(ex);
 	return true;
 }
@@ -3123,6 +3250,10 @@ static void free_activity_metadata(struct activity *a)
 	while (a->parts) {
 		struct activity_part *p = a->parts;
 		a->parts = p->next;
+		struct parts *part = parts_try_get(p->no);
+		if (part && part->activity_bind_count > 0
+				&& (part->activity_owner == a || part->activity_owner == PARTS_ACTIVITY_MULTI))
+			parts_activity_unbind_part(part, a);
 		free_string(p->name);
 		free(p);
 	}
@@ -3142,6 +3273,8 @@ static void clear_activities_metadata(void)
 		activities = a->next;
 		free_activity_metadata(a);
 	}
+	if (parts_current)
+		parts_current->activity_unlinked_binds = 0;
 }
 
 void parts_activities_save(struct iarray_writer *w)
@@ -3172,17 +3305,41 @@ void parts_activities_save(struct iarray_writer *w)
 			iarray_write(w, p->closed);
 			iarray_write(w, p->locked);
 		}
+		int nr_intents = 0;
+		for (struct activity_intent *it = a->intents; it; it = it->next)
+			nr_intents++;
+		iarray_write(w, nr_intents);
+		for (struct activity_intent *it = a->intents; it; it = it->next) {
+			iarray_write_string(w, it->src);
+			iarray_write(w, it->type);
+			iarray_write(w, it->nr_dests);
+			for (int k = 0; k < it->nr_dests; k++)
+				iarray_write_string(w, it->dests[k]);
+		}
+		int nr_funcs = 0;
+		for (struct activity_func *fn = a->funcs; fn; fn = fn->next)
+			nr_funcs++;
+		iarray_write(w, nr_funcs);
+		for (struct activity_func *fn = a->funcs; fn; fn = fn->next) {
+			iarray_write_string(w, fn->part_name);
+			iarray_write(w, fn->state);
+			iarray_write_string(w, fn->id);
+			iarray_write_string(w, fn->func);
+		}
 	}
 }
 
-void parts_activities_load(struct iarray_reader *r)
+void parts_activities_load(struct iarray_reader *r, int version)
 {
 	clear_activities_metadata();
 	int nr_activities = iarray_read(r);
-	if (nr_activities < 0)
+	if (r->error || nr_activities < 0 || (unsigned)nr_activities > r->size - r->pos) {
+		if (nr_activities > 0)
+			r->error = 1;
 		return;
+	}
 	struct activity **tail = &activities;
-	for (int i = 0; i < nr_activities; i++) {
+	for (int i = 0; i < nr_activities && !r->error; i++) {
 		struct activity *a = xcalloc(1, sizeof(*a));
 		a->name = iarray_read_string(r);
 		a->background = iarray_read_string(r);
@@ -3191,18 +3348,30 @@ void parts_activities_load(struct iarray_reader *r)
 		a->ex_id = saved_ex_id >= 2
 			? mainex_v12_register_at(saved_ex_id, xcalloc(1, sizeof(struct ex)))
 			: -1;
-		a->nr_keys = iarray_read(r);
-		a->keys = a->nr_keys > 0 ? xmalloc(a->nr_keys * sizeof(int)) : NULL;
+		int nr_keys = iarray_read(r);
+		if (r->error || nr_keys < 0 || (unsigned)nr_keys > r->size - r->pos) {
+			r->error = 1;
+			free_activity_metadata(a);
+			return;
+		}
+		a->nr_keys = nr_keys;
+		a->keys = a->nr_keys > 0 ? xmalloc((size_t)a->nr_keys * sizeof(int)) : NULL;
 		for (int k = 0; k < a->nr_keys; k++)
 			a->keys[k] = iarray_read(r);
 		int nr_parts = iarray_read(r);
+		if (r->error || nr_parts < 0 || (unsigned)nr_parts > r->size - r->pos) {
+			r->error = 1;
+			free_activity_metadata(a);
+			return;
+		}
 		struct activity_part **ptail = &a->parts;
-		for (int j = 0; j < nr_parts; j++) {
+		for (int j = 0; j < nr_parts && !r->error; j++) {
 			struct string *pname = iarray_read_string(r);
 			int no = iarray_read(r);
 			bool closed = iarray_read(r);
 			bool locked = iarray_read(r);
-			if (parts_try_get(no)) {
+			struct parts *loaded_part = parts_try_get(no);
+			if (loaded_part) {
 				struct activity_part *p = xcalloc(1, sizeof(*p));
 				p->name = pname;
 				p->no = no;
@@ -3210,10 +3379,61 @@ void parts_activities_load(struct iarray_reader *r)
 				p->locked = locked;
 				*ptail = p;
 				ptail = &p->next;
+				parts_activity_bind_part(loaded_part, a);
 			} else {
 				free_string(pname);
 			}
 		}
+		if (version >= 39 && !r->error) {
+			int nr_intents = iarray_read(r);
+			if (r->error || nr_intents < 0 || (unsigned)nr_intents > r->size - r->pos) {
+				r->error = 1;
+				free_activity_metadata(a);
+				return;
+			}
+			struct activity_intent **itail = &a->intents;
+			for (int j = 0; j < nr_intents && !r->error; j++) {
+				struct string *src = iarray_read_string(r);
+				int type = iarray_read(r);
+				int nr_dests = iarray_read(r);
+				if (r->error || nr_dests < 0 || (unsigned)nr_dests > r->size - r->pos) {
+					free_string(src);
+					r->error = 1;
+					free_activity_metadata(a);
+					return;
+				}
+				struct activity_intent *it = xcalloc(1, sizeof(*it));
+				it->src = src;
+				it->type = type;
+				it->nr_dests = 0;
+				it->dests = nr_dests > 0
+					? xcalloc((size_t)nr_dests, sizeof(*it->dests)) : NULL;
+				for (int k = 0; k < nr_dests && !r->error; k++) {
+					it->dests[k] = iarray_read_string(r);
+					it->nr_dests = k + 1;
+				}
+				*itail = it;
+				itail = &it->next;
+			}
+			int nr_funcs = iarray_read(r);
+			if (r->error || nr_funcs < 0 || (unsigned)nr_funcs > r->size - r->pos) {
+				r->error = 1;
+				free_activity_metadata(a);
+				return;
+			}
+			struct activity_func **ftail = &a->funcs;
+			for (int j = 0; j < nr_funcs && !r->error; j++) {
+				struct activity_func *fn = xcalloc(1, sizeof(*fn));
+				fn->part_name = iarray_read_string(r);
+				fn->state = iarray_read(r);
+				fn->id = iarray_read_string(r);
+				fn->func = iarray_read_string(r);
+				*ftail = fn;
+				ftail = &fn->next;
+			}
+		}
+		if (!r->error)
+			limit_evenicle_backlog_width(a);
 		*tail = a;
 		tail = &a->next;
 	}
@@ -3226,6 +3446,9 @@ bool parts_has_activities(void)
 
 static bool activity_part_is_bound(int no)
 {
+	struct parts *part = parts_try_get(no);
+	if (part && (!parts_current || parts_current->activity_unlinked_binds == 0))
+		return part->activity_bind_count > 0;
 	for (struct activity *a = activities; a; a = a->next) {
 		for (struct activity_part *p = a->parts; p; p = p->next) {
 			if (p->no == no)
@@ -3266,6 +3489,7 @@ static void bind_legacy_tree(struct activity *a, struct ex_tree *tree, struct pa
 		bp->locked = number(tree, "ロックしている", 0);
 		bp->next = *at;
 		*at = bp;
+		parts_activity_bind_part(part, a);
 	}
 	struct ex_tree *children = child_parts_tree(tree);
 	if (!children)
@@ -3467,6 +3691,7 @@ static struct parts *find_best_legacy_tree_part(struct ex_tree *root_tree)
 	struct parts *best = NULL;
 	int best_score = -1;
 	int tie_count = 0;
+	parts_list_ensure_sorted(parts_current);
 	struct parts *p;
 	PARTS_LIST_FOREACH(p) {
 		int score = legacy_tree_match_score(root_tree, p, 0);
@@ -3530,6 +3755,7 @@ static void recover_legacy_cas_activity(struct string *handle, struct string *fi
 				bind_legacy_tree(a, rt, best);
 		}
 	}
+	limit_evenicle_backlog_width(a);
 	current_pact_sjis_under_gbk = prev_sjis_under_gbk;
 	ex_free(ex);
 }
@@ -3537,6 +3763,59 @@ static void recover_legacy_cas_activity(struct string *handle, struct string *fi
 void parts_activity_recover_legacy_named(struct string *name)
 {
 	recover_legacy_cas_activity(name, NULL);
+}
+
+void parts_activities_restore_native(const struct parts_native_activity *acts, int nr_acts)
+{
+	clear_activities_metadata();
+	if (!acts || nr_acts <= 0)
+		return;
+	for (int i = 0; i < nr_acts; i++) {
+		const struct parts_native_activity *src = &acts[i];
+		if (!src->name || src->name->size <= 0)
+			continue;
+		if (!PE_CreateActivity(src->name))
+			continue;
+		if (src->file_name && src->file_name->size > 0) {
+			struct ex *ex = open_legacy_activity_ex(src->name, src->file_name);
+			if (ex) {
+				bool prev_sjis_under_gbk = current_pact_sjis_under_gbk;
+				current_pact_sjis_under_gbk = pact_ex_detect_sjis_under_gbk(ex);
+				struct ex_value *v = block2(ex, "扩大", "扩张");
+				PE_SetActivityEXText(src->name, v && v->type == EX_STRING ? v->s : &EMPTY_STRING);
+				v = block2(ex, "背景图片", "背景画像");
+				if (v && v->type == EX_STRING)
+					PE_SetActivityBG(src->name, v->s);
+				current_pact_sjis_under_gbk = prev_sjis_under_gbk;
+				ex_free(ex);
+			}
+		}
+		for (int j = 0; j < src->nr_parts; j++) {
+			if (src->parts[j].name && parts_try_get(src->parts[j].no))
+				PE_AddActivityParts(src->name, src->parts[j].name, src->parts[j].no);
+		}
+		for (int j = 0; j < src->nr_close_parts; j++) {
+			if (src->close_parts[j])
+				PE_AddActivityCloseParts(src->name, src->close_parts[j]);
+		}
+		struct activity *a = find_activity(src->name);
+		for (int j = 0; a && j < src->nr_intents; j++) {
+			const struct parts_native_activity_intent *it = &src->intents[j];
+			if (!it->src)
+				continue;
+			struct activity_intent *dst_it = upsert_activity_intent(a, it->src, it->type);
+			if (it->nr_dests > 0 && it->dests) {
+				dst_it->dests = xmalloc((size_t)it->nr_dests * sizeof(*dst_it->dests));
+				for (int k = 0; k < it->nr_dests; k++)
+					dst_it->dests[k] = string_dup(it->dests[k] ? it->dests[k] : &EMPTY_STRING);
+				dst_it->nr_dests = it->nr_dests;
+			}
+		}
+		for (int j = 0; j < src->nr_end_keys; j++)
+			PE_SetActivityEndKey(src->name, src->end_keys[j]);
+		if (a)
+			limit_evenicle_backlog_width(a);
+	}
 }
 
 void parts_activities_reconcile_legacy(void)
@@ -3549,6 +3828,8 @@ void parts_activities_reconcile_legacy(void)
 				*pt = p->next;
 				free_string(p->name);
 				free(p);
+				if (parts_current && parts_current->activity_unlinked_binds > 0)
+					parts_current->activity_unlinked_binds--;
 			} else {
 				pt = &p->next;
 			}
@@ -3559,6 +3840,7 @@ void parts_activities_reconcile_legacy(void)
 		} else {
 			if (a->ex_id >= 2)
 				a->ex_id = mainex_v12_register_at(a->ex_id, xcalloc(1, sizeof(struct ex)));
+			limit_evenicle_backlog_width(a);
 			at = &a->next;
 		}
 	}

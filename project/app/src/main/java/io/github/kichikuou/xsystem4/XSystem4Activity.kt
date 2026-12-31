@@ -1,8 +1,11 @@
 package io.github.kichikuou.xsystem4
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.app.ActivityOptions
 import android.app.AlertDialog
 import android.app.Dialog
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -16,6 +19,8 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -23,6 +28,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.text.InputType
 import android.util.Log
 import android.util.SparseArray
@@ -35,12 +41,14 @@ import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.NumberPicker
 import android.widget.ScrollView
@@ -50,13 +58,19 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import org.libsdl.app.SDLActivity
 import org.libsdl.app.SDLAudioManager
+import org.libsdl.app.SDLSurface
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 // Intent for this activity must have the following extras:
 // - EXTRA_GAME_ROOT (string): A path to the game installation.
 // - EXTRA_SAVE_DIR (string): A path to a directory where save files are stored.
 // Optional extras: EXTRA_BOOT_ENTRY, EXTRA_TEXT_ENCODING and EXTRA_GAME_FONT (path of the
 // font file picked in the game's font settings; empty means the engine default font).
+// EXTRA_UPSCALING selects the output filter at launch.
 class XSystem4Activity : SDLActivity() {
     companion object {
         const val EXTRA_GAME_ROOT = "GAME_ROOT"
@@ -64,8 +78,10 @@ class XSystem4Activity : SDLActivity() {
         const val EXTRA_BOOT_ENTRY = "BOOT_ENTRY"
         const val EXTRA_TEXT_ENCODING = "TEXT_ENCODING"
         const val EXTRA_GAME_FONT = "GAME_FONT"
+        const val EXTRA_GAME_FONT_ID = "GAME_FONT_ID"
         const val EXTRA_INSTANCE_KEY = "INSTANCE_KEY"
         const val EXTRA_DUAL_SCREEN_SWAP = "DUAL_SCREEN_SWAP"
+        const val EXTRA_UPSCALING = "UPSCALING"
 
         @JvmStatic
         fun resolveSystem4LaunchArg(gameRoot: String, bootEntry: String?): String =
@@ -155,11 +171,180 @@ class XSystem4Activity : SDLActivity() {
         private const val SDL_MESSAGEBOX_ERROR = 0x00000010
         private const val SDL_BUTTON_RETURNKEY_DEFAULT = 0x00000001
         private const val SDL_BUTTON_ESCAPEKEY_DEFAULT = 0x00000002
+        private const val SDL_DESTROY_WATCHDOG_MS = 1500L
         private const val SENTINEL_ALICEHUB_QUIT = "__ALICEHUB_QUIT__"
         private const val SENTINEL_ALICEHUB_RESET = "__ALICEHUB_RESET__"
+        const val QUICK_SAVE_DEFAULT_SLOT = 1
 
         private val screenshotExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread(r, "XSystem4Screenshot").apply { isDaemon = true }
+        }
+
+        private val quickSaveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "XSystem4QuickSave").apply { isDaemon = true }
+        }
+
+        /**
+         * Guard the blocking SDLActivity.onDestroy() join. A paused SDL thread can fail to
+         * process the quit request, which would otherwise leave the whole :game process alive
+         * after its task is dismissed. The watchdog waits for a graceful exit first and kills
+         * only this process if the native thread is still stuck after [timeoutMs].
+         */
+        @JvmStatic
+        @JvmOverloads
+        @JvmName("armSdlDestroyWatchdog")
+        internal fun armSdlDestroyWatchdog(
+            sdlThread: Thread?,
+            timeoutMs: Long = SDL_DESTROY_WATCHDOG_MS
+        ): Thread? {
+            if (sdlThread == null || !sdlThread.isAlive) return null
+            val watchdog = Thread({
+                try {
+                    sdlThread.join(timeoutMs.coerceAtLeast(1L))
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (sdlThread.isAlive) {
+                    Log.w("XSystem4Activity", "SDL thread did not exit during destroy; killing game process")
+                    Process.killProcess(Process.myPid())
+                }
+            }, "GameDestroyWatchdog")
+            watchdog.isDaemon = true
+            watchdog.start()
+            return watchdog
+        }
+
+        @JvmStatic
+        @JvmName("formatQuickSaveShortcutToast")
+        internal fun formatQuickSaveShortcutToast(
+            context: Context,
+            isLoad: Boolean,
+            result: GameModifierBridge.QuickSaveOpResult
+        ): String {
+            val slot = if (result.slot > 0) result.slot else QUICK_SAVE_DEFAULT_SLOT
+            if (result.ok) {
+                return if (isLoad) {
+                    GamepadBridge.tr(
+                        context,
+                        "已读取即时存档 (槽位 $slot)",
+                        "クイックロードしました (スロット $slot)",
+                        "Quick Loaded (Slot $slot)"
+                    )
+                } else {
+                    GamepadBridge.tr(
+                        context,
+                        "已即时存档 (槽位 $slot)",
+                        "クイックセーブしました (スロット $slot)",
+                        "Quick Saved (Slot $slot)"
+                    )
+                }
+            }
+            return when (result.error) {
+                "slot_empty" -> GamepadBridge.tr(
+                    context,
+                    "槽位 $slot 暂无即时存档",
+                    "スロット $slot にクイックセーブがありません",
+                    "Slot $slot is empty"
+                )
+                "movie_playing" -> GamepadBridge.tr(
+                    context,
+                    "视频播放期间无法即时存档",
+                    "動画再生中はクイックセーブできません",
+                    "Unavailable during movie playback"
+                )
+                "ain_mismatch" -> GamepadBridge.tr(
+                    context,
+                    "槽位 $slot 存档与当前游戏版本不匹配",
+                    "スロット $slot は現在のゲームと一致しません",
+                    "Slot $slot is incompatible with this game version"
+                )
+                "timeout" -> GamepadBridge.tr(
+                    context,
+                    "游戏正忙，请稍后重试",
+                    "ゲームがビジー状態です。再試行してください",
+                    "Game is busy, please try again"
+                )
+                "busy" -> GamepadBridge.tr(
+                    context,
+                    "操作进行中，请稍候",
+                    "処理中です",
+                    "Operation in progress"
+                )
+                "unsupported" -> GamepadBridge.tr(
+                    context,
+                    "当前引擎暂不支持即时存档",
+                    "このエンジンではクイックセーブ未対応です",
+                    "Quick Save is not supported by this engine"
+                )
+                else -> if (isLoad) {
+                    GamepadBridge.tr(
+                        context,
+                        "即时读档失败",
+                        "クイックロードに失敗しました",
+                        "Quick Load failed"
+                    )
+                } else {
+                    GamepadBridge.tr(
+                        context,
+                        "即时存档失败",
+                        "クイックセーブに失敗しました",
+                        "Quick Save failed"
+                    )
+                }
+            }
+        }
+
+        @JvmStatic
+        @JvmName("formatCleanScreenshotSavedMessage")
+        internal fun formatCleanScreenshotSavedMessage(
+            context: Context,
+            displayName: String,
+            savedToGallery: Boolean,
+            locationLabel: String
+        ): String {
+            return if (savedToGallery) {
+                GamepadBridge.tr(
+                    context,
+                    "纯净截图已保存至相册 ($locationLabel)：$displayName",
+                    "クリーンショットをアルバム ($locationLabel) に保存：$displayName",
+                    "Clean screenshot saved to $locationLabel: $displayName"
+                )
+            } else {
+                GamepadBridge.tr(
+                    context,
+                    "纯净截图已保存至 $locationLabel：$displayName",
+                    "クリーンショットを $locationLabel に保存：$displayName",
+                    "Clean screenshot saved to $locationLabel: $displayName"
+                )
+            }
+        }
+
+        private val INVALID_FILENAME_CHARS = Regex("[/\\\\:*?\"<>|\\x00-\\x1F]+")
+        private val WHITESPACE_RUN = Regex("\\s+")
+
+        @JvmStatic
+        @JvmName("sanitizeScreenshotGameName")
+        internal fun sanitizeScreenshotGameName(raw: String?): String {
+            if (raw.isNullOrBlank()) return "Game"
+            val cleaned = raw
+                .trim()
+                .replace(INVALID_FILENAME_CHARS, "_")
+                .replace(WHITESPACE_RUN, "_")
+                .replace(Regex("_+"), "_")
+                .trim('_', '.')
+            if (cleaned.isEmpty()) return "Game"
+            return if (cleaned.length > 48) cleaned.substring(0, 48).trimEnd('_', '.') else cleaned
+        }
+
+        @JvmStatic
+        @JvmName("buildCleanScreenshotFileName")
+        internal fun buildCleanScreenshotFileName(
+            gameName: String?,
+            timestampMs: Long = System.currentTimeMillis()
+        ): String {
+            val safeName = sanitizeScreenshotGameName(gameName)
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(timestampMs))
+            return "AliceHub_${safeName}_${stamp}.png"
         }
 
         @JvmStatic
@@ -184,6 +369,81 @@ class XSystem4Activity : SDLActivity() {
                 }
             }
         }
+
+        @JvmField
+        internal val ALL_UPSCALING_ENV_KEYS = arrayOf(
+            GameUpscaling.ENV_MODE,
+            GameUpscaling.ENV_STRENGTH,
+            GameUpscaling.ENV_DEBLUR,
+            GameUpscaling.ENV_EDGE_THRESHOLD,
+            GameUpscaling.ENV_SOFTNESS,
+            GameUpscaling.ENV_ANTI_RING,
+            GameUpscaling.ENV_VIBRANCE,
+            GameUpscaling.ENV_GAMMA,
+            GameUpscaling.ENV_MIN_SCALE
+        )
+
+        @JvmStatic
+        @JvmName("supportsLiveUpscalingReload")
+        internal fun supportsLiveUpscalingReload(isLegacySystem3: Boolean): Boolean =
+            true
+
+        @JvmStatic
+        @JvmName("applyUpscalingEnvInternal")
+        internal fun applyUpscalingEnvInternal(
+            config: GameUpscalingConfig,
+            setEnv: (String, String) -> Unit
+        ): GameUpscalingConfig {
+            val normalized = config.normalized()
+            val envMap = normalized.toEnvironmentMap()
+            for (envKey in ALL_UPSCALING_ENV_KEYS) {
+                setEnv(envKey, envMap[envKey].orEmpty())
+            }
+            return normalized
+        }
+
+        @JvmStatic
+        @JvmName("applyLiveUpscalingInternal")
+        internal fun applyLiveUpscalingInternal(
+            isLegacySystem3: Boolean,
+            config: GameUpscalingConfig,
+            setEnv: (String, String) -> Unit,
+            writeRunningUpscaling: (GameUpscalingConfig) -> Unit,
+            reloadNative: () -> Unit,
+            requestRedraw: () -> Unit
+        ): GameUpscalingConfig? {
+            if (!supportsLiveUpscalingReload(isLegacySystem3)) return null
+            val normalized = applyUpscalingEnvInternal(config, setEnv)
+            writeRunningUpscaling(normalized)
+            reloadNative()
+            requestRedraw()
+            return normalized
+        }
+
+        @JvmStatic
+        @JvmName("syncUpscalingFromConfigInternal")
+        internal fun syncUpscalingFromConfigInternal(
+            isLegacySystem3: Boolean,
+            gameRoot: java.io.File?,
+            currentConfig: GameUpscalingConfig,
+            readConfig: (java.io.File) -> GameUpscalingConfig,
+            setEnv: (String, String) -> Unit,
+            writeRunningUpscaling: (GameUpscalingConfig) -> Unit,
+            reloadNative: () -> Unit,
+            requestRedraw: () -> Unit
+        ): GameUpscalingConfig? {
+            if (!supportsLiveUpscalingReload(isLegacySystem3) || gameRoot == null) return null
+            val latest = readConfig(gameRoot).normalized()
+            if (latest == currentConfig.normalized()) return null
+            return applyLiveUpscalingInternal(
+                isLegacySystem3 = isLegacySystem3,
+                config = latest,
+                setEnv = setEnv,
+                writeRunningUpscaling = writeRunningUpscaling,
+                reloadNative = reloadNative,
+                requestRedraw = requestRedraw
+            )
+        }
     }
 
     @Volatile
@@ -197,7 +457,13 @@ class XSystem4Activity : SDLActivity() {
     @Volatile
     private var launchedGameFont: String? = null
     @Volatile
+    private var launchedGameFontId: String? = null
+    @Volatile
+    private var fontIdResolveInFlight: Boolean = false
+    @Volatile
     private var launchedInstanceKey: String? = null
+    @Volatile
+    private var launchedUpscaling = GameUpscalingConfig.DEFAULT
 
     private external fun nativeRequestRedraw()
     private external fun nativePartsTextInputSession(): Int
@@ -208,7 +474,7 @@ class XSystem4Activity : SDLActivity() {
 
     external override fun sendPartsTextInput(session: Int, text: ByteArray?, composing: Boolean, backspaces: Int)
 
-    private fun requestNativeRedrawSafely() {
+    internal fun requestNativeRedrawSafely() {
         if (isFinishing || isDestroyed || isSystem3xGame()) {
             return
         }
@@ -222,6 +488,8 @@ class XSystem4Activity : SDLActivity() {
     private var loadingLabel: TextView? = null
     private var modifierOverlay: FloatingModifierOverlay? = null
     private var developerDebugHud: DeveloperDebugHud? = null
+    private var launchConfig = DeveloperConfig.Config()
+    val targetFps: Int get() = launchConfig.targetFps
     private var aiTranslatorOverlay: FloatingTranslatorOverlay? = null
     private var dualScreenController: DualScreenHostController? = null
     private var dualScreenActiveNow: Boolean = false
@@ -230,8 +498,21 @@ class XSystem4Activity : SDLActivity() {
     private var isActivityResumed = false
     private var ctrlOverlayContainer: FrameLayout? = null
     private var ctrlPill: TextView? = null
+    private var screenshotOverlayContainer: FrameLayout? = null
+    private var screenshotOverlayBtn: ImageView? = null
+    private var screenshotOverlayDragging: Boolean = false
+    private var screenshotOverlayLastLayoutW: Int = 0
+    private var screenshotOverlayLastLayoutH: Int = 0
+    @Volatile
+    private var screenshotInFlight: Boolean = false
+    @Volatile
+    private var quickSaveInFlight: Boolean = false
+    private var screenshotBannerView: View? = null
+    private var screenshotBannerDismissRunnable: Runnable? = null
     @Volatile
     private var ctrlSkipLatched: Boolean = false
+    @Volatile
+    private var lastTouchCancelledUptimeMs: Long = 0L
     @Volatile
     private var lastSyncedConfigSeq: Int = -1
     private var activeMessageBoxDialog: Dialog? = null
@@ -281,6 +562,57 @@ class XSystem4Activity : SDLActivity() {
     fun currentGameRoot(): String? = launchedGameRoot
 
     fun currentSaveDir(): String? = launchedSaveDir
+
+    fun getCurrentUpscalingConfig(): GameUpscalingConfig = launchedUpscaling
+
+    fun getCurrentGameRootFile(): java.io.File? = effectiveGameRootFile()
+
+    fun supportsLiveUpscaling(): Boolean = supportsLiveUpscalingReload(isLegacySystem3Game)
+
+    private fun setProcessEnvSafely(key: String, value: String) {
+        try {
+            SDLActivity.nativeSetenv(key, value)
+        } catch (_: Throwable) {
+            try {
+                android.system.Os.setenv(key, value, true)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun applyAndReloadUpscaling(config: GameUpscalingConfig): Boolean {
+        val applied = applyLiveUpscalingInternal(
+            isLegacySystem3 = isLegacySystem3Game,
+            config = config,
+            setEnv = ::setProcessEnvSafely,
+            writeRunningUpscaling = { cfg ->
+                launchedUpscaling = cfg
+                GameCatalog.writeRunningUpscaling(this, cfg)
+            },
+            reloadNative = GameModifierBridge::reloadUpscalerNative,
+            requestRedraw = ::requestNativeRedrawSafely
+        ) ?: return false
+        launchedUpscaling = applied
+        return true
+    }
+
+    fun reloadUpscalingFromConfig(): Boolean {
+        val applied = syncUpscalingFromConfigInternal(
+            isLegacySystem3 = isLegacySystem3Game,
+            gameRoot = effectiveGameRootFile(),
+            currentConfig = launchedUpscaling,
+            readConfig = { dir -> GameUpscaling.getConfig(this, dir) },
+            setEnv = ::setProcessEnvSafely,
+            writeRunningUpscaling = { cfg ->
+                launchedUpscaling = cfg
+                GameCatalog.writeRunningUpscaling(this, cfg)
+            },
+            reloadNative = GameModifierBridge::reloadUpscalerNative,
+            requestRedraw = ::requestNativeRedrawSafely
+        ) ?: return false
+        launchedUpscaling = applied
+        return true
+    }
 
     private fun effectiveGameRootFile(): java.io.File? =
         (currentGameRoot() ?: intent?.getStringExtra(EXTRA_GAME_ROOT))
@@ -487,6 +819,13 @@ class XSystem4Activity : SDLActivity() {
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
     }
 
+    override fun applyKeepScreenOnCommand(enabled: Boolean) {
+        val win = window ?: return
+        GameScreenOn.applyFromSettings(this, win)
+    }
+
+    override fun createSDLSurface(context: Context): SDLSurface = SDLSurface(context, targetFps)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         ErrorReportKit.installUncaughtExceptionHandler(this)
         ErrorReportKit.ensureSeenBaselineInitialized(this, offsetMs = -1000L)
@@ -517,9 +856,25 @@ class XSystem4Activity : SDLActivity() {
         launchedGameFont = (intent?.getStringExtra(EXTRA_GAME_FONT)
             ?: savedInstanceState?.getString(EXTRA_GAME_FONT))
             ?.takeIf { it.isNotBlank() }
+        launchedGameFontId = if (launchedGameFont == null) {
+            FontAdjustments.DEFAULT_FONT_ID
+        } else {
+            (intent?.getStringExtra(EXTRA_GAME_FONT_ID)
+                ?: savedInstanceState?.getString(EXTRA_GAME_FONT_ID))
+                ?.takeIf { it.isNotBlank() }
+                ?: FontAdjustments.peekCachedFontIdForPath(this, launchedGameFont)
+        }
         launchedInstanceKey = (intent?.getStringExtra(EXTRA_INSTANCE_KEY)
             ?: savedInstanceState?.getString(EXTRA_INSTANCE_KEY))
             ?.takeIf { it.isNotBlank() }
+        launchedUpscaling = GameUpscalingConfig.parse(
+            intent?.getStringExtra(EXTRA_UPSCALING) ?: savedInstanceState?.getString(EXTRA_UPSCALING)
+        )
+        // SDL constructs the surface in super.onCreate(), before the SDL thread calls getArguments().
+        // Both must use the same launch-time value, including after a surface recreation.
+        launchConfig = DeveloperConfig.load(this)
+        GameCatalog.writeRunningTargetFps(this, targetFps)
+        GameCatalog.writeRunningUpscaling(this, launchedUpscaling)
         GameCatalog.writeRunningGameRoot(this, root)
         if (!isLegacySystem3Game) {
             GameCatalog.writeRunningTextEncoding(this, textEncoding)
@@ -532,8 +887,8 @@ class XSystem4Activity : SDLActivity() {
         super.onCreate(savedInstanceState)
         // Apply immersive fullscreen directly without blocking UI thread on SDL wait(500)
         applyImmersiveFullscreen()
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val devCfg = DeveloperConfig.load(this)
+        GameScreenOn.apply(window, launchConfig.keepScreenOn)
+        val devCfg = launchConfig
         if (devCfg.resumeTraceEnabled || devCfg.fullLogEnabled) {
             val appCtx = applicationContext
             SDLActivity.setResumeTraceOverride(true) { line ->
@@ -552,6 +907,7 @@ class XSystem4Activity : SDLActivity() {
             } catch (_: Throwable) {
             }
             ensureAiTranslatorAttached()
+            ensureScreenshotOverlayAttached()
             if (modifierOverlay == null) {
                 modifierOverlay = FloatingModifierOverlay(this).also { it.attach() }
             }
@@ -578,10 +934,9 @@ class XSystem4Activity : SDLActivity() {
         try {
             GameModifierBridge.syncNativeConfigPath(this)
             val scaleKey = currentUiScaleGameKey()
-            if (!sys3x) {
-                GameModifierBridge.syncUiScaleToNative(this, scaleKey)
-            }
+            syncUiScaleToNativeWithoutBlockingUi(scaleKey)
             GameModifierBridge.syncGameSpeedToNative(this, scaleKey)
+            GameModifierBridge.syncAudioMixerToNative(this, scaleKey)
             syncAllLocksToNative()
             lastSyncedConfigSeq = GameModifierBridge.getConfigSeq(this)
             activeGamepadProfile = GamepadBridge.loadAndSyncToNative(this, currentGamepadProfileKey())
@@ -680,7 +1035,7 @@ class XSystem4Activity : SDLActivity() {
         if (isFinishing || isDestroyed) return
         runOnUiThread {
             if (!isFinishing && !isDestroyed) {
-                captureGameScreenshot()
+                captureCleanScreenshot()
             }
         }
     }
@@ -877,7 +1232,9 @@ class XSystem4Activity : SDLActivity() {
         launchedBootEntry?.let { outState.putString(EXTRA_BOOT_ENTRY, it) }
         launchedTextEncoding?.let { outState.putString(EXTRA_TEXT_ENCODING, it) }
         launchedGameFont?.let { outState.putString(EXTRA_GAME_FONT, it) }
+        launchedGameFontId?.let { outState.putString(EXTRA_GAME_FONT_ID, it) }
         launchedInstanceKey?.let { outState.putString(EXTRA_INSTANCE_KEY, it) }
+        outState.putString(EXTRA_UPSCALING, launchedUpscaling.serialize())
     }
 
     fun currentGamepadProfileKey(): String? =
@@ -888,39 +1245,76 @@ class XSystem4Activity : SDLActivity() {
             launchedInstanceKey ?: effectiveGameRootFile()?.name ?: effectiveSaveDirFile()?.name
         )
 
+    fun currentGameFontPath(): String? = launchedGameFont
+
+    fun currentGameFontIdOrNull(): String? = launchedGameFontId
+
+    private fun syncUiScaleToNativeWithoutBlockingUi(scaleKey: String?) {
+        val fontPath = launchedGameFont
+        val cachedFontId = launchedGameFontId ?: FontAdjustments.peekCachedFontIdForPath(this, fontPath)
+        if (cachedFontId != null) {
+            launchedGameFontId = cachedFontId
+            GameModifierBridge.syncUiScaleToNativeWithFontId(this, scaleKey, fontPath, cachedFontId)
+            return
+        }
+        if (fontIdResolveInFlight) return
+        fontIdResolveInFlight = true
+        val appCtx = applicationContext
+        Thread({
+            try {
+                val resolved = FontAdjustments.fontIdForPath(appCtx, fontPath)
+                if (!isDestroying && launchedGameFont == fontPath) {
+                    launchedGameFontId = resolved
+                    GameModifierBridge.syncUiScaleToNativeWithFontId(appCtx, scaleKey, fontPath, resolved)
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            requestNativeRedrawSafely()
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                fontIdResolveInFlight = false
+            }
+        }, "AliceHub-FontMd5").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     fun currentAiTranslateGameKey(): String? =
         AiTranslateConfig.normalizeGameKey(
             launchedInstanceKey ?: effectiveGameRootFile()?.name ?: effectiveSaveDirFile()?.name
         )
 
     fun currentAiTranslateEffectiveConfig(): AiTranslateConfig.EffectiveConfig =
-        AiTranslateConfig.load(this).effectiveForGame(currentAiTranslateGameKey())
+        AiTranslateConfig.load(this).effectiveForGame(this, currentAiTranslateGameKey())
 
     fun toggleAiTranslateEnabled(): AiTranslateConfig.EffectiveConfig {
         val key = currentAiTranslateGameKey()
-        val cur = AiTranslateConfig.load(this).effectiveForGame(key)
+        val cur = AiTranslateConfig.load(this).effectiveForGame(this, key)
         val updated = AiTranslateConfig.updateEnabledForGame(this, key, !cur.enabled)
         ensureAiTranslatorAttached()
         aiTranslatorOverlay?.reloadConfigAndSync()
-        return updated.effectiveForGame(key)
+        return updated.effectiveForGame(this, key)
     }
 
     fun toggleAiOverlayTransparent(): AiTranslateConfig.EffectiveConfig {
         val key = currentAiTranslateGameKey()
-        val cur = AiTranslateConfig.load(this).effectiveForGame(key)
+        val cur = AiTranslateConfig.load(this).effectiveForGame(this, key)
         val updated = AiTranslateConfig.updateOverlayTransparent(this, !cur.overlayTransparent)
         ensureAiTranslatorAttached()
         aiTranslatorOverlay?.reloadConfigAndSync()
-        return updated.effectiveForGame(key)
+        return updated.effectiveForGame(this, key)
     }
 
     fun toggleAiOverlayLocked(): AiTranslateConfig.EffectiveConfig {
         val key = currentAiTranslateGameKey()
-        val cur = AiTranslateConfig.load(this).effectiveForGame(key)
+        val cur = AiTranslateConfig.load(this).effectiveForGame(this, key)
         val updated = AiTranslateConfig.updateOverlayLocked(this, !cur.overlayLocked)
         ensureAiTranslatorAttached()
         aiTranslatorOverlay?.reloadConfigAndSync()
-        return updated.effectiveForGame(key)
+        return updated.effectiveForGame(this, key)
     }
 
     fun currentGameAccentColor(): Int {
@@ -1127,58 +1521,402 @@ class XSystem4Activity : SDLActivity() {
         return null
     }
 
-    private fun captureGameScreenshot() {
-        val surfaceView = findGameSurfaceView()
-        val targetW = (surfaceView?.width?.takeIf { it > 0 } ?: window.decorView.width).coerceAtLeast(1)
-        val targetH = (surfaceView?.height?.takeIf { it > 0 } ?: window.decorView.height).coerceAtLeast(1)
-        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-        val handler = Handler(Looper.getMainLooper())
+    private data class SavedScreenshotResult(
+        val displayName: String,
+        val savedToGallery: Boolean,
+        val locationLabel: String,
+        val contentUri: Uri? = null
+    )
+
+    private fun saveCleanScreenshotBitmap(
+        appCtx: Context,
+        bmp: Bitmap,
+        fileName: String
+    ): SavedScreenshotResult? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val resolver = appCtx.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/AliceHub")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    val compressed = try {
+                        resolver.openOutputStream(uri)?.use { out ->
+                            val ok = bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                            out.flush()
+                            ok
+                        } ?: false
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (compressed) {
+                        try {
+                            val publish = ContentValues().apply {
+                                put(MediaStore.Images.Media.IS_PENDING, 0)
+                            }
+                            resolver.update(uri, publish, null, null)
+                        } catch (_: Throwable) {
+                        }
+                        return SavedScreenshotResult(
+                            displayName = fileName,
+                            savedToGallery = true,
+                            locationLabel = "Pictures/AliceHub",
+                            contentUri = uri
+                        )
+                    } else {
+                        try {
+                            resolver.delete(uri, null, null)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        // API < 29 or fallback if MediaStore insert/write failed: try public Pictures/AliceHub first.
+        try {
+            @Suppress("DEPRECATION")
+            val publicPictures = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+            if (publicPictures != null) {
+                val publicDir = java.io.File(publicPictures, "AliceHub")
+                if (publicDir.isDirectory || publicDir.mkdirs()) {
+                    val outFile = java.io.File(publicDir, fileName)
+                    val ok = java.io.FileOutputStream(outFile).use { fos ->
+                        val c = bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                        fos.flush()
+                        c
+                    }
+                    if (ok) {
+                        try {
+                            MediaScannerConnection.scanFile(
+                                appCtx,
+                                arrayOf(outFile.absolutePath),
+                                arrayOf("image/png"),
+                                null
+                            )
+                        } catch (_: Throwable) {
+                        }
+                        return SavedScreenshotResult(
+                            displayName = outFile.name,
+                            savedToGallery = true,
+                            locationLabel = "Pictures/AliceHub",
+                            contentUri = null
+                        )
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        // Final fallback: app-private pictures/screenshots directory.
+        try {
+            val fallbackDir = appCtx.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+                ?: java.io.File(appCtx.filesDir, "screenshots")
+            if (fallbackDir.isDirectory || fallbackDir.mkdirs()) {
+                val outFile = java.io.File(fallbackDir, fileName)
+                val ok = java.io.FileOutputStream(outFile).use { fos ->
+                    val c = bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                    fos.flush()
+                    c
+                }
+                if (ok) {
+                    return SavedScreenshotResult(
+                        displayName = outFile.name,
+                        savedToGallery = false,
+                        locationLabel = fallbackDir.name,
+                        contentUri = null
+                    )
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        return null
+    }
+
+    private fun playScreenshotShutterFlash() {
+        if (isFinishing || isDestroyed) return
+        val decor = window?.decorView as? ViewGroup ?: return
+        val flashView = View(this).apply {
+            setBackgroundColor(Color.WHITE)
+            alpha = 0.42f
+            isClickable = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        decor.addView(
+            flashView,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        flashView.animate()
+            .alpha(0f)
+            .setDuration(180L)
+            .setListener(object : AnimatorListenerAdapter() {
+                private var removed = false
+                private fun cleanup() {
+                    if (removed) return
+                    removed = true
+                    try {
+                        (flashView.parent as? ViewGroup)?.removeView(flashView)
+                    } catch (_: Throwable) {
+                    }
+                }
+                override fun onAnimationEnd(animation: Animator) = cleanup()
+                override fun onAnimationCancel(animation: Animator) = cleanup()
+            })
+            .start()
+    }
+
+    private fun showScreenshotErrorToast(appCtx: Context) {
+        Toast.makeText(
+            appCtx,
+            GamepadBridge.tr(
+                appCtx,
+                "纯净截图失败，请重试",
+                "スクリーンショットの保存に失敗しました",
+                "Clean screenshot failed"
+            ),
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    fun captureCleanScreenshot() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread { captureCleanScreenshot() }
+            return
+        }
+        if (isFinishing || isDestroyed) return
+        if (screenshotInFlight) return
+        screenshotInFlight = true
+
         val appCtx = applicationContext
-        val picturesDir = getExternalFilesDir(Environment.DIRECTORY_PICTURES)
-            ?: java.io.File(filesDir, "screenshots")
+        val surfaceView = findGameSurfaceView() ?: mSurface
+        if (surfaceView == null ||
+            !surfaceView.holder.surface.isValid ||
+            surfaceView.width <= 0 ||
+            surfaceView.height <= 0
+        ) {
+            screenshotInFlight = false
+            showScreenshotErrorToast(appCtx)
+            return
+        }
+
+        val bmp = try {
+            Bitmap.createBitmap(surfaceView.width, surfaceView.height, Bitmap.Config.ARGB_8888)
+        } catch (_: Throwable) {
+            screenshotInFlight = false
+            showScreenshotErrorToast(appCtx)
+            return
+        }
+
+        val handler = Handler(Looper.getMainLooper())
+        val gameName = effectiveGameRootFile()?.name
+            ?: effectiveSaveDirFile()?.name
+            ?: launchedInstanceKey
+        val fileName = buildCleanScreenshotFileName(gameName)
+
         val onCopied = PixelCopy.OnPixelCopyFinishedListener { copyResult ->
             if (copyResult == PixelCopy.SUCCESS) {
+                playScreenshotShutterFlash()
                 try {
                     screenshotExecutor.execute {
                         try {
-                            picturesDir.mkdirs()
-                            val name = "screenshot_${System.currentTimeMillis()}.png"
-                            val outFile = java.io.File(picturesDir, name)
-                            java.io.FileOutputStream(outFile).use { fos ->
-                                bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
-                            }
+                            val result = saveCleanScreenshotBitmap(appCtx, bmp, fileName)
                             handler.post {
-                                Toast.makeText(
-                                    appCtx,
-                                    GamepadBridge.tr(
-                                        appCtx,
-                                        "截图已保存: ${outFile.name}",
-                                        "スクショ保存: ${outFile.name}",
-                                        "Saved: ${outFile.name}"
-                                    ),
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                                if (result != null) {
+                                    showScreenshotSavedFeedback(appCtx, result)
+                                } else {
+                                    showScreenshotErrorToast(appCtx)
+                                }
                             }
                         } catch (_: Throwable) {
+                            handler.post { showScreenshotErrorToast(appCtx) }
                         } finally {
                             bmp.recycle()
+                            screenshotInFlight = false
                         }
                     }
                 } catch (_: Throwable) {
                     bmp.recycle()
+                    screenshotInFlight = false
+                    showScreenshotErrorToast(appCtx)
                 }
             } else {
                 bmp.recycle()
+                screenshotInFlight = false
+                showScreenshotErrorToast(appCtx)
             }
         }
         try {
-            if (surfaceView != null && surfaceView.holder.surface.isValid) {
-                PixelCopy.request(surfaceView, bmp, onCopied, handler)
-            } else {
-                PixelCopy.request(window, bmp, onCopied, handler)
-            }
+            PixelCopy.request(surfaceView, bmp, onCopied, handler)
         } catch (_: Throwable) {
             bmp.recycle()
+            screenshotInFlight = false
+            showScreenshotErrorToast(appCtx)
+        }
+    }
+
+    private fun dismissScreenshotBanner() {
+        screenshotBannerDismissRunnable?.let { r ->
+            screenshotBannerView?.removeCallbacks(r)
+        }
+        screenshotBannerDismissRunnable = null
+        screenshotBannerView?.let { v ->
+            try {
+                (v.parent as? ViewGroup)?.removeView(v)
+            } catch (_: Throwable) {
+            }
+        }
+        screenshotBannerView = null
+    }
+
+    private fun openScreenshotInGallery(contentUri: Uri?) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                if (contentUri != null) {
+                    setDataAndType(contentUri, "image/png")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } else {
+                    setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
+                }
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, MediaStore.Images.Media.EXTERNAL_CONTENT_URI))
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun showScreenshotSavedFeedback(appCtx: Context, result: SavedScreenshotResult) {
+        val msg = formatCleanScreenshotSavedMessage(
+            appCtx,
+            result.displayName,
+            result.savedToGallery,
+            result.locationLabel
+        )
+        val decor = if (!isFinishing && !isDestroyed) window?.decorView as? ViewGroup else null
+        if (decor == null || !result.savedToGallery) {
+            Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
+            return
+        }
+        dismissScreenshotBanner()
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).roundToInt()
+
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isFocusable = false
+            isFocusableInTouchMode = false
+            setPadding(dp(14), dp(9), dp(10), dp(9))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(220, 20, 22, 26))
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), Color.argb(56, 255, 255, 255))
+            }
+            elevation = dp(6).toFloat()
+        }
+        val label = TextView(this).apply {
+            text = msg
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            maxLines = 2
+            maxWidth = (resources.displayMetrics.widthPixels * 0.65f).roundToInt().coerceAtLeast(dp(140))
+            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+            isFocusable = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply {
+                marginEnd = dp(10)
+            }
+        }
+        val galleryBtn = TextView(this).apply {
+            text = GamepadBridge.tr(appCtx, "查看相册", "アルバム", "Gallery")
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            isFocusable = false
+            isFocusableInTouchMode = false
+            background = GradientDrawable().apply {
+                setColor(Color.argb(72, 255, 255, 255))
+                cornerRadius = dp(8).toFloat()
+            }
+            setOnClickListener {
+                dismissScreenshotBanner()
+                openScreenshotInGallery(result.contentUri)
+            }
+        }
+        pill.addView(label)
+        pill.addView(galleryBtn)
+
+        val lp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        ).apply {
+            bottomMargin = dp(24)
+            marginStart = dp(20)
+            marginEnd = dp(20)
+        }
+        decor.addView(pill, lp)
+        screenshotBannerView = pill
+        val dismiss = Runnable { dismissScreenshotBanner() }
+        screenshotBannerDismissRunnable = dismiss
+        pill.postDelayed(dismiss, 3600L)
+    }
+
+    fun triggerQuickSaveShortcut(isLoad: Boolean, slot: Int = QUICK_SAVE_DEFAULT_SLOT) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread { triggerQuickSaveShortcut(isLoad, slot) }
+            return
+        }
+        if (isFinishing || isDestroyed) return
+        val appCtx = applicationContext
+        if (isSystem3xGame() || isLegacySystem3Game) {
+            val unsupported = GameModifierBridge.QuickSaveOpResult(false, slot, 0L, null, "unsupported")
+            Toast.makeText(
+                appCtx,
+                formatQuickSaveShortcutToast(appCtx, isLoad, unsupported),
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        if (quickSaveInFlight) return
+        quickSaveInFlight = true
+        try {
+            quickSaveExecutor.execute {
+                val res = try {
+                    if (isLoad) GameModifierBridge.quickLoad(slot) else GameModifierBridge.quickSave(slot)
+                } catch (_: Throwable) {
+                    GameModifierBridge.QuickSaveOpResult(false, slot, 0L, null, "jni_error")
+                }
+                runOnUiThread {
+                    quickSaveInFlight = false
+                    if (!isDestroyed) {
+                        Toast.makeText(
+                            appCtx,
+                            formatQuickSaveShortcutToast(appCtx, isLoad, res),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            quickSaveInFlight = false
         }
     }
 
@@ -1206,7 +1944,7 @@ class XSystem4Activity : SDLActivity() {
         }
     }
 
-    private fun ensureDeveloperHudAttached(devCfg: DeveloperConfig.Config = DeveloperConfig.load(this)) {
+    private fun ensureDeveloperHudAttached(devCfg: DeveloperConfig.Config = launchConfig) {
         if (isFinishing || isDestroyed) return
         if (!devCfg.showPerfHud && !devCfg.showTouchDebug) return
         if (developerDebugHud == null) {
@@ -1215,11 +1953,17 @@ class XSystem4Activity : SDLActivity() {
                 isSystem3xGame() -> "Sys3.5"
                 else -> "Sys4"
             }
-            developerDebugHud = DeveloperDebugHud(this, engineLabel, devCfg).also { it.attach() }
+            developerDebugHud = DeveloperDebugHud(this, engineLabel, devCfg).also {
+                it.attach()
+                if (!isActivityResumed) it.onPause()
+            }
         }
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        if (ev?.actionMasked == MotionEvent.ACTION_CANCEL) {
+            lastTouchCancelledUptimeMs = SystemClock.uptimeMillis()
+        }
         developerDebugHud?.observeTouch(ev)
         return super.dispatchTouchEvent(ev)
     }
@@ -1239,6 +1983,7 @@ class XSystem4Activity : SDLActivity() {
         if (ctrlOverlayContainer == null) {
             attachCtrlOverlay()
         }
+        ensureScreenshotOverlayAttached()
         if (modifierOverlay == null) {
             modifierOverlay = FloatingModifierOverlay(this).also { it.attach() }
         }
@@ -1247,6 +1992,221 @@ class XSystem4Activity : SDLActivity() {
         }
         ensureDeveloperHudAttached()
         ensureAiTranslatorAttached()
+    }
+
+    private fun ensureScreenshotOverlayAttached() {
+        if (isFinishing || isDestroyed) return
+        if (screenshotOverlayContainer == null) {
+            attachScreenshotOverlay()
+        } else {
+            syncScreenshotOverlayVisibility()
+        }
+    }
+
+    private fun applyScreenshotOverlayPosition() {
+        val container = screenshotOverlayContainer ?: return
+        val btn = screenshotOverlayBtn ?: return
+        if (screenshotOverlayDragging) return
+        val btnSizePx = dp(44)
+        val parentW = container.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val parentH = container.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val btnW = btn.width.takeIf { it > 0 } ?: btnSizePx
+        val btnH = btn.height.takeIf { it > 0 } ?: btnSizePx
+        val maxLeft = (parentW - btnW).coerceAtLeast(0)
+        val maxTop = (parentH - btnH).coerceAtLeast(0)
+        val pos = GameModifierBridge.getScreenshotOverlayPosition(this, currentUiScaleGameKey())
+        val targetLeft: Int
+        val targetTop: Int
+        if (GameModifierBridge.hasCustomScreenshotOverlayPosition(pos)) {
+            targetLeft = (pos.first * maxLeft).roundToInt().coerceIn(0, maxLeft)
+            targetTop = (pos.second * maxTop).roundToInt().coerceIn(0, maxTop)
+        } else {
+            // Default upper-right anchor, safely clear of top-left modifier ball and Ctrl pill.
+            targetLeft = (parentW - btnW - dp(16)).coerceIn(0, maxLeft)
+            targetTop = dp(16).coerceIn(0, maxTop)
+        }
+        val lp = btn.layoutParams as FrameLayout.LayoutParams
+        if (lp.leftMargin != targetLeft || lp.topMargin != targetTop) {
+            lp.leftMargin = targetLeft
+            lp.topMargin = targetTop
+            btn.layoutParams = lp
+        }
+    }
+
+    private fun attachScreenshotOverlay() {
+        val container = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isClickable = false
+            isFocusable = false
+        }
+        val btnSizePx = dp(44)
+        val iconPadPx = dp(11)
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        val enabled = GameModifierBridge.isScreenshotOverlayEnabled(this, currentUiScaleGameKey())
+
+        val btn = ImageView(this).apply {
+            setImageResource(R.drawable.ic_camera)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(iconPadPx, iconPadPx, iconPadPx, iconPadPx)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0x8C000000.toInt())
+                setStroke(dp(1).coerceAtLeast(1), 0x66FFFFFF)
+            }
+            alpha = 0.85f
+            contentDescription = GamepadBridge.tr(
+                this@XSystem4Activity,
+                "一键纯净截图",
+                "ワンタップクリーンショット",
+                "One-Tap Clean Screenshot"
+            )
+            visibility = if (enabled) View.VISIBLE else View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                btnSizePx,
+                btnSizePx,
+                Gravity.TOP or Gravity.START
+            )
+        }
+
+        var downRawX = 0f
+        var downRawY = 0f
+        var startLeft = 0
+        var startTop = 0
+
+        btn.setOnTouchListener { v, event ->
+            val params = v.layoutParams as FrameLayout.LayoutParams
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startLeft = params.leftMargin
+                    startTop = params.topMargin
+                    screenshotOverlayDragging = false
+                    v.animate().cancel()
+                    v.animate().scaleX(0.90f).scaleY(0.90f).alpha(1.0f).setDuration(80L).start()
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!screenshotOverlayDragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        screenshotOverlayDragging = true
+                    }
+                    if (screenshotOverlayDragging) {
+                        val parentW = container.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+                        val parentH = container.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+                        val btnW = v.width.takeIf { it > 0 } ?: btnSizePx
+                        val btnH = v.height.takeIf { it > 0 } ?: btnSizePx
+                        val targetLeft = (startLeft + dx.roundToInt()).coerceIn(0, (parentW - btnW).coerceAtLeast(0))
+                        val targetTop = (startTop + dy.roundToInt()).coerceIn(0, (parentH - btnH).coerceAtLeast(0))
+                        v.translationX = (targetLeft - startLeft).toFloat()
+                        v.translationY = (targetTop - startTop).toFloat()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val wasDragging = screenshotOverlayDragging
+                    screenshotOverlayDragging = false
+                    v.animate().cancel()
+                    if (!wasDragging) {
+                        v.animate()
+                            .scaleX(1.06f)
+                            .scaleY(1.06f)
+                            .alpha(0.85f)
+                            .setDuration(70L)
+                            .withEndAction {
+                                v.animate().scaleX(1.0f).scaleY(1.0f).setDuration(90L).start()
+                            }
+                            .start()
+                        captureCleanScreenshot()
+                    } else {
+                        v.animate().scaleX(1.0f).scaleY(1.0f).alpha(0.85f).setDuration(100L).start()
+                        val parentW = container.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+                        val parentH = container.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+                        val btnW = v.width.takeIf { it > 0 } ?: btnSizePx
+                        val btnH = v.height.takeIf { it > 0 } ?: btnSizePx
+                        val maxLeft = (parentW - btnW).coerceAtLeast(0)
+                        val maxTop = (parentH - btnH).coerceAtLeast(0)
+                        val finalLeft = (startLeft + v.translationX.roundToInt()).coerceIn(0, maxLeft)
+                        val finalTop = (startTop + v.translationY.roundToInt()).coerceIn(0, maxTop)
+                        params.leftMargin = finalLeft
+                        params.topMargin = finalTop
+                        v.translationX = 0f
+                        v.translationY = 0f
+                        v.layoutParams = params
+                        val nx = if (maxLeft > 0) (finalLeft.toFloat() / maxLeft.toFloat()).coerceIn(0f, 1f) else 0f
+                        val ny = if (maxTop > 0) (finalTop.toFloat() / maxTop.toFloat()).coerceIn(0f, 1f) else 0f
+                        GameModifierBridge.setScreenshotOverlayPosition(
+                            this@XSystem4Activity,
+                            currentUiScaleGameKey(),
+                            nx,
+                            ny
+                        )
+                        lastSyncedConfigSeq = GameModifierBridge.getConfigSeq(this@XSystem4Activity)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    screenshotOverlayDragging = false
+                    v.animate().cancel()
+                    v.animate().scaleX(1.0f).scaleY(1.0f).alpha(0.85f).setDuration(100L).start()
+                    v.translationX = 0f
+                    v.translationY = 0f
+                    true
+                }
+                else -> false
+            }
+        }
+
+        container.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+            val w = right - left
+            val h = bottom - top
+            if (w > 0 && h > 0 && (w != screenshotOverlayLastLayoutW || h != screenshotOverlayLastLayoutH)) {
+                screenshotOverlayLastLayoutW = w
+                screenshotOverlayLastLayoutH = h
+                container.post { applyScreenshotOverlayPosition() }
+            }
+        }
+
+        screenshotOverlayContainer = container
+        screenshotOverlayBtn = btn
+        screenshotOverlayLastLayoutW = 0
+        screenshotOverlayLastLayoutH = 0
+        applyScreenshotOverlayPosition()
+        container.addView(btn)
+        addContentView(
+            container,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+    }
+
+    fun setScreenshotOverlayVisible(enabled: Boolean) {
+        if (isFinishing || isDestroyed) return
+        if (enabled && screenshotOverlayContainer == null) {
+            ensureScreenshotOverlayAttached()
+        }
+        screenshotOverlayBtn?.visibility = if (enabled) View.VISIBLE else View.GONE
+        if (enabled) {
+            applyScreenshotOverlayPosition()
+        }
+        lastSyncedConfigSeq = GameModifierBridge.getConfigSeq(this)
+    }
+
+    private fun syncScreenshotOverlayVisibility() {
+        val enabled = GameModifierBridge.isScreenshotOverlayEnabled(this, currentUiScaleGameKey())
+        if (enabled && screenshotOverlayContainer == null) {
+            ensureScreenshotOverlayAttached()
+        }
+        screenshotOverlayBtn?.visibility = if (enabled) View.VISIBLE else View.GONE
+        if (enabled) {
+            applyScreenshotOverlayPosition()
+        }
     }
 
     private fun attachCtrlOverlay() {
@@ -1412,6 +2372,7 @@ class XSystem4Activity : SDLActivity() {
             setCtrlSkipLatched(false)
         }
         ctrlPill?.visibility = if (ctrlVisible) View.VISIBLE else View.GONE
+        syncScreenshotOverlayVisibility()
         modifierOverlay?.syncVisibility()
     }
 
@@ -1432,6 +2393,7 @@ class XSystem4Activity : SDLActivity() {
     override fun onNewIntent(intent: Intent) {
         traceEditorReturn("onNewIntent.begin")
         super.onNewIntent(intent)
+        modifierOverlay?.cancelPendingForceExit()
         if (intent.getBooleanExtra(EXTRA_DUAL_SCREEN_SWAP, false)) {
             applyImmersiveFullscreen()
             rebindGameAudioToCurrentDisplay()
@@ -1453,10 +2415,15 @@ class XSystem4Activity : SDLActivity() {
         aiTranslatorOverlay?.reloadConfigAndSync()
         if (isLegacySystem3Game) {
             try {
+                reloadUpscalingFromConfig()
+            } catch (_: Throwable) {
+            }
+            try {
                 val curSeq = GameModifierBridge.getConfigSeq(this)
                 if (curSeq != lastSyncedConfigSeq) {
                     syncAllLocksToNative()
                     modifierOverlay?.syncVisibility()
+                    syncScreenshotOverlayVisibility()
                     lastSyncedConfigSeq = curSeq
                 }
             } catch (_: Throwable) {
@@ -1471,19 +2438,25 @@ class XSystem4Activity : SDLActivity() {
             }
         }
         try {
+            reloadUpscalingFromConfig()
+        } catch (_: Throwable) {
+        }
+        try {
             GameModifierBridge.syncNativeConfigPath(this)
+            val scaleKey = currentUiScaleGameKey()
             val curSeq = GameModifierBridge.getConfigSeq(this)
+            // Always re-sync per-font adjustments (stored in font_adjustments.json) so changes
+            // made in FontSettingsActivity while :game is alive apply immediately on return.
+            syncUiScaleToNativeWithoutBlockingUi(scaleKey)
             if (curSeq != lastSyncedConfigSeq) {
-                val scaleKey = currentUiScaleGameKey()
-                if (!isSystem3xGame()) {
-                    GameModifierBridge.syncUiScaleToNative(this, scaleKey)
-                }
                 GameModifierBridge.syncGameSpeedToNative(this, scaleKey)
+                GameModifierBridge.syncAudioMixerToNative(this, scaleKey)
                 syncAllLocksToNative()
                 syncOverlayPreferences()
                 modifierOverlay?.refreshSpeedBadge()
                 lastSyncedConfigSeq = curSeq
             }
+            virtualGamepadView?.reloadAbxyLayout()
             applyGamepadProfile(GamepadBridge.loadProfile(this, currentGamepadProfileKey()))
             requestNativeRedrawSafely()
         } catch (_: Throwable) {
@@ -1504,6 +2477,7 @@ class XSystem4Activity : SDLActivity() {
         traceEditorReturn("onPause.begin")
         isActivityResumed = false
         dualScreenController?.onActivityPause()
+        developerDebugHud?.onPause()
         aiTranslatorOverlay?.onActivityPause()
         releaseActiveInputs()
         resetMovieSkipOverlay()
@@ -1523,7 +2497,7 @@ class XSystem4Activity : SDLActivity() {
                 GameModifierBridge.syncLockMaskFromNative(this, localSeq)
             }
         }
-        if (!isDestroying) {
+        if (!isDestroying && !isFinishing) {
             launchedSaveDir?.takeIf { it.isNotBlank() }?.let { dirPath ->
                 WebDavSaveSync.triggerBackgroundUploadAsync(this, java.io.File(dirPath))
             }
@@ -1535,15 +2509,36 @@ class XSystem4Activity : SDLActivity() {
     override fun onResume() {
         traceEditorReturn("onResume.begin")
         super.onResume()
+        // Re-read the cross-process setting every time so a change made in the hub or the
+        // in-game menu takes effect immediately when returning to the game.
+        try {
+            val enabled = GameScreenOn.isEnabled(this)
+            GameScreenOn.apply(window, enabled)
+            // On recent Android releases the first onResume can run before the window is
+            // focused. Re-apply after it is attached so the setting is honored from launch,
+            // not only after the user toggles it or unlocks the screen.
+            window.decorView.post {
+                if (!isFinishing && !isDestroyed) {
+                    GameScreenOn.apply(window, enabled)
+                }
+            }
+        } catch (_: Throwable) {
+        }
         isActivityResumed = true
         dualScreenController?.onActivityResume()
+        developerDebugHud?.onResume()
         aiTranslatorOverlay?.onActivityResume()
         if (isLegacySystem3Game) {
+            try {
+                reloadUpscalingFromConfig()
+            } catch (_: Throwable) {
+            }
             try {
                 val curSeq = GameModifierBridge.getConfigSeq(this)
                 if (curSeq != lastSyncedConfigSeq) {
                     syncAllLocksToNative()
                     modifierOverlay?.syncVisibility()
+                    syncScreenshotOverlayVisibility()
                     lastSyncedConfigSeq = curSeq
                 }
             } catch (_: Throwable) {
@@ -1554,19 +2549,25 @@ class XSystem4Activity : SDLActivity() {
             xsystem35Midi.onActivityResume()
         }
         try {
+            reloadUpscalingFromConfig()
+        } catch (_: Throwable) {
+        }
+        try {
             GameModifierBridge.syncNativeConfigPath(this)
+            val scaleKey = currentUiScaleGameKey()
             val curSeq = GameModifierBridge.getConfigSeq(this)
+            // Always re-sync per-font adjustments (stored in font_adjustments.json) so changes
+            // made in FontSettingsActivity while :game is alive apply immediately on resume.
+            syncUiScaleToNativeWithoutBlockingUi(scaleKey)
             if (curSeq != lastSyncedConfigSeq) {
-                val scaleKey = currentUiScaleGameKey()
-                if (!isSystem3xGame()) {
-                    GameModifierBridge.syncUiScaleToNative(this, scaleKey)
-                }
                 GameModifierBridge.syncGameSpeedToNative(this, scaleKey)
+                GameModifierBridge.syncAudioMixerToNative(this, scaleKey)
                 syncAllLocksToNative()
                 syncOverlayPreferences()
                 modifierOverlay?.refreshSpeedBadge()
                 lastSyncedConfigSeq = curSeq
             }
+            virtualGamepadView?.reloadAbxyLayout()
             applyGamepadProfile(GamepadBridge.loadProfile(this, currentGamepadProfileKey()))
             requestNativeRedrawSafely()
         } catch (_: Throwable) {
@@ -1633,8 +2634,17 @@ class XSystem4Activity : SDLActivity() {
             return
         }
         if (!isFinishing && !isDestroyed) {
+            // Re-apply after focus is granted (including after unlocking the screen), and
+            // once more after the focus pass has rebuilt the window/frame-rate attributes.
+            val enabled = GameScreenOn.isEnabled(this)
+            GameScreenOn.apply(window, enabled)
             restoreWindowAndFrameRate(reapplyStyle = true)
-            window.decorView.post { restoreWindowAndFrameRate(reapplyStyle = false) }
+            window.decorView.post {
+                restoreWindowAndFrameRate(reapplyStyle = false)
+                if (!isFinishing && !isDestroyed) {
+                    GameScreenOn.apply(window, enabled)
+                }
+            }
         }
     }
 
@@ -1735,17 +2745,17 @@ class XSystem4Activity : SDLActivity() {
         buttonTexts: Array<String?>,
         colors: IntArray?
     ): Int {
-        synchronized(messageboxSelection) {
-            messageboxSelection[0] = -1
-            messageboxDone = false
-        }
         if ((buttonFlags.size != buttonIds.size) && (buttonIds.size != buttonTexts.size)) {
             finishMessageBoxWait()
             return -1
         }
-        if (isFinishing || isDestroyed) {
-            finishMessageBoxWait()
-            return -1
+        synchronized(messageboxSelection) {
+            if (isDestroying || isFinishing || isDestroyed) {
+                messageboxDone = true
+                return -1
+            }
+            messageboxSelection[0] = -1
+            messageboxDone = false
         }
         val args = Bundle().apply {
             putInt("flags", flags)
@@ -1766,7 +2776,7 @@ class XSystem4Activity : SDLActivity() {
             }
         }
         synchronized(messageboxSelection) {
-            while (!messageboxDone) {
+            while (!messageboxDone && !isDestroying && !isFinishing && !isDestroyed) {
                 try {
                     @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
                     (messageboxSelection as Object).wait()
@@ -1775,12 +2785,12 @@ class XSystem4Activity : SDLActivity() {
                     return -1
                 }
             }
-            return messageboxSelection[0]
+            return if (isDestroying || isFinishing || isDestroyed) -1 else messageboxSelection[0]
         }
     }
 
     override fun messageboxCreateAndShow(args: Bundle) {
-        if (isFinishing || isDestroyed) {
+        if (isDestroying || isFinishing || isDestroyed) {
             finishMessageBoxWait()
             return
         }
@@ -2153,10 +3163,12 @@ class XSystem4Activity : SDLActivity() {
             return emptyArray()
         }
         GameCatalog.writeRunningGameRoot(this, gameRoot)
-        val devCfg = DeveloperConfig.load(this)
+        val devCfg = launchConfig
+        devCfg.applyRenderSettings(SDLActivity::nativeSetenv, DeveloperConfig.shaderCacheDir(this))
+        applyUpscalingEnvInternal(launchedUpscaling, SDLActivity::nativeSetenv)
         val crashLogPath = java.io.File(getExternalFilesDir(null) ?: filesDir, "crash.log").absolutePath
         SDLActivity.nativeSetenv("XSYSTEM4_CRASH_LOG_PATH", crashLogPath)
-        val aiLaunchCfg = AiTranslateConfig.load(this).effectiveForGame(currentAiTranslateGameKey())
+        val aiLaunchCfg = AiTranslateConfig.load(this).effectiveForGame(this, currentAiTranslateGameKey())
         if (aiLaunchCfg.enabled && aiLaunchCfg.isInjectMode) {
             SDLActivity.nativeSetenv("XSYSTEM4_AI_INJECT_FONTS", "1")
         }
@@ -2168,14 +3180,8 @@ class XSystem4Activity : SDLActivity() {
         if (devCfg.sdlVerboseLog) {
             SDLActivity.nativeSetenv("ALICEHUB_SDL_VERBOSE", "1")
         }
-        if (devCfg.glesDebugEnabled) {
-            SDLActivity.nativeSetenv("ALICEHUB_GLES_DEBUG", "1")
-        }
         if (devCfg.resumeTraceEnabled || devCfg.fullLogEnabled) {
             SDLActivity.nativeSetenv("ALICEHUB_RESUME_TRACE", "1")
-        }
-        if (devCfg.forceRgbaFbo) {
-            SDLActivity.nativeSetenv("ALICEHUB_FORCE_RGBA_FBO", "1")
         }
         val effectiveEngineLogLv = devCfg.effectiveEngineLogLevel()
         if (effectiveEngineLogLv > 0) {
@@ -2183,9 +3189,6 @@ class XSystem4Activity : SDLActivity() {
         }
         if (devCfg.sys35RendererOverride != DeveloperConfig.RENDERER_AUTO) {
             SDLActivity.nativeSetenv("ALICEHUB_2D_RENDERER", devCfg.sys35RendererOverride)
-        }
-        if (devCfg.vsyncOverride != DeveloperConfig.VSYNC_AUTO) {
-            SDLActivity.nativeSetenv("ALICEHUB_FORCE_VSYNC", devCfg.vsyncOverride)
         }
         if (devCfg.audioDriverOverride != DeveloperConfig.AUDIO_AUTO) {
             SDLActivity.nativeSetenv("SDL_AUDIODRIVER", devCfg.audioDriverOverride)
@@ -2220,19 +3223,41 @@ class XSystem4Activity : SDLActivity() {
         }
         val sys3x = isSystem3xGame()
         GameModifierBridge.markAlreadyLoaded(isSystem35 = sys3x)
+        val resolvedFontId = launchedGameFontId ?: FontAdjustments.fontIdForPath(this, launchedGameFont).also {
+            launchedGameFontId = it
+        }
         try {
             GameModifierBridge.syncNativeConfigPath(this)
             val scaleKey = currentUiScaleGameKey()
-            if (!sys3x) {
-                GameModifierBridge.syncUiScaleToNative(this, scaleKey)
-            }
+            GameModifierBridge.syncUiScaleToNativeWithFontId(this, scaleKey, launchedGameFont, resolvedFontId)
             GameModifierBridge.syncGameSpeedToNative(this, scaleKey)
+            GameModifierBridge.syncAudioMixerToNative(this, scaleKey)
             syncAllLocksToNative()
             lastSyncedConfigSeq = GameModifierBridge.getConfigSeq(this)
             activeGamepadProfile = GamepadBridge.loadAndSyncToNative(this, currentGamepadProfileKey())
         } catch (_: Throwable) {
         }
         if (sys3x) {
+            val scaleKey = currentUiScaleGameKey()
+            val fontId = resolvedFontId
+            // xsystem35 resets its typography overrides at startup and reads them back from
+            // these environment variables, so pass the active font's effective values directly.
+            SDLActivity.nativeSetenv(
+                "XSYS35_FONT_SCALE",
+                FontAdjustments.effectiveFontSizePercentForFontId(this, scaleKey, fontId).toString()
+            )
+            SDLActivity.nativeSetenv(
+                "XSYS35_LETTER_SPACING",
+                FontAdjustments.effectiveLetterSpacingPercentForFontId(this, scaleKey, fontId).toString()
+            )
+            SDLActivity.nativeSetenv(
+                "XSYS35_LINE_SPACING",
+                FontAdjustments.effectiveLineSpacingPercentForFontId(this, scaleKey, fontId).toString()
+            )
+            SDLActivity.nativeSetenv(
+                "XSYS35_OVERFLOW_GUARD",
+                if (FontAdjustments.effectiveOverflowGuardForFontId(this, scaleKey, fontId)) "1" else "0"
+            )
             val s35Gid = currentSystem35ModifierId()
             val s35ModGame = s35Gid ?: if (isEscalayerGame()) "escalayer" else ""
             SDLActivity.nativeSetenv("XSYSTEM35_MODIFIER_GAME", s35ModGame)
@@ -2290,6 +3315,53 @@ class XSystem4Activity : SDLActivity() {
         return finalArgs
     }
 
+    internal fun syncLockMasksFromNativeForExit() {
+        if (launchedGameRoot == null) return
+        try {
+            val localSeq = maxOf(lastSyncedConfigSeq, GameModifierBridge.getLastWrittenConfigSeq())
+            when {
+                isLegacySystem3Game -> Unit
+                isSystem3xGame() -> {
+                    val s35Gid = currentSystem35ModifierId()
+                    when {
+                        s35Gid != null -> GameModifierBridge.syncGenericS35LockMaskFromNative(this, s35Gid, localSeq)
+                        isEscalayerGame() -> GameModifierBridge.syncEscLockMaskFromNative(this, localSeq)
+                        else -> Unit
+                    }
+                }
+                else -> GameModifierBridge.syncLockMaskFromNative(this, localSeq)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    internal fun resumeNativeForCleanQuit() {
+        try {
+            resumeNativeThread()
+        } catch (_: Throwable) {
+        }
+        try {
+            SDLActivity.nativeResume()
+        } catch (_: Throwable) {
+        }
+    }
+
+    internal fun flushStateBeforeForceExit() {
+        isDestroying = true
+        aiTranslatorOverlay?.destroy()
+        aiTranslatorOverlay = null
+        if (launchedGameRoot != null) {
+            GameModifierBridge.clearActiveUiScaleGameKey()
+            syncLockMasksFromNativeForExit()
+        }
+        try {
+            if (!isLegacySystem3Game && isSystem3xGame()) {
+                xsystem35Midi.release()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun finish() {
         if (launchedGameRoot != null && isLegacySystem3Game) {
             GameCatalog.clearRunningGameRoot(this)
@@ -2302,6 +3374,7 @@ class XSystem4Activity : SDLActivity() {
         dualScreenController?.onActivityDestroy()
         dualScreenController = null
         releaseGameAudioFocus()
+        modifierOverlay?.cancelPendingForceExit()
         aiTranslatorOverlay?.destroy()
         aiTranslatorOverlay = null
         developerDebugHud?.detach()
@@ -2337,23 +3410,16 @@ class XSystem4Activity : SDLActivity() {
         activeInputWaitCanceller = null
         setCtrlSkipLatched(false)
         resetMovieSkipOverlay()
+        dismissScreenshotBanner()
         if (launchedGameRoot != null) {
             GameCatalog.clearRunningGameRoot(this)
             GameModifierBridge.clearActiveUiScaleGameKey()
+            syncLockMasksFromNativeForExit()
+            // Wake the per-game hub (main process) so its play button can switch to
+            // "Start Game" without polling; the :game process may finish tearing down
+            // after the hub Activity has already resumed.
             try {
-                val localSeq = maxOf(lastSyncedConfigSeq, GameModifierBridge.getLastWrittenConfigSeq())
-                when {
-                    isLegacySystem3Game -> Unit
-                    isSystem3xGame() -> {
-                        val s35Gid = currentSystem35ModifierId()
-                        when {
-                            s35Gid != null -> GameModifierBridge.syncGenericS35LockMaskFromNative(this, s35Gid, localSeq)
-                            isEscalayerGame() -> GameModifierBridge.syncEscLockMaskFromNative(this, localSeq)
-                            else -> Unit
-                        }
-                    }
-                    else -> GameModifierBridge.syncLockMaskFromNative(this, localSeq)
-                }
+                sendBroadcast(Intent(GameCatalog.ACTION_GAME_PROCESS_EXITED).setPackage(packageName))
             } catch (_: Throwable) {
             }
         }
@@ -2361,7 +3427,19 @@ class XSystem4Activity : SDLActivity() {
         virtualCursorView = null
         ctrlPill = null
         ctrlOverlayContainer = null
+        screenshotOverlayBtn = null
+        screenshotOverlayContainer = null
         modifierOverlay?.detach()
+        val sdlThread = mSDLThread
+        if (sdlThread != null && sdlThread.isAlive) {
+            // Dismissing the dedicated game task from Recents destroys an already-paused
+            // Activity. Request a direct native quit first so games with close hooks or
+            // quit confirmation dialogs exit cleanly without waiting for the watchdog,
+            // then wake SDL before SDLActivity joins the native thread.
+            GameModifierBridge.quitGame()
+            resumeNativeForCleanQuit()
+            armSdlDestroyWatchdog(sdlThread)
+        }
         try {
             // Let SDL stop and join its native thread before terminating the game process.
             super.onDestroy()
@@ -2387,7 +3465,13 @@ class XSystem4Activity : SDLActivity() {
                 return true
             }
             COMMAND_TOGGLE_CTRL_OVERLAY -> {
-                if (GameModifierBridge.isCtrlOverlayEnabled(this)) {
+                val lastCancel = lastTouchCancelledUptimeMs
+                val recentlyCancelled =
+                    lastCancel > 0L && (SystemClock.uptimeMillis() - lastCancel) in 0L until 250L
+                if (!recentlyCancelled &&
+                    GameModifierBridge.isCtrlOverlayEnabled(this) &&
+                    GameModifierBridge.isCtrlEdgeToggleEnabled(this)
+                ) {
                     toggleCtrlOverlay()
                 }
                 return true
@@ -2427,8 +3511,11 @@ class XSystem4Activity : SDLActivity() {
                             ensureOverlaysAttached()
                             modifierOverlay?.openMainMenu()
                         }
-                        GamepadBridge.EMU_SCREENSHOT -> captureGameScreenshot()
+                        GamepadBridge.EMU_SCREENSHOT -> captureCleanScreenshot()
                         GamepadBridge.EMU_OPEN_EDITOR -> enterLayoutEditorMode()
+                        GamepadBridge.EMU_QUICKSAVE -> triggerQuickSaveShortcut(isLoad = false)
+                        GamepadBridge.EMU_QUICKLOAD -> triggerQuickSaveShortcut(isLoad = true)
+                        GamepadBridge.EMU_TOGGLE_ABXY_SWAP -> virtualGamepadView?.toggleAbxySwap()
                     }
                     GAMEPAD_UI_CONTROLLER_COUNT -> {
                         nativePadCount = arg
@@ -2484,14 +3571,18 @@ class XSystem4Activity : SDLActivity() {
             }
             var dlg: AlertDialog? = null
             try {
-                val input = EditText(this).apply {
+                val uiCtx = AppSettings.wrapDialogContext(this)
+                val input = EditText(uiCtx).apply {
                     inputType = InputType.TYPE_CLASS_TEXT
+                    textSize = 15f
+                    setTextColor(uiCtx.getColor(R.color.ui_text_primary))
+                    setHintTextColor(uiCtx.getColor(R.color.ui_text_tertiary))
                     setText(oldVal)
                     setSelection(text.length)
                 }
-                val dialog = AlertDialog.Builder(this)
+                val dialog = AlertDialog.Builder(uiCtx)
                     .setMessage(msg)
-                    .setView(input)
+                    .setView(UiKit.dialogContent(uiCtx, input))
                     .setPositiveButton(R.string.ok) { _, _ ->
                         val s = input.text.toString()
                         val bounded = if (maxLen <= 0) "" else if (s.length <= maxLen) s else s.substring(0, maxLen)
@@ -2513,6 +3604,7 @@ class XSystem4Activity : SDLActivity() {
                 dlg = dialog
                 activeInputDialog = dialog
                 dialog.show()
+                UiKit.tintAlertDialog(dialog, currentGameAccentColor())
             } catch (e: WindowManager.BadTokenException) {
                 Log.w("XSystem4Activity", "Cannot show inputString dialog: invalid window token", e)
                 if (activeInputDialog === dlg) {
@@ -2574,19 +3666,23 @@ class XSystem4Activity : SDLActivity() {
             }
             var dlg: AlertDialog? = null
             try {
+                val uiCtx = AppSettings.wrapDialogContext(this)
                 val inputView: View
                 val readValue: () -> Int
                 if (low < 0) {
-                    val edit = EditText(this).apply {
+                    val edit = EditText(uiCtx).apply {
                         inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
+                        textSize = 15f
+                        setTextColor(uiCtx.getColor(R.color.ui_text_primary))
+                        setHintTextColor(uiCtx.getColor(R.color.ui_text_tertiary))
                         setText(clampedInit.toString())
                         setSelection(text.length)
                         hint = "$low .. $high"
                     }
-                    inputView = edit
+                    inputView = UiKit.dialogContent(uiCtx, edit)
                     readValue = { parseClampedInputNumber(edit.text?.toString(), low, high, clampedInit) }
                 } else {
-                    val picker = NumberPicker(this).apply {
+                    val picker = NumberPicker(uiCtx).apply {
                         minValue = low
                         maxValue = high
                         this.value = clampedInit
@@ -2597,7 +3693,7 @@ class XSystem4Activity : SDLActivity() {
                         picker.value.coerceIn(low, high)
                     }
                 }
-                val dialog = AlertDialog.Builder(this)
+                val dialog = AlertDialog.Builder(uiCtx)
                     .setMessage(msg)
                     .setView(inputView)
                     .setPositiveButton(R.string.ok) { _, _ ->
@@ -2619,6 +3715,7 @@ class XSystem4Activity : SDLActivity() {
                 dlg = dialog
                 activeInputDialog = dialog
                 dialog.show()
+                UiKit.tintAlertDialog(dialog, currentGameAccentColor())
             } catch (e: WindowManager.BadTokenException) {
                 Log.w("XSystem4Activity", "Cannot show inputNumber dialog: invalid window token", e)
                 if (activeInputDialog === dlg) {

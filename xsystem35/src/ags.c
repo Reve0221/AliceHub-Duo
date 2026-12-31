@@ -219,7 +219,7 @@ void ags_getDisplayInfo(enum ags_display display, int *width, int *height, int *
 		*width = dm.w;
 		*height = dm.h;
 		*depth = SDL_BITSPERPIXEL(dm.format);
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 		// Mobile UIKit/Android logical display modes can report heights < 600 (e.g. iPhone landscape),
 		// causing titles like Oudou Yuusha to emit a spurious 800x600 desktop requirement dialog.
 		if (*width < 800) *width = 800;
@@ -243,7 +243,7 @@ void ags_getDisplayInfo(enum ags_display display, int *width, int *height, int *
 		*width = dm.w;
 		*height = dm.h;
 		*depth = SDL_BITSPERPIXEL(dm.format);
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 		if (*width < 800) *width = 800;
 		if (*height < 600) *height = 600;
 		if (*depth < 16) *depth = 32;
@@ -491,6 +491,11 @@ int ags_drawStringUtf8(int x, int y, const char *utf8, int col, int size, SDL_Re
 		rect_out->y = r.y + adj.y;
 		rect_out->w = r.w + adj.w;
 		rect_out->h = r.h + adj.h;
+	}
+	if (font_get_user_letter_spacing() < FONT_USER_LETTER_SPACING_DEFAULT) {
+		int adv = r.w;
+		font_measure_text(font, utf8, -1, font_get_antialias(), &adv, NULL);
+		return adv;
 	}
 	return r.w;
 }

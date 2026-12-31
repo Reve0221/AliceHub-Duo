@@ -318,15 +318,16 @@ uint8_t *utf2sjis(const uint8_t *src) {
 
 uint8_t *utf2gbk(const uint8_t *src) {
 	ensure_unicode_to_gbk();
-	uint8_t *dst = malloc(strlen((const char *)src) + 1);
+	const char *input = (const char *)src;
+	uint8_t *dst = malloc(strlen(input) + 1);
 	uint8_t *dstp = dst;
 
-	while (*src) {
-		if (*src <= 0x7f) {
-			*dstp++ = *src++;
+	while (*input) {
+		if ((unsigned char)*input <= 0x7f) {
+			*dstp++ = *input++;
 			continue;
 		}
-		int u = utf8_next_codepoint((const char **)&src);
+		int u = utf8_next_codepoint(&input);
 		uint16_t gbk = (u > 0 && u < 65536) ? unicode_to_gbk_tbl[u] : 0;
 		if (gbk) {
 			*dstp++ = (uint8_t)(gbk >> 8);
@@ -875,6 +876,15 @@ int utf8_next_codepoint(const char **msg) {
 	}
 	*msg = (const char *)s;
 	return code;
+}
+
+// strGetCharType should use the same display columns as strGetLengthASCII.
+int cjk_char_width(const char *s, CharacterEncoding enc) {
+	if (!s || !*s)
+		return 0;
+	if (enc == UTF8)
+		return unicode_is_halfwidth(utf8_next_codepoint(&s)) ? 1 : 2;
+	return advance_char(s, enc) - s;
 }
 
 int cjk_display_width(const char *s, CharacterEncoding enc) {

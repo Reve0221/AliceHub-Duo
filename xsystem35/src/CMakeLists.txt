@@ -5,6 +5,7 @@ add_library(src_lib STATIC
   ald_manager.c
   alpha_plane.c
   audio_meta.c
+  bgm_loop.c
   bmp.c
   cache.c
   cali.c
@@ -29,11 +30,14 @@ target_include_directories(src_lib PRIVATE .)
 
 if (ALICEHUB_IOS)
   add_library(xsystem35 STATIC)
-elseif (ANDROID)
+elseif (ANDROID OR ALICEHUB_OHOS)
   add_library(xsystem35 SHARED)
+  if (ALICEHUB_OHOS)
+    set_target_properties(xsystem35 PROPERTIES C_VISIBILITY_PRESET default)
+  endif()
 else()
   add_executable(xsystem35)
-  if (WIN32)
+  if (WIN32 AND NOT ALICEHUB_WINDOWS)
     target_link_options(xsystem35 PRIVATE -static)
   endif()
 endif()
@@ -41,6 +45,11 @@ endif()
 target_compile_options(xsystem35 PRIVATE -Wno-pointer-sign $<$<CONFIG:Debug>:-Wall>)
 target_include_directories(xsystem35 PRIVATE .)
 target_link_libraries(xsystem35 PRIVATE src_lib)
+
+if (NOT EMSCRIPTEN)
+  target_sources(xsystem35 PRIVATE ../../cmake/sdl_upscaler.c)
+  target_compile_definitions(xsystem35 PRIVATE ALICEHUB_SDL_UPSCALER)
+endif()
 
 target_sources(xsystem35 PRIVATE
   ags.c
@@ -123,7 +132,7 @@ if (EMSCRIPTEN)
   target_sources(xsystem35 PRIVATE midi.emscripten.c)
 elseif (ANDROID)
   target_sources(xsystem35 PRIVATE midi.android.c)
-elseif (ALICEHUB_IOS OR NINTENDO_SWITCH OR ALICEHUB_LINUX)
+elseif (ALICEHUB_IOS OR NINTENDO_SWITCH OR ALICEHUB_LINUX OR ALICEHUB_OHOS)
   target_sources(xsystem35 PRIVATE midi.tsf.c)
 else()
   target_sources(xsystem35 PRIVATE midi.sdlmixer.c)
@@ -159,26 +168,28 @@ if (TARGET sdl_mixer)
 endif()
 
 if (EMSCRIPTEN)
+  option(XSYSTEM35_EMIT_TSD "Emit TypeScript declaration file" OFF)
+  target_sources(xsystem35 PRIVATE escalayer_modifier.c cJSON.c)
   target_link_libraries(xsystem35 PRIVATE idbfs.js)
 
   # Without optimizations, Asyncify generates very large code.
-  list(APPEND CMAKE_EXE_LINKER_FLAGS_DEBUG "-O1")
+  target_link_options(xsystem35 PRIVATE $<$<CONFIG:Release>:-O3> $<$<CONFIG:Debug>:-O1>)
 
   if (JSPI)
     target_link_options(xsystem35 PRIVATE
       -sJSPI
-      -sJSPI_IMPORTS=wait_vsync
+      -sJSPI_IMPORTS=wait_vsync,wasi_snapshot_preview1.fd_read,wasi_snapshot_preview1.fd_pread
       )
   else()
+    # NOTE: Do NOT enable -sASYNCIFY_IGNORE_INDIRECT=1 for xsystem35:
+    # musl stdio fread() invokes FILE::read (__stdio_read -> fd_read) indirectly and
+    # muscd_start() invokes prv.cddev->start() indirectly on LAZYFS-backed *SA/*BA.ALD archives.
     target_link_options(xsystem35 PRIVATE
       -sASYNCIFY=1
-      -sASYNCIFY_IGNORE_INDIRECT=1
+      -sASYNCIFY_STACK_SIZE=131072
+      -sSUPPORT_LONGJMP=wasm
       -sASYNCIFY_REMOVE=SDL_Delay
-      -sASYNCIFY_IMPORTS=wait_vsync
-      # Functions that call an asynchronous function via a function pointer must
-      # be added to ASYNCIFY_ADD, even if it had a direct call to another
-      # asynchronous function, so that the indirect call itself is instrumented.
-      -sASYNCIFY_ADD=commands2F60,nact_main,send_agsevent,cb_waitkey_sprite,modal_run
+      -sASYNCIFY_IMPORTS=wait_vsync,wasi_snapshot_preview1.fd_read,wasi_snapshot_preview1.fd_pread
       )
   endif()
 
@@ -187,11 +198,14 @@ if (EMSCRIPTEN)
     -sMODULARIZE=1
     -sEXPORT_ES6=1
     -sALLOW_MEMORY_GROWTH=1
+    -sINITIAL_MEMORY=33554432
     -sNO_EXIT_RUNTIME=1
-    -sEXPORTED_FUNCTIONS=_main,_malloc
-    -sEXPORTED_RUNTIME_METHODS=FS,IDBFS,HEAPU8,HEAP16,getValue,addRunDependency,removeRunDependency,stringToUTF8OnStack
-    --emit-tsd=xsystem35.d.ts
+    -sEXPORTED_FUNCTIONS=_main,_malloc,_free
+    -sEXPORTED_RUNTIME_METHODS=FS,IDBFS,ENV,Asyncify,callMain,HEAPU8,HEAP16,HEAP32,UTF8ToString,stringToUTF8,stringToUTF8OnStack,getValue,addRunDependency,removeRunDependency,ccall,cwrap
     )
+  if (XSYSTEM35_EMIT_TSD)
+    target_link_options(xsystem35 PRIVATE --emit-tsd=xsystem35.d.ts)
+  endif()
 
 elseif (ANDROID)
   target_sources(xsystem35 PRIVATE alicehub_bridge.c escalayer_modifier.c cJSON.c)
@@ -203,6 +217,11 @@ elseif (ALICEHUB_IOS)
   target_sources(xsystem35 PRIVATE alicehub_bridge.c escalayer_modifier.c cJSON.c)
   install(TARGETS xsystem35 src_lib ARCHIVE DESTINATION lib)
   install(FILES xsystem35_main.h DESTINATION include)
+
+elseif (ALICEHUB_OHOS)
+  target_sources(xsystem35 PRIVATE alicehub_bridge.c escalayer_modifier.c cJSON.c)
+  target_link_libraries(xsystem35 PRIVATE hilog_ndk.z)
+  install(TARGETS xsystem35 LIBRARY DESTINATION lib)
 
 elseif (NINTENDO_SWITCH)
   include(../../cmake/switch/Packaging.cmake)
@@ -231,13 +250,32 @@ elseif (ALICEHUB_LINUX)
     ../../cmake/switch/hub/runtime_capture.c
     ../../cmake/switch/hub/controller_profile.c
     ../../cmake/switch/hub/controller_runtime.c
-    ../../cmake/switch/hub/model.c
-    ../../cmake/switch/hub/platform_linux.c)
+    ../../cmake/switch/hub/model.c)
+  if (ALICEHUB_WINDOWS)
+    target_sources(xsystem35 PRIVATE ../../cmake/switch/hub/platform_win32.c)
+  elseif (ALICEHUB_VITA)
+    target_sources(xsystem35 PRIVATE
+      ../../cmake/switch/hub/platform_vita.c
+      ../../cmake/vita/vita_engine_entry.c)
+    target_compile_options(src_lib PRIVATE -ffunction-sections -fdata-sections)
+    target_compile_options(xsystem35 PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(xsystem35 PRIVATE -Wl,--gc-sections)
+  else()
+    target_sources(xsystem35 PRIVATE ../../cmake/switch/hub/platform_linux.c)
+    if (ALICEHUB_MACOS)
+      target_sources(xsystem35 PRIVATE alicehub_bridge.c)
+    endif()
+  endif()
   target_include_directories(xsystem35 PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/switch"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/switch/hub")
   target_link_libraries(xsystem35 PRIVATE freetype2 PNG::PNG JPEG::JPEG Threads::Threads)
+  if (ALICEHUB_WINDOWS)
+    target_link_libraries(xsystem35 PRIVATE Iconv::Iconv shell32 ole32 uuid ws2_32 comdlg32 gdi32 user32 winmm)
+  elseif (ALICEHUB_VITA)
+    target_link_libraries(xsystem35 PRIVATE bz2 vorbisfile vorbisenc vorbis ogg opus mpg123 FLAC stdc++)
+  endif()
   install(TARGETS xsystem35 RUNTIME DESTINATION bin)
   install(DIRECTORY "${PROJECT_SOURCE_DIR}/fonts" "${PROJECT_SOURCE_DIR}/soundfonts"
     DESTINATION share/alicehub/xsystem35)
@@ -288,6 +326,7 @@ else()  # non-emscripten, non-android
     music_cdrom.c
     cdrom.bgm.c
     bgm.sdlmixer.c
+    bgm_loop.c
     )
   target_compile_options(music_cdrom_tests PRIVATE -Wno-pointer-sign -Wall)
   target_include_directories(music_cdrom_tests PRIVATE . ${SDL_INCLUDE_DIRS})

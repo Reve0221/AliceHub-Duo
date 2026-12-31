@@ -18,6 +18,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
+#include <SDL.h>
 #include <cglm/cglm.h>
 
 #include "system4.h"
@@ -41,6 +42,7 @@
 static struct parts_context live_context = {
 	.list = TAILQ_HEAD_INITIALIZER(live_context.list),
 	.dirty = TAILQ_HEAD_INITIALIZER(live_context.dirty),
+	.scrollbars = TAILQ_HEAD_INITIALIZER(live_context.scrollbars),
 	.next_free_no = 1000010000,
 };
 struct parts_context *parts_current = &live_context;
@@ -100,6 +102,8 @@ static void parts_init(struct parts *parts)
 	parts->linked_from = -1;
 	TAILQ_INIT(&parts->children);
 	TAILQ_INIT(&parts->motion);
+	parts->transform_dirty = true;
+	parts->subtree_dirty = true;
 	glm_mat4_identity(parts->committed_matrix);
 }
 
@@ -114,6 +118,9 @@ static struct parts *parts_alloc(void)
 void parts_component_dirty(struct parts *parts)
 {
 	parts_render_gen++;
+	parts_mark_transform_dirty(parts);
+	if (parts_subtree_has_text(parts))
+		parts_text_layout_dirty();
 	if (parts->dirty)
 		return;
 	parts->dirty = true;
@@ -145,19 +152,19 @@ static void parts_list_insert(struct parts *parts)
 {
 	int z = parts_get_sprite_z(parts);
 	int z2 = parts_get_sprite_z2(parts);
+	int sort_y = 0, sort_x = 0;
+	parts_get_sort_pos(parts, &sort_y, &sort_x);
 	parts->sp.z = z;
 	parts->sp.z2 = z2;
-	struct parts *p;
-	PARTS_LIST_FOREACH_REVERSE(p) {
-		int pz = parts_get_sprite_z(p);
-		int pz2 = parts_get_sprite_z2(p);
-		if (pz < z || (pz == z && pz2 <= z2)) {
-			TAILQ_INSERT_AFTER(&parts_list, p, parts, parts_list_entry);
-			goto done;
-		}
-	}
-	TAILQ_INSERT_HEAD(&parts_list, parts, parts_list_entry);
-done:
+	parts->sp.use_pos_z_tiebreak = parts_v2;
+	parts->sp.z_sort_y = sort_y;
+	parts->sp.z_sort_x = sort_x;
+	parts->z_seq = ++parts_current->next_z_seq;
+	parts->sp.z_seq = parts->z_seq;
+	struct parts *tail = TAILQ_EMPTY(&parts_list) ? NULL : TAILQ_LAST(&parts_list, parts_list_head);
+	TAILQ_INSERT_TAIL(&parts_list, parts, parts_list_entry);
+	if (tail && !parts_current->z_dirty && !parts_list_le(tail, parts))
+		parts_current->z_dirty = true;
 	parts_engine_dirty();
 	if (!parts_current->background)
 		scene_register_sprite(&parts->sp);
@@ -173,19 +180,66 @@ void parts_list_resort(struct parts *parts)
 {
 	int z = parts_get_sprite_z(parts);
 	int z2 = parts_get_sprite_z2(parts);
-	struct parts *prev = TAILQ_PREV(parts, parts_list_head, parts_list_entry);
-	struct parts *next = TAILQ_NEXT(parts, parts_list_entry);
-	bool ok_prev = !prev || prev->sp.z < z || (prev->sp.z == z && prev->sp.z2 <= z2);
-	bool ok_next = !next || next->sp.z > z || (next->sp.z == z && next->sp.z2 >= z2);
-	if (ok_prev && ok_next &&
-			(parts_current->background || scene_sprite_check_z_order(&parts->sp, z, z2))) {
-		parts->sp.z = z;
-		parts->sp.z2 = z2;
+	int sort_y = 0, sort_x = 0;
+	parts_get_sort_pos(parts, &sort_y, &sort_x);
+	bool use_pos = parts_v2;
+	bool z_changed = (parts->sp.z != z || parts->sp.z2 != z2);
+	bool pos_changed = (parts->sp.use_pos_z_tiebreak != use_pos
+			|| parts->sp.z_sort_y != sort_y
+			|| parts->sp.z_sort_x != sort_x);
+	if (!z_changed && !pos_changed) {
 		parts_engine_dirty();
 		return;
 	}
-	parts_list_remove(parts);
-	parts_list_insert(parts);
+	if (!parts_current->z_dirty) {
+		struct parts *prev = TAILQ_PREV(parts, parts_list_head, parts_list_entry);
+		struct parts *next = TAILQ_NEXT(parts, parts_list_entry);
+		int old_z = parts->sp.z;
+		int old_z2 = parts->sp.z2;
+		int old_sy = parts->sp.z_sort_y;
+		int old_sx = parts->sp.z_sort_x;
+		bool old_up = parts->sp.use_pos_z_tiebreak;
+		uint64_t old_seq = parts->z_seq;
+		uint64_t new_seq = z_changed ? parts_current->next_z_seq + 1 : old_seq;
+		parts->sp.z = z;
+		parts->sp.z2 = z2;
+		parts->sp.use_pos_z_tiebreak = use_pos;
+		parts->sp.z_sort_y = sort_y;
+		parts->sp.z_sort_x = sort_x;
+		parts->z_seq = new_seq;
+		parts->sp.z_seq = new_seq;
+		bool ok_prev = !prev || parts_list_le(prev, parts);
+		bool ok_next = !next || parts_list_le(parts, next);
+		if (ok_prev && ok_next &&
+				(parts_current->background || scene_sprite_check_z_order(&parts->sp, z, z2))) {
+			if (z_changed)
+				parts_current->next_z_seq = new_seq;
+			parts_engine_dirty();
+			return;
+		}
+		parts->sp.z = old_z;
+		parts->sp.z2 = old_z2;
+		parts->sp.use_pos_z_tiebreak = old_up;
+		parts->sp.z_sort_y = old_sy;
+		parts->sp.z_sort_x = old_sx;
+		parts->z_seq = old_seq;
+		parts->sp.z_seq = old_seq;
+	}
+	parts->sp.use_pos_z_tiebreak = use_pos;
+	parts->sp.z_sort_y = sort_y;
+	parts->sp.z_sort_x = sort_x;
+	if (z_changed) {
+		parts->z_seq = ++parts_current->next_z_seq;
+		parts->sp.z_seq = parts->z_seq;
+	}
+	parts_current->z_dirty = true;
+	if (!parts_current->background) {
+		scene_set_sprite_z2(&parts->sp, z, z2);
+	} else {
+		parts->sp.z = z;
+		parts->sp.z2 = z2;
+	}
+	parts_engine_dirty();
 }
 
 struct parts *parts_try_get(int parts_no)
@@ -228,6 +282,7 @@ struct parts *parts_get(int parts_no)
 		if (parent) {
 			parts->parent = parent;
 			TAILQ_INSERT_TAIL(&parent->children, parts, child_list_entry);
+			parts_mark_subtree_dirty(parent);
 			parts_component_dirty(parts);
 		}
 	}
@@ -248,29 +303,40 @@ void parts_common_free_alpha_mask(struct parts_common *common)
 }
 
 static void build_alpha_mask_bits(const uint8_t *rgba, int w, int h, bool has_alpha,
-		uint8_t **mask_out, int *aw_out, int *ah_out)
+		uint8_t **mask_out, int *aw_out, int *ah_out, bool *all_255_out)
 {
 	*mask_out = NULL;
 	*aw_out = 0;
 	*ah_out = 0;
+	if (all_255_out)
+		*all_255_out = false;
 	if (w <= 0 || h <= 0)
 		return;
 	if (!has_alpha || !rgba) {
 		*aw_out = -1;
 		*ah_out = -1;
+		if (all_255_out)
+			*all_255_out = !has_alpha;
 		return;
 	}
 	size_t n = (size_t)w * (size_t)h;
+	bool all_255 = true;
 	size_t first_zero = n;
 	for (size_t i = 0; i < n; i++) {
-		if (rgba[i * 4 + 3] == 0) {
-			first_zero = i;
-			break;
+		uint8_t a = rgba[i * 4 + 3];
+		if (a != 255) {
+			all_255 = false;
+			if (a == 0) {
+				first_zero = i;
+				break;
+			}
 		}
 	}
 	if (first_zero == n) {
 		*aw_out = -1;
 		*ah_out = -1;
+		if (all_255_out)
+			*all_255_out = all_255;
 		return;
 	}
 	size_t nr_bytes = (n + 7) >> 3;
@@ -309,7 +375,7 @@ static void parts_common_build_alpha_mask(struct parts_common *common,
 {
 	parts_common_free_alpha_mask(common);
 	build_alpha_mask_bits(rgba, w, h, has_alpha,
-			&common->alpha_mask, &common->alpha_w, &common->alpha_h);
+			&common->alpha_mask, &common->alpha_w, &common->alpha_h, NULL);
 }
 
 void parts_common_set_alpha_from_cg(struct parts_common *common, const struct cg *cg)
@@ -325,9 +391,11 @@ void parts_common_set_alpha_from_cg(struct parts_common *common, const struct cg
 #define PARTS_CG_HASH_BUCKETS 2048
 
 #ifndef PARTS_CG_IDLE_VRAM_BUDGET
-#if defined(__SWITCH__)
+#if defined(__vita__)
+#define PARTS_CG_IDLE_VRAM_BUDGET (24u * 1024u * 1024u)
+#elif defined(__SWITCH__)
 #define PARTS_CG_IDLE_VRAM_BUDGET (48u * 1024u * 1024u)
-#elif defined(__ANDROID__) || defined(ALICEHUB_IOS)
+#elif defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 #define PARTS_CG_IDLE_VRAM_BUDGET (96u * 1024u * 1024u)
 #else
 #define PARTS_CG_IDLE_VRAM_BUDGET (192u * 1024u * 1024u)
@@ -335,9 +403,11 @@ void parts_common_set_alpha_from_cg(struct parts_common *common, const struct cg
 #endif
 
 #ifndef PARTS_CG_IDLE_MAX_COUNT
-#if defined(__SWITCH__)
+#if defined(__vita__)
+#define PARTS_CG_IDLE_MAX_COUNT 64
+#elif defined(__SWITCH__)
 #define PARTS_CG_IDLE_MAX_COUNT 128
-#elif defined(__ANDROID__) || defined(ALICEHUB_IOS)
+#elif defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 #define PARTS_CG_IDLE_MAX_COUNT 256
 #else
 #define PARTS_CG_IDLE_MAX_COUNT 512
@@ -539,6 +609,17 @@ void parts_configure_switch_memory_budgets(bool applet_mode)
 		applet_mode ? 6 : 16);
 }
 
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
+void parts_evict_idle_caches(void)
+{
+	if (!SDL_GL_GetCurrentContext())
+		return;
+	parts_cg_asset_evict_idle(0, 0);
+	parts_flat_evict_idle_all();
+	parts_cproc_cache_clear();
+}
+#endif
+
 static struct parts_cg_asset *parts_cg_asset_find_by_name(const char *name)
 {
 	if (!name || !name[0])
@@ -573,12 +654,48 @@ static struct parts_cg_asset *parts_cg_asset_find_by_id(int cg_no)
 	return NULL;
 }
 
+#if defined(__GNUC__) && defined(__ELF__)
+extern void gfx_init_texture_with_cg_ex(struct texture *t, struct cg *cg,
+		const uint8_t *prebuilt_alpha_mask, size_t prebuilt_alpha_mask_size,
+		bool prebuilt_all_opaque) __attribute__((weak));
+extern void gfx_texture_set_backup_priority(struct texture *t,
+		enum gfx_texture_backup_priority priority) __attribute__((weak));
+#endif
+
+static void parts_mark_reloadable_texture(struct texture *t)
+{
+#if defined(__GNUC__) && defined(__ELF__)
+	void (*volatile fn)(struct texture *, enum gfx_texture_backup_priority) = gfx_texture_set_backup_priority;
+	if (fn)
+		fn(t, GFX_TEX_BACKUP_RELOADABLE);
+#else
+	gfx_texture_set_backup_priority(t, GFX_TEX_BACKUP_RELOADABLE);
+#endif
+}
+
+static void parts_init_texture_with_cg(struct texture *t, struct cg *cg,
+		const uint8_t *prebuilt_alpha_mask, size_t prebuilt_alpha_mask_size,
+		bool prebuilt_all_opaque)
+{
+#if defined(__GNUC__) && defined(__ELF__)
+	if (gfx_init_texture_with_cg_ex) {
+		gfx_init_texture_with_cg_ex(t, cg, prebuilt_alpha_mask,
+				prebuilt_alpha_mask_size, prebuilt_all_opaque);
+		return;
+	}
+	gfx_init_texture_with_cg(t, cg);
+#else
+	gfx_init_texture_with_cg_ex(t, cg, prebuilt_alpha_mask,
+			prebuilt_alpha_mask_size, prebuilt_all_opaque);
+#endif
+}
+
 static struct parts_cg_asset *parts_cg_asset_create_from_cg_with_mask(struct cg *cg, int cg_no,
 		const char *name, uint64_t archive_gen, bool insert_tables,
-		bool has_prebuilt_mask, uint8_t *alpha_mask, int alpha_w, int alpha_h)
+		bool has_prebuilt_mask, uint8_t *alpha_mask, int alpha_w, int alpha_h,
+		bool alpha_all_opaque)
 {
 	struct parts_cg_asset *asset = xcalloc(1, sizeof(*asset));
-	gfx_init_texture_with_cg(&asset->texture, cg);
 	asset->w = cg->metrics.w;
 	asset->h = cg->metrics.h;
 	asset->has_alpha = cg->metrics.has_alpha;
@@ -589,6 +706,7 @@ static struct parts_cg_asset *parts_cg_asset_create_from_cg_with_mask(struct cg 
 	asset->vram_bytes = (asset->w > 0 && asset->h > 0)
 		? (size_t)asset->w * (size_t)asset->h * 4u : 0u;
 	asset->alpha_mask_built = true;
+	bool all_opaque = alpha_all_opaque;
 	if (has_prebuilt_mask) {
 		asset->alpha_mask = alpha_mask;
 		asset->alpha_w = alpha_w;
@@ -596,8 +714,13 @@ static struct parts_cg_asset *parts_cg_asset_create_from_cg_with_mask(struct cg 
 	} else {
 		build_alpha_mask_bits(cg->pixels, cg->metrics.w, cg->metrics.h,
 				cg->metrics.has_alpha, &asset->alpha_mask,
-				&asset->alpha_w, &asset->alpha_h);
+				&asset->alpha_w, &asset->alpha_h, &all_opaque);
 	}
+	size_t mask_bytes = (asset->alpha_mask && asset->alpha_w > 0 && asset->alpha_h > 0)
+		? (((size_t)asset->alpha_w * (size_t)asset->alpha_h + 7u) >> 3) : 0u;
+	parts_init_texture_with_cg(&asset->texture, cg, asset->alpha_mask, mask_bytes, all_opaque);
+	if ((asset->name && asset->name[0]) || asset->cg_no > 0)
+		parts_mark_reloadable_texture(&asset->texture);
 	asset->refcount = 1;
 	TAILQ_INSERT_TAIL(&cg_asset_all, asset, all_entry);
 	if (insert_tables)
@@ -609,7 +732,7 @@ static struct parts_cg_asset *parts_cg_asset_create_from_cg(struct cg *cg, int c
 		const char *name, uint64_t archive_gen, bool insert_tables)
 {
 	return parts_cg_asset_create_from_cg_with_mask(cg, cg_no, name, archive_gen,
-			insert_tables, false, NULL, 0, 0);
+			insert_tables, false, NULL, 0, 0, false);
 }
 
 static void parts_cg_asset_ensure_alpha_mask(struct parts_cg_asset *asset)
@@ -630,7 +753,7 @@ static void parts_cg_asset_ensure_alpha_mask(struct parts_cg_asset *asset)
 		uint8_t *pixels = gfx_get_pixels(&asset->texture);
 		if (pixels) {
 			build_alpha_mask_bits(pixels, asset->texture.w, asset->texture.h, true,
-					&asset->alpha_mask, &asset->alpha_w, &asset->alpha_h);
+					&asset->alpha_mask, &asset->alpha_w, &asset->alpha_h, NULL);
 			free(pixels);
 			return;
 		}
@@ -644,12 +767,42 @@ static void parts_cg_asset_ensure_alpha_mask(struct parts_cg_asset *asset)
 		cg = asset_cg_load(asset->cg_no);
 	if (cg) {
 		build_alpha_mask_bits(cg->pixels, cg->metrics.w, cg->metrics.h, cg->metrics.has_alpha,
-				&asset->alpha_mask, &asset->alpha_w, &asset->alpha_h);
+				&asset->alpha_mask, &asset->alpha_w, &asset->alpha_h, NULL);
 		cg_free(cg);
 	} else {
 		asset->alpha_w = -1;
 		asset->alpha_h = -1;
 	}
+}
+
+/* Detection rectangles can outlive their source texture. Copy the compact
+ * mask, never the texture or an unowned pointer into the idle cache. */
+static bool parts_load_detection_mask(struct parts_common *common, const char *name, int *w, int *h)
+{
+	parts_cg_cache_sync_archive_gen();
+	struct parts_cg_asset *asset = parts_cg_asset_find_by_name(name);
+	if (asset && asset->alpha_mask_built && asset->alpha_w != 0) {
+		parts_common_free_alpha_mask(common);
+		common->alpha_w = asset->alpha_w;
+		common->alpha_h = asset->alpha_h;
+		if (asset->alpha_mask) {
+			size_t bytes = ((size_t)asset->alpha_w * asset->alpha_h + 7) / 8;
+			common->alpha_mask = xmalloc(bytes);
+			memcpy(common->alpha_mask, asset->alpha_mask, bytes);
+		}
+		*w = asset->w;
+		*h = asset->h;
+		return true;
+	}
+	int cg_no;
+	struct cg *cg = asset_cg_load_by_name(name, &cg_no);
+	if (!cg)
+		return false;
+	parts_common_set_alpha_from_cg(common, cg);
+	*w = cg->metrics.w;
+	*h = cg->metrics.h;
+	cg_free(cg);
+	return true;
 }
 
 bool parts_common_check_alpha(struct parts_state *state, int px, int py)
@@ -673,12 +826,8 @@ bool parts_common_check_alpha(struct parts_state *state, int px, int py)
 	if (common->alpha_w == 0) {
 		if (state->type == PARTS_RECT_DETECTION && state->rect.is_cg_detection
 				&& state->rect.cg_name && state->rect.cg_name->size > 0) {
-			int cg_no;
-			struct cg *cg = asset_cg_load_by_name(state->rect.cg_name->text, &cg_no);
-			if (cg) {
-				parts_common_set_alpha_from_cg(common, cg);
-				cg_free(cg);
-			} else {
+			int w, h;
+			if (!parts_load_detection_mask(common, state->rect.cg_name->text, &w, &h)) {
 				common->alpha_w = -1;
 				common->alpha_h = -1;
 			}
@@ -835,6 +984,7 @@ struct parts_cg_async_job {
 	uint8_t *alpha_mask;
 	int alpha_w, alpha_h;
 	bool alpha_mask_built;
+	bool alpha_all_opaque;
 	bool sync_claimed;
 	size_t decoded_bytes;
 	struct parts_cg_async_target *targets;
@@ -843,10 +993,13 @@ struct parts_cg_async_job {
 	struct parts_cg_async_job *hash_next;
 };
 
-#ifdef __SWITCH__
+#ifdef __vita__
+#define PARTS_CG_ASYNC_DEFAULT_READY_BYTES (8u * 1024u * 1024u)
+#define PARTS_CG_ASYNC_DEFAULT_READY_COUNT 8
+#elif defined(__SWITCH__)
 #define PARTS_CG_ASYNC_DEFAULT_READY_BYTES (16u * 1024u * 1024u)
 #define PARTS_CG_ASYNC_DEFAULT_READY_COUNT 16
-#elif defined(__ANDROID__) || defined(ALICEHUB_IOS)
+#elif defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 #define PARTS_CG_ASYNC_DEFAULT_READY_BYTES (24u * 1024u * 1024u)
 #define PARTS_CG_ASYNC_DEFAULT_READY_COUNT 24
 #else
@@ -971,6 +1124,7 @@ static int parts_cg_worker_main(void *unused)
 		job->state = CG_JOB_DECODING;
 		cg_async.nr_decoding++;
 		const char *name = job->cg_name;
+		bool needs_mask = job->targets != NULL;
 		SDL_UnlockMutex(cg_async.mutex);
 
 		int cg_no = 0;
@@ -978,9 +1132,11 @@ static int parts_cg_worker_main(void *unused)
 		uint8_t *alpha_mask = NULL;
 		int alpha_w = 0, alpha_h = 0;
 		bool alpha_built = false;
-		if (cg) {
+		bool alpha_all_opaque = false;
+		if (cg && needs_mask) {
 			build_alpha_mask_bits(cg->pixels, cg->metrics.w, cg->metrics.h,
-					cg->metrics.has_alpha, &alpha_mask, &alpha_w, &alpha_h);
+					cg->metrics.has_alpha, &alpha_mask, &alpha_w, &alpha_h,
+					&alpha_all_opaque);
 			alpha_built = true;
 		}
 		size_t decoded_bytes = parts_cg_async_job_bytes(cg, alpha_w, alpha_h, alpha_built);
@@ -992,6 +1148,7 @@ static int parts_cg_worker_main(void *unused)
 		job->alpha_w = alpha_w;
 		job->alpha_h = alpha_h;
 		job->alpha_mask_built = alpha_built;
+		job->alpha_all_opaque = alpha_all_opaque;
 		job->decoded_bytes = decoded_bytes;
 		job->state = CG_JOB_DONE;
 		cg_async.nr_decoding--;
@@ -1010,6 +1167,19 @@ void parts_cg_async_shutdown(void);
 
 static bool parts_cg_async_ensure_started(void)
 {
+#if defined(__EMSCRIPTEN__) || defined(__vita__)
+	// WebAssembly runs single-threaded; on PS Vita's 3-core ARM Cortex-A9
+	// with tight RAM, decode CG synchronously to avoid worker-thread RAM
+	// spikes and scene-change polling starvation.
+	return false;
+#endif
+#ifdef __SWITCH__
+	// Dohna Dohna polls for completion during scene changes. Keep both
+	// SetPartsCGThread and loop-frame prefetch on the synchronous path
+	// so the polling VM cannot starve the single handheld decoder (#291).
+	if (game_dohnadohna)
+		return false;
+#endif
 	if (cg_async.initialized)
 		return true;
 	cg_async.mutex = SDL_CreateMutex();
@@ -1037,7 +1207,7 @@ static bool parts_cg_async_ensure_started(void)
 	if (!cg_async.max_ready_bytes)
 		cg_async.max_ready_bytes = PARTS_CG_ASYNC_DEFAULT_READY_BYTES;
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 	int n = 1;
 #else
 	int cpus = SDL_GetCPUCount();
@@ -1050,9 +1220,12 @@ static bool parts_cg_async_ensure_started(void)
 
 	cg_async.nr_workers = 0;
 	for (int i = 0; i < n; i++) {
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 		SDL_Thread *th = SDL_CreateThreadWithStackSize(
 			parts_cg_worker_main, "parts-cg", 512 * 1024, NULL);
+#elif defined(ALICEHUB_OHOS)
+		SDL_Thread *th = SDL_CreateThreadWithStackSize(
+			parts_cg_worker_main, "parts-cg", 1024 * 1024, NULL);
 #else
 		SDL_Thread *th = SDL_CreateThread(parts_cg_worker_main, "parts-cg", NULL);
 #endif
@@ -1069,7 +1242,7 @@ static bool parts_cg_async_ensure_started(void)
 		return false;
 	}
 	cg_async.initialized = true;
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 	static bool cg_async_atexit_registered = false;
 	if (!cg_async_atexit_registered) {
 		atexit(parts_cg_async_shutdown);
@@ -1088,9 +1261,11 @@ void parts_cg_async_shutdown(void)
 	SDL_CondBroadcast(cg_async.work_cond);
 	SDL_UnlockMutex(cg_async.mutex);
 
+	SDL_threadID self_id = SDL_ThreadID();
 	for (int i = 0; i < cg_async.nr_workers; i++) {
 		if (cg_async.workers[i]) {
-			SDL_WaitThread(cg_async.workers[i], NULL);
+			if (SDL_GetThreadID(cg_async.workers[i]) != self_id)
+				SDL_WaitThread(cg_async.workers[i], NULL);
 			cg_async.workers[i] = NULL;
 		}
 	}
@@ -1146,7 +1321,7 @@ static struct parts_cg_asset *parts_cg_async_finish_job(struct parts_cg_async_jo
 				asset = parts_cg_asset_create_from_cg_with_mask(job->cg, job->cg_no,
 						job->cg_name, job->archive_gen, true,
 						job->alpha_mask_built, job->alpha_mask,
-						job->alpha_w, job->alpha_h);
+						job->alpha_w, job->alpha_h, job->alpha_all_opaque);
 				if (job->alpha_mask_built) {
 					job->alpha_mask = NULL;
 					job->alpha_mask_built = false;
@@ -1157,7 +1332,7 @@ static struct parts_cg_asset *parts_cg_async_finish_job(struct parts_cg_async_jo
 			asset = parts_cg_asset_create_from_cg_with_mask(job->cg, job->cg_no,
 					job->cg_name, job->archive_gen, false,
 					job->alpha_mask_built, job->alpha_mask,
-					job->alpha_w, job->alpha_h);
+					job->alpha_w, job->alpha_h, job->alpha_all_opaque);
 			if (job->alpha_mask_built) {
 				job->alpha_mask = NULL;
 				job->alpha_mask_built = false;
@@ -1495,8 +1670,13 @@ static struct text_style default_text_style = {
 
 void parts_state_reset(struct parts_state *state, enum parts_type type)
 {
+	enum parts_type old_type = state->type;
+	bool old_single_char_cproc = (old_type == PARTS_CONSTRUCTION_PROCESS
+			&& state->cproc.single_char_valid);
 	parts_state_free(state);
 	state->type = type;
+	if (old_type == PARTS_TEXT || type == PARTS_TEXT || old_single_char_cproc)
+		parts_text_layout_dirty();
 	switch (type) {
 	case PARTS_TEXT:
 		state->text.ts = default_text_style;
@@ -1674,8 +1854,12 @@ static Point calculate_offset(int mode, int w, int h)
  */
 static void parts_common_recalculate_hitbox(struct parts *parts, struct parts_common *common)
 {
-	if (parts->states[0].type == PARTS_LAYOUT_BOX)
+	Point old_off = common->origin_offset;
+	if (parts->states[0].type == PARTS_LAYOUT_BOX) {
 		parts_render_gen++;
+		if (parts_subtree_has_text(parts))
+			parts_text_layout_dirty();
+	}
 	// v12 hitboxes stay in component space; transforms retain subpixel positions.
 	float x = parts_v2 ? 0 : parts->local.pos.x;
 	float y = parts_v2 ? 0 : parts->local.pos.y;
@@ -1684,6 +1868,15 @@ static void parts_common_recalculate_hitbox(struct parts *parts, struct parts_co
 		parts_widget_get_size(parts, &width, &height);
 		common->origin_offset = calculate_offset(parts->origin_mode, width, height);
 		common->hitbox = (Rectangle){common->origin_offset.x, common->origin_offset.y, width, height};
+		if (common->origin_offset.x != old_off.x || common->origin_offset.y != old_off.y) {
+			parts_mark_transform_dirty(parts);
+			if (parts->parent && parts->parent->component_type == 15 &&
+					TAILQ_FIRST(&parts->parent->children) == parts)
+				parts_mark_transform_dirty(parts->parent);
+			parts_render_gen++;
+			if (parts_subtree_has_text(parts))
+				parts_text_layout_dirty();
+		}
 		return;
 	}
 	if (common->surface_area.w || common->surface_area.h) {
@@ -1722,6 +1915,15 @@ static void parts_common_recalculate_hitbox(struct parts *parts, struct parts_co
 			.h = common->h,
 		};
 	}
+	if (common->origin_offset.x != old_off.x || common->origin_offset.y != old_off.y) {
+		parts_mark_transform_dirty(parts);
+		if (parts->parent && parts->parent->component_type == 15 &&
+				TAILQ_FIRST(&parts->parent->children) == parts)
+			parts_mark_transform_dirty(parts->parent);
+		parts_render_gen++;
+		if (parts_subtree_has_text(parts))
+			parts_text_layout_dirty();
+	}
 }
 
 void parts_recalculate_hitbox(struct parts *parts)
@@ -1751,9 +1953,44 @@ SDL_FPoint parts_local_position(struct parts *parts)
 static void parts_apply_local_matrix(struct parts *parts, mat4 out)
 {
 	float tx = 0.0f, ty = 0.0f;
-	if (parts->parent && (parts->parent->component_type == 15 ||
-			(parts->parent->states[0].type == PARTS_LAYOUT_BOX &&
-			parts->parent->states[0].layout_box.layout_type == PARTS_LAYOUT_FREE))) {
+	if (parts->parent && parts->parent->component_type == 15) {
+		Point off = parts->parent->states[0].common.origin_offset;
+		float tx_off = (float)off.x;
+		float ty_off = (float)off.y;
+		struct parts *first = TAILQ_FIRST(&parts->parent->children);
+		if (first) {
+			// The user component inherits its size from its first child; if that child
+			// protrudes into negative activity coordinates via its own origin_offset
+			// (e.g. Rance 10 SituationGauge with origin_mode=5 at pos=(0,0) inside
+			// Gauge_0..7 with origin_mode=5), cancel only the negative protrusion
+			// (child_off + first_pos < 0, excluding surface_area crop compensation) on
+			// aligned axes so the shift is not applied twice. When first is already
+			// placed at first_pos >= -child_off (e.g. origin_mode=8 at (640,720) filling
+			// [0..1280, 0..720] in a PACT activity), its top-left is at >= (0,0) and
+			// parent's origin_offset must remain intact.
+			struct parts_state *fst = first->states[0].type == PARTS_LAYOUT_BOX
+				? &first->states[0] : parts_display_state(first);
+			Point child_off = fst->common.origin_offset;
+			if (fst->common.surface_area.w || fst->common.surface_area.h) {
+				child_off.x += fst->common.surface_area.x;
+				child_off.y += fst->common.surface_area.y;
+			}
+			SDL_FPoint first_pos = parts_local_position(first);
+			if (off.x != 0 && child_off.x < 0) {
+				float adj_x = (float)child_off.x + first_pos.x;
+				if (adj_x < 0.0f)
+					tx_off -= fmaxf(adj_x, (float)child_off.x);
+			}
+			if (off.y != 0 && child_off.y < 0) {
+				float adj_y = (float)child_off.y + first_pos.y;
+				if (adj_y < 0.0f)
+					ty_off -= fmaxf(adj_y, (float)child_off.y);
+			}
+		}
+		tx += tx_off;
+		ty += ty_off;
+	} else if (parts->parent && parts->parent->states[0].type == PARTS_LAYOUT_BOX &&
+			parts->parent->states[0].layout_box.layout_type == PARTS_LAYOUT_FREE) {
 		Point off = parts->parent->states[0].common.origin_offset;
 		tx += off.x;
 		ty += off.y;
@@ -1870,6 +2107,13 @@ static void parts_update_global_pos_mat(struct parts *parts, SDL_FPoint parent_p
 			glm_mat4_copy(matrix, parts->world_matrix);
 			parts->world_matrix_gen = parts_render_gen;
 		}
+		int sort_y = 0, sort_x = 0;
+		parts_get_sort_pos(parts, &sort_y, &sort_x);
+		if (!parts->sp.use_pos_z_tiebreak
+				|| parts->sp.z_sort_y != sort_y
+				|| parts->sp.z_sort_x != sort_x) {
+			parts_list_resort(parts);
+		}
 	}
 
 	struct parts *child;
@@ -1902,15 +2146,36 @@ void parts_set_posf(struct parts *parts, SDL_FPoint pos)
 		return;
 	parts->local.pos.x = pos.x;
 	parts->local.pos.y = pos.y;
+	parts_mark_transform_dirty(parts);
+	bool dirty_parent = false;
+	if (parts->parent && parts->parent->component_type == 15 &&
+			TAILQ_FIRST(&parts->parent->children) == parts) {
+		Point poff = parts->parent->states[0].common.origin_offset;
+		if (poff.x != 0 || poff.y != 0) {
+			struct parts_state *fst = parts->states[0].type == PARTS_LAYOUT_BOX
+				? &parts->states[0] : parts_display_state(parts);
+			Point child_off = fst->common.origin_offset;
+			if (fst->common.surface_area.w || fst->common.surface_area.h) {
+				child_off.x += fst->common.surface_area.x;
+				child_off.y += fst->common.surface_area.y;
+			}
+			if ((poff.x != 0 && child_off.x < 0) || (poff.y != 0 && child_off.y < 0)) {
+				parts_mark_transform_dirty(parts->parent);
+				dirty_parent = true;
+			}
+		}
+	}
 	parts_recalculate_hitbox(parts);
 	parts_dirty(parts);
-	parts_update_global_pos(parts, parts->parent ? parts->parent->global.pos
+	struct parts *update_root = dirty_parent ? parts->parent : parts;
+	parts_update_global_pos(update_root, update_root->parent ? update_root->parent->global.pos
 			: (SDL_FPoint){root_pos.x, root_pos.y});
 }
 
 void parts_set_global_pos(Point pos)
 {
 	root_pos = pos;
+	parts_current->full_tree_dirty = true;
 	parts_engine_dirty();
 	struct parts *parts;
 	PARTS_LIST_FOREACH(parts) {
@@ -1936,6 +2201,7 @@ void parts_set_z(struct parts *parts, int z)
 		return;
 
 	parts->local.z = z;
+	parts_mark_transform_dirty(parts);
 	parts_update_global_z(parts, parts->parent ? parts->parent->global.z : 0);
 	parts_dirty(parts);
 }
@@ -1956,6 +2222,7 @@ void parts_set_show(struct parts *parts, bool show)
 		return;
 
 	parts->local.show = show;
+	parts_mark_transform_dirty(parts);
 	parts_update_global_show(parts, parts->parent ? parts->parent->global.show : true);
 	parts_dirty(parts);
 }
@@ -2006,8 +2273,12 @@ void parts_set_alpha(struct parts *parts, int alpha)
 	if (parts->local.alpha == clamped)
 		return;
 	parts->local.alpha = clamped;
+	parts_mark_transform_dirty(parts);
 	parts_update_global_alpha(parts, parts->parent ? parts->parent->global.alpha : 255);
+	uint64_t tgen = parts_current ? parts_current->text_layout_gen : 0;
 	parts_dirty(parts);
+	if (parts_current)
+		parts_current->text_layout_gen = tgen;
 }
 
 static void parts_update_global_add_color(struct parts *parts, SDL_Color parent_color)
@@ -2030,9 +2301,13 @@ void parts_set_add_color(struct parts *parts, SDL_Color color)
 	if (!memcmp(&parts->local.add_color, &color, sizeof(SDL_Color)))
 		return;
 	parts->local.add_color = color;
+	parts_mark_transform_dirty(parts);
 	parts_update_global_add_color(parts, parts->parent ? parts->parent->global.add_color
 			: (SDL_Color){0,0,0,0});
+	uint64_t tgen = parts_current ? parts_current->text_layout_gen : 0;
 	parts_dirty(parts);
+	if (parts_current)
+		parts_current->text_layout_gen = tgen;
 }
 
 static void parts_update_global_multiply_color(struct parts *parts, SDL_Color parent_color)
@@ -2055,14 +2330,19 @@ void parts_set_multiply_color(struct parts *parts, SDL_Color color)
 	if (!memcmp(&parts->local.multiply_color, &color, sizeof(SDL_Color)))
 		return;
 	parts->local.multiply_color = color;
+	parts_mark_transform_dirty(parts);
 	parts_update_global_multiply_color(parts, parts->parent ? parts->parent->global.multiply_color
 			: (SDL_Color){255,255,255,255});
+	uint64_t tgen = parts_current ? parts_current->text_layout_gen : 0;
 	parts_dirty(parts);
+	if (parts_current)
+		parts_current->text_layout_gen = tgen;
 }
 
 void parts_set_origin_mode(struct parts *parts, int origin_mode)
 {
 	parts->origin_mode = origin_mode;
+	parts_mark_transform_dirty(parts);
 	parts_recalculate_hitbox(parts);
 	parts_dirty(parts);
 	parts_update_global_pos(parts, parts->parent ? parts->parent->global.pos
@@ -2084,6 +2364,7 @@ void parts_set_scale_x(struct parts *parts, float mag)
 	if (parts->local.scale.x == mag)
 		return;
 	parts->local.scale.x = mag;
+	parts_mark_transform_dirty(parts);
 	parts_recalculate_hitbox(parts);
 	parts_update_global_scale_x(parts, parts->parent ? parts->parent->global.scale.x : 1.0f);
 	parts_dirty(parts);
@@ -2104,6 +2385,7 @@ void parts_set_scale_y(struct parts *parts, float mag)
 	if (parts->local.scale.y == mag)
 		return;
 	parts->local.scale.y = mag;
+	parts_mark_transform_dirty(parts);
 	parts_recalculate_hitbox(parts);
 	parts_update_global_scale_y(parts, parts->parent ? parts->parent->global.scale.y : 1.0f);
 	parts_dirty(parts);
@@ -2124,6 +2406,7 @@ void parts_set_rotation_x(struct parts *parts, float rot)
 	if (parts->local.rotation.x == rot)
 		return;
 	parts->local.rotation.x = rot;
+	parts_mark_transform_dirty(parts);
 	parts_update_global_rotate_x(parts, parts->parent ? parts->parent->global.rotation.x : 0.0f);
 	parts_dirty(parts);
 }
@@ -2143,6 +2426,7 @@ void parts_set_rotation_y(struct parts *parts, float rot)
 	if (parts->local.rotation.y == rot)
 		return;
 	parts->local.rotation.y = rot;
+	parts_mark_transform_dirty(parts);
 	parts_update_global_rotate_y(parts, parts->parent ? parts->parent->global.rotation.y : 0.0f);
 	parts_dirty(parts);
 }
@@ -2162,15 +2446,23 @@ void parts_set_rotation_z(struct parts *parts, float rot)
 	if (parts->local.rotation.z == rot)
 		return;
 	parts->local.rotation.z = rot;
+	parts_mark_transform_dirty(parts);
 	parts_update_global_rotate_z(parts, parts->parent ? parts->parent->global.rotation.z : 0.0f);
 	parts_dirty(parts);
 }
 
 void parts_set_dims(struct parts *parts, struct parts_common *common, int w, int h)
 {
+	bool changed = (common->w != w || common->h != h);
 	common->w = w;
 	common->h = h;
 	parts_common_recalculate_hitbox(parts, common);
+	if (changed) {
+		parts_mark_transform_dirty(parts);
+		parts_render_gen++;
+		if (parts_subtree_has_text(parts))
+			parts_text_layout_dirty();
+	}
 }
 
 static void parts_cg_attach_asset(struct parts *parts, struct parts_cg *parts_cg,
@@ -2207,8 +2499,16 @@ bool _parts_cg_set(struct parts *parts, struct parts_cg *parts_cg, struct cg *cg
 		return true;
 	}
 	parts_cg_detach(parts_cg);
-	gfx_init_texture_with_cg(&parts_cg->common.texture, cg);
-	parts_common_set_alpha_from_cg(&parts_cg->common, cg);
+	bool all_opaque = false;
+	parts_common_free_alpha_mask(&parts_cg->common);
+	build_alpha_mask_bits(cg->pixels, cg->metrics.w, cg->metrics.h,
+			cg->metrics.has_alpha, &parts_cg->common.alpha_mask,
+			&parts_cg->common.alpha_w, &parts_cg->common.alpha_h, &all_opaque);
+	size_t mask_bytes = (parts_cg->common.alpha_mask &&
+			parts_cg->common.alpha_w > 0 && parts_cg->common.alpha_h > 0)
+		? (((size_t)parts_cg->common.alpha_w * (size_t)parts_cg->common.alpha_h + 7u) >> 3) : 0u;
+	parts_init_texture_with_cg(&parts_cg->common.texture, cg,
+			parts_cg->common.alpha_mask, mask_bytes, all_opaque);
 	parts_set_dims(parts, &parts_cg->common, cg->metrics.w, cg->metrics.h);
 	parts_cg->no = cg_no;
 	parts_cg->name = name;
@@ -2621,7 +2921,20 @@ void parts_set_state(struct parts *parts, enum parts_state_type state)
 		state--;
 	}
 	if (parts->state != state) {
+		struct parts_common *old_c = &parts_display_state(parts)->common;
+		Point old_off = old_c->origin_offset;
+		Rectangle old_sa = old_c->surface_area;
 		parts->state = state;
+		parts_mark_transform_dirty(parts);
+		struct parts_common *new_c = &parts_display_state(parts)->common;
+		Point new_off = new_c->origin_offset;
+		Rectangle new_sa = new_c->surface_area;
+		if ((new_off.x != old_off.x || new_off.y != old_off.y ||
+				new_sa.x != old_sa.x || new_sa.y != old_sa.y ||
+				new_sa.w != old_sa.w || new_sa.h != old_sa.h) &&
+				parts->parent && parts->parent->component_type == 15 &&
+				TAILQ_FIRST(&parts->parent->children) == parts)
+			parts_mark_transform_dirty(parts->parent);
 		parts_dirty(parts);
 	}
 }
@@ -2635,8 +2948,10 @@ void parts_set_surface_area(struct parts *parts, struct parts_common *common, in
 		common->surface_area.w != area.w || common->surface_area.h != area.h;
 	common->surface_area = area;
 	parts_common_recalculate_hitbox(parts, common);
-	if (changed)
+	if (changed) {
+		parts_mark_transform_dirty(parts);
 		parts_dirty(parts);
+	}
 }
 
 static bool parts_animation_update(struct parts_animation *anim, int passed_time)
@@ -2707,6 +3022,7 @@ static void parts_update_loop(struct parts *parts, int passed_time, bool occlude
 
 static void parts_update_animation(int passed_time, int scaled_time)
 {
+	parts_list_ensure_sorted(parts_current);
 	struct parts *cover = NULL;
 	struct parts *p;
 	PARTS_LIST_FOREACH_REVERSE(p) {
@@ -2720,7 +3036,21 @@ static void parts_update_animation(int passed_time, int scaled_time)
 	PARTS_LIST_FOREACH(parts) {
 		if (parts == cover)
 			occluded = false;
+		struct parts_state *display = parts_display_state(parts);
+		bool is_frame_swap_anim = (display->type == PARTS_ANIMATION ||
+			(display != &parts->states[PARTS_STATE_DEFAULT] &&
+			 display->type == PARTS_UNINITIALIZED &&
+			 parts->states[PARTS_STATE_DEFAULT].type == PARTS_ANIMATION));
+		uint64_t gen_before = parts_render_gen;
+		uint64_t text_gen_before = parts_current ? parts_current->text_layout_gen : 0;
 		parts_update_loop(parts, parts->enable_speed_up ? scaled_time : passed_time, occluded);
+		// Visual-only animation ticks (FLAT/Flash/Movie/scrollbar skins/message window)
+		// set pe_dirty for redraw without changing transforms, layout, or clipper textures.
+		if (!is_frame_swap_anim) {
+			parts_render_gen = gen_before;
+			if (parts_current)
+				parts_current->text_layout_gen = text_gen_before;
+		}
 	}
 }
 
@@ -2736,7 +3066,8 @@ static void parts_release_internal(int parts_no, bool detach_activity)
 	struct parts *root = parts;
 	while (root->parent) root = root->parent;
 	if (root->active_part == parts_no) root->active_part = 0;
-	parts_input_reset_part(parts);
+	if (!parts_current->background)
+		parts_input_reset_part(parts);
 	if (parts->text_box_label) {
 		parts_state_reset(parts->text_box_label, PARTS_UNINITIALIZED);
 		free(parts->text_box_label);
@@ -2773,13 +3104,16 @@ static void parts_release_internal(int parts_no, bool detach_activity)
 		child->parent = reparent;
 		if (reparent) {
 			TAILQ_INSERT_TAIL(&reparent->children, child, child_list_entry);
-			parts_component_dirty(child);
+			parts_mark_subtree_dirty(reparent);
 			parts_component_dirty(reparent);
 		}
+		parts_component_dirty(child);
 	}
 	if (parts->parent) {
-		TAILQ_REMOVE(&parts->parent->children, parts, child_list_entry);
+		struct parts *old_parent = parts->parent;
+		TAILQ_REMOVE(&old_parent->children, parts, child_list_entry);
 		parts->parent = NULL;
+		parts_mark_transform_dirty(old_parent);
 	}
 
 	parts_list_remove(parts);
@@ -2796,10 +3130,14 @@ static void parts_release_internal(int parts_no, bool detach_activity)
 		free_string(v->value);
 		free(v);
 	}
+	if (!parts_current->background) {
+		if (detach_activity)
+			parts_activity_on_part_released(parts_no);
+		else if (parts->activity_bind_count > 0)
+			parts_current->activity_unlinked_binds += parts->activity_bind_count;
+	}
 	free(parts);
 	ht_remove_int(parts_table, parts_no);
-	if (detach_activity && !parts_current->background)
-		parts_activity_on_part_released(parts_no);
 	parts_engine_dirty();
 }
 
@@ -2819,23 +3157,23 @@ void parts_release_all(void)
 		struct parts *parts = TAILQ_FIRST(&parts_list);
 		parts_release(parts->no);
 	}
+	parts_current->z_dirty = false;
+	parts_current->next_z_seq = 0;
 	parts_current->next_free_no = 1000010000;
 
-	if (!parts_current->background) {
-		for (int i = 0; i < parts_nr_numeral_fonts; i++) {
-			struct parts_numeral_font *font = &parts_numeral_fonts[i];
-			for (int j = 0; j < 12; j++) {
-				if (font->cg[j].handle)
-					gfx_delete_texture(&font->cg[j]);
-			}
-			if (font->cg_name)
-				free_string(font->cg_name);
+	for (int i = 0; i < parts_nr_numeral_fonts; i++) {
+		struct parts_numeral_font *font = &parts_numeral_fonts[i];
+		for (int j = 0; j < 12; j++) {
+			if (font->cg[j].handle)
+				gfx_delete_texture(&font->cg[j]);
 		}
-
-		free(parts_numeral_fonts);
-		parts_numeral_fonts = NULL;
-		parts_nr_numeral_fonts = 0;
+		if (font->cg_name)
+			free_string(font->cg_name);
 	}
+
+	free(parts_numeral_fonts);
+	parts_numeral_fonts = NULL;
+	parts_nr_numeral_fonts = 0;
 }
 
 struct parts_context *parts_context_select(struct parts_context *context)
@@ -2850,6 +3188,7 @@ void parts_background_render(struct sprite *sprite)
 {
 	struct parts_context *context = (void*)((char*)sprite - offsetof(struct parts_context, sprite));
 	struct parts_context *previous = parts_context_select(context);
+	parts_list_ensure_sorted(parts_current);
 	struct parts *parts;
 	PARTS_LIST_FOREACH(parts) parts_render(parts);
 	parts_context_select(previous);
@@ -2860,6 +3199,7 @@ struct parts_context *parts_context_new_background(void)
 	struct parts_context *context = xcalloc(1, sizeof(*context));
 	TAILQ_INIT(&context->list);
 	TAILQ_INIT(&context->dirty);
+	TAILQ_INIT(&context->scrollbars);
 	context->table = ht_create(16384);
 	context->next_free_no = 1000010000;
 	context->origin = root_pos;
@@ -2886,6 +3226,7 @@ void parts_context_free(struct parts_context *context)
 }
 
 static bool parts_engine_initialized = false;
+static int parts_legacy_first_free = 1000001000;
 
 void PE_enable_multi_controller(void)
 {
@@ -2909,6 +3250,13 @@ bool PE_Init(void)
 	parts_message_window_mul_color_rate = 1.0f;
 	parts_message_window_alpha_rate = 1.0f;
 	parts_render_init();
+	static const struct parts_mixed_display_ops mixed_display_ops = {
+		.uses_mixed = parts_uses_mixed_display_text,
+		.prepare_display = parts_prepare_display_text,
+		.set_text_display = parts_text_set_display_override,
+		.set_cproc_display = parts_cproc_set_single_char_display,
+	};
+	parts_register_mixed_display_ops(&mixed_display_ops);
 	parts_debug_init();
 	ctrl_stack_init();
 	gfx_register_reset_callback(parts_on_gl_reset, NULL);
@@ -2916,9 +3264,20 @@ bool PE_Init(void)
 	return true;
 }
 
+bool parts_is_initialized(void)
+{
+	return parts_engine_initialized;
+}
+
+bool parts_has_back_scene(void)
+{
+	return parts_get_back_scene() != NULL;
+}
+
 static void parts_clear(void)
 {
 	parts_cg_async_shutdown();
+	parts_current = &live_context;
 	PE_ClearBackScene();
 	parts_input_reset();
 	PE_ReleaseActivities();
@@ -2930,9 +3289,28 @@ static void parts_clear(void)
 	PE_ReleaseMessage();
 }
 
+static uint64_t v2_synced_render_gen = 0;
+static struct parts_context *v2_synced_ctx = NULL;
+static int v2_synced_view_w = 0;
+static int v2_synced_view_h = 0;
+
+static void parts_reset_v2_sync_cache(void)
+{
+	v2_synced_render_gen = 0;
+	v2_synced_ctx = NULL;
+	v2_synced_view_w = 0;
+	v2_synced_view_h = 0;
+}
+
 void PE_Reset(void)
 {
+	if (!parts_engine_initialized || !parts_table) {
+		parts_reset_v2_sync_cache();
+		sact_ModuleFini();
+		return;
+	}
 	parts_clear();
+	parts_reset_v2_sync_cache();
 	parts_message_window_show = true;
 	parts_message_window_mul_color_rate = 1.0f;
 	parts_message_window_alpha_rate = 1.0f;
@@ -2942,6 +3320,8 @@ void PE_Reset(void)
 
 void parts_end_session(void)
 {
+	parts_cg_async_shutdown();
+	parts_current = &live_context;
 	if (parts_engine_initialized) {
 		parts_clear();
 		ht_free_int(parts_table);
@@ -2949,6 +3329,15 @@ void parts_end_session(void)
 		root_pos = (Point){0};
 		parts_engine_initialized = false;
 	}
+	parts_reset_v2_sync_cache();
+	parts_legacy_first_free = 1000001000;
+	parts_frame_did_heavy_load = false;
+	live_context.z_dirty = false;
+	live_context.full_tree_dirty = false;
+	live_context.pending_v2_update = false;
+	live_context.next_z_seq = 0;
+	live_context.text_layout_gen = 0;
+	live_context.activity_unlinked_binds = 0;
 	parts_multi_controller = false;
 	parts_v2 = false;
 	parts_hierarchical_matrix = true;
@@ -2959,6 +3348,8 @@ void parts_end_session(void)
 	parts_motion_end_session();
 	parts_scrollbar_end_session();
 	parts_text_end_session();
+	parts_message_window_end_session();
+	parts_render_end_session();
 }
 
 static bool parts_has_dirty_parent(struct parts *parts)
@@ -2990,37 +3381,52 @@ static void parts_combine_params(struct parts_params *parent, struct parts_param
 	out->multiply_color.b = parent->multiply_color.b * (child->multiply_color.b / 255.0f);
 }
 
-static void parts_update_component_mat(struct parts *parts, mat4 parent_matrix)
+static void parts_update_component_mat(struct parts *parts, mat4 parent_matrix, bool force)
 {
-	if (parts->parent) {
-		parts_combine_params(&parts->parent->global, &parts->local, &parts->global);
-	}
+	bool need_self = force || parts->transform_dirty || !parts_v2;
+	if (!need_self && !parts->subtree_dirty)
+		return;
+
 	mat4 matrix;
-	if (parts_v2) {
-		glm_mat4_copy(parent_matrix, matrix);
-		parts_apply_local_transform(parts, matrix);
-		parts->global.pos = (SDL_FPoint){matrix[3][0], matrix[3][1]};
-		glm_mat4_copy(matrix, parts->committed_matrix);
-		if (parts->world_matrix_self == parts) {
-			glm_mat4_copy(matrix, parts->world_matrix);
-			parts->world_matrix_gen = parts_render_gen;
+	if (need_self) {
+		if (parts->parent) {
+			parts_combine_params(&parts->parent->global, &parts->local, &parts->global);
 		}
-	}
-	if (parts_get_sprite_z(parts) != parts->sp.z
-			|| parts_get_sprite_z2(parts) != parts->sp.z2) {
-		parts_list_resort(parts);
+		if (parts_v2) {
+			glm_mat4_copy(parent_matrix, matrix);
+			parts_apply_local_transform(parts, matrix);
+			parts->global.pos = (SDL_FPoint){matrix[3][0], matrix[3][1]};
+			glm_mat4_copy(matrix, parts->committed_matrix);
+			if (parts->world_matrix_self == parts) {
+				glm_mat4_copy(matrix, parts->world_matrix);
+				parts->world_matrix_gen = parts_render_gen;
+			}
+		}
+		int sort_y = 0, sort_x = 0;
+		parts_get_sort_pos(parts, &sort_y, &sort_x);
+		if (parts_get_sprite_z(parts) != parts->sp.z
+				|| parts_get_sprite_z2(parts) != parts->sp.z2
+				|| parts->sp.use_pos_z_tiebreak != parts_v2
+				|| parts->sp.z_sort_y != sort_y
+				|| parts->sp.z_sort_x != sort_x) {
+			parts_list_resort(parts);
+		}
+		if (parts->dirty) {
+			TAILQ_REMOVE(&dirty_list, parts, dirty_list_entry);
+			parts->dirty = false;
+		}
+		if (!parts_v2) parts_do_layout(parts);
+	} else {
+		glm_mat4_copy(parts->committed_matrix, matrix);
 	}
 
-	if (parts->dirty) {
-		TAILQ_REMOVE(&dirty_list, parts, dirty_list_entry);
-		parts->dirty = false;
-	}
-
-	if (!parts_v2) parts_do_layout(parts);
+	parts->transform_dirty = false;
+	parts->subtree_dirty = false;
 
 	struct parts *child;
 	PARTS_FOREACH_CHILD(child, parts) {
-		parts_update_component_mat(child, matrix);
+		if (need_self || child->subtree_dirty || child->transform_dirty)
+			parts_update_component_mat(child, matrix, need_self);
 	}
 }
 
@@ -3034,7 +3440,7 @@ static void parts_update_component(struct parts *parts)
 			glm_translate(parent_matrix, (vec3){root_pos.x, root_pos.y, 0});
 		}
 	}
-	parts_update_component_mat(parts, parent_matrix);
+	parts_update_component_mat(parts, parent_matrix, parts_current->full_tree_dirty);
 }
 
 void PE_UpdateComponent(possibly_unused int passed_time)
@@ -3045,6 +3451,7 @@ void PE_UpdateComponent(possibly_unused int passed_time)
 	// which is meaningless across process restarts.
 	if (passed_time < 0)
 		passed_time = 0;
+	bool had_dirty_list = !TAILQ_EMPTY(&dirty_list);
 	while (!TAILQ_EMPTY(&dirty_list)) {
 		// pop parts object from dirty list
 		struct parts *parts = TAILQ_FIRST(&dirty_list);
@@ -3061,10 +3468,16 @@ void PE_UpdateComponent(possibly_unused int passed_time)
 			}
 			if (!creates_cycle) {
 				if (parts->parent) {
-					TAILQ_REMOVE(&parts->parent->children, parts, child_list_entry);
+					struct parts *old_parent = parts->parent;
+					TAILQ_REMOVE(&old_parent->children, parts, child_list_entry);
+					parts_mark_transform_dirty(old_parent);
 				}
 				parts->parent = parent;
 				TAILQ_INSERT_TAIL(&parent->children, parts, child_list_entry);
+				parts_mark_subtree_dirty(parent);
+				parts_mark_transform_dirty(parts);
+				if (parts_subtree_has_text(parts))
+					parts_text_layout_dirty();
 
 				// if parent is layout box, mark it dirty so that it can re-layout its children
 				if (parent->states[0].type == PARTS_LAYOUT_BOX)
@@ -3077,6 +3490,11 @@ void PE_UpdateComponent(possibly_unused int passed_time)
 		//       parent no is given?
 		parts->pending_parent = -1;
 
+		if (parts_v2) {
+			parts_mark_transform_dirty(parts);
+			continue;
+		}
+
 		// don't do anything here if parent is dirty
 		if (parts_has_dirty_parent(parts))
 			continue;
@@ -3085,25 +3503,52 @@ void PE_UpdateComponent(possibly_unused int passed_time)
 		parts_update_component(parts);
 	}
 	if (parts_v2) {
-		// Resolve all pending parent links first, then measure children before parents.
-		struct parts *parts;
-		PARTS_LIST_FOREACH(parts) {
-			if (!parts->parent) {
-				parts_update_layout_tree(parts);
+		bool full_update = parts_current->full_tree_dirty
+			|| v2_synced_ctx != parts_current
+			|| v2_synced_view_w != config.view_width
+			|| v2_synced_view_h != config.view_height;
+		bool needs_v2_update = had_dirty_list
+			|| full_update
+			|| parts_current->pending_v2_update
+			|| v2_synced_render_gen != parts_render_gen;
+		if (needs_v2_update) {
+			parts_current->full_tree_dirty = full_update;
+			// Resolve all pending parent links first, then measure children before parents.
+			struct parts *parts;
+			PARTS_LIST_FOREACH(parts) {
+				if (!parts->parent && (full_update || parts->subtree_dirty || parts->transform_dirty)) {
+					parts_update_layout_tree(parts);
+				}
 			}
 		}
 		parts_scrollbar_update_links();
-		uint64_t gen_start = ++parts_render_gen;
-		PARTS_LIST_FOREACH(parts) {
-			if (!parts->parent) {
-				parts_update_component(parts);
-			}
+		if (parts_current->full_tree_dirty) {
+			full_update = true;
+			needs_v2_update = true;
+		} else if (!needs_v2_update && v2_synced_render_gen != parts_render_gen) {
+			needs_v2_update = true;
 		}
-		if (parts_render_gen != gen_start) {
+		if (needs_v2_update) {
+			parts_current->full_tree_dirty = full_update;
+			uint64_t gen_start = ++parts_render_gen;
+			struct parts *parts;
 			PARTS_LIST_FOREACH(parts) {
-				if (parts->world_matrix_self == parts && parts->world_matrix_gen >= gen_start)
-					parts->world_matrix_gen = parts_render_gen;
+				if (!parts->parent && (full_update || parts->subtree_dirty || parts->transform_dirty)) {
+					parts_update_component(parts);
+				}
 			}
+			parts_current->full_tree_dirty = false;
+			parts_current->pending_v2_update = false;
+			if (parts_render_gen != gen_start) {
+				PARTS_LIST_FOREACH(parts) {
+					if (parts->world_matrix_self == parts && parts->world_matrix_gen >= gen_start)
+						parts->world_matrix_gen = parts_render_gen;
+				}
+			}
+			v2_synced_render_gen = parts_render_gen;
+			v2_synced_ctx = parts_current;
+			v2_synced_view_w = config.view_width;
+			v2_synced_view_h = config.view_height;
 		}
 	}
 }
@@ -3117,6 +3562,7 @@ static void parts_prewarm_offscreen_cproc(void)
 	uint64_t budget = freq ? (freq * 4) / 1000 : 0;
 	uint64_t t_start = SDL_GetPerformanceCounter();
 	int built = 0;
+	parts_list_ensure_sorted(parts_current);
 	struct parts *parts;
 	PARTS_LIST_FOREACH(parts) {
 		if (parts->textures_suspended)
@@ -3450,7 +3896,7 @@ static bool _parts_animation_set_cg(struct parts *parts, struct parts_animation 
 		int start_no, int nr_frames, int frame_time,
 		struct cg *(*load_cg)(int no, void *data), void *data)
 {
-	if (nr_frames <= 0)
+	if (nr_frames <= 0 || start_no > INT32_MAX - (nr_frames - 1))
 		return false;
 	int w = 0, h = 0;
 	Texture *frames = xcalloc(nr_frames, sizeof(Texture));
@@ -3537,6 +3983,73 @@ bool parts_animation_set_cg(struct parts *parts, struct parts_animation *anim,
 	return r;
 }
 
+/* Keep at most one extra frame in flight. The renderer owns it directly
+ * (sync_claimed), outside the named texture cache and the ready queue. */
+struct loop_cg_stream {
+	struct string *format;
+	int last_no;
+	size_t frame_bytes;
+	struct parts_cg_async_job *next;
+};
+
+static void prefetch_loop_frame(struct loop_cg_stream *stream, int no)
+{
+	/* The first synchronous decode supplies the size estimate. Avoid opening
+	 * another worker window while normal Parts CG jobs occupy the budget. */
+	if (!stream->frame_bytes || stream->frame_bytes > cg_async.max_ready_bytes / 2 ||
+			!parts_cg_async_ensure_started())
+		return;
+
+	/* Only the render thread enqueues work. If the pool is idle it stays
+	 * idle while we allocate, outside the lock used by the shutdown hook. */
+	SDL_LockMutex(cg_async.mutex);
+	bool busy = cg_async.shutdown || cg_async.nr_queued || cg_async.nr_decoding || cg_async.nr_ready;
+	SDL_UnlockMutex(cg_async.mutex);
+	if (busy)
+		return;
+
+	struct string *name = string_format(stream->format, (union vm_value){.i=no}, STRFMT_INT);
+	struct parts_cg_async_job *job = xcalloc(1, sizeof(*job));
+	job->cg_name = xstrdup(name->text);
+	free_string(name);
+	job->sync_claimed = true;
+	stream->next = job;
+	SDL_LockMutex(cg_async.mutex);
+	TAILQ_INSERT_TAIL(&cg_async.pending_q, job, queue_entry);
+	cg_async.nr_queued++;
+	SDL_CondSignal(cg_async.work_cond);
+	SDL_UnlockMutex(cg_async.mutex);
+}
+
+static struct cg *take_loop_frame(struct loop_cg_stream *stream)
+{
+	struct parts_cg_async_job *job = stream->next;
+	SDL_LockMutex(cg_async.mutex);
+	while (job->state != CG_JOB_DONE)
+		SDL_CondWait(cg_async.done_cond, cg_async.mutex);
+	SDL_UnlockMutex(cg_async.mutex);
+	struct cg *cg = job->cg;
+	job->cg = NULL;
+	parts_cg_async_free_job(job);
+	stream->next = NULL;
+	return cg;
+}
+
+static struct cg *load_loop_frame(int no, void *data)
+{
+	struct loop_cg_stream *stream = data;
+	struct cg *cg;
+	if (stream->next) {
+		cg = take_loop_frame(stream);
+	} else {
+		if (no < stream->last_no)
+			prefetch_loop_frame(stream, no + 1);
+		cg = load_loop_cg_by_name(no, stream->format);
+	}
+	stream->frame_bytes = parts_cg_async_job_bytes(cg, 0, 0, false);
+	return cg;
+}
+
 bool PE_SetLoopCG(int parts_no, struct string *cg_name, int start_no, int nr_frames,
 	int frame_time, int state)
 {
@@ -3547,9 +4060,26 @@ bool PE_SetLoopCG(int parts_no, struct string *cg_name, int start_no, int nr_fra
 		return false;
 	}
 
+	if (!cg_name || start_no > INT32_MAX - (nr_frames - 1))
+		return false;
 	struct parts *parts = parts_get(parts_no);
 	struct parts_animation *anim = parts_get_animation(parts, state);
-	return parts_animation_set_cg(parts, anim, cg_name, start_no, nr_frames, frame_time);
+	if (nr_frames < 3 || parts_current != &live_context || is_save_cg_name(cg_name->text))
+		return parts_animation_set_cg(parts, anim, cg_name, start_no, nr_frames, frame_time);
+
+	struct loop_cg_stream stream = {.format = cg_name, .last_no = start_no + (nr_frames - 1)};
+	bool ok = _parts_animation_set_cg(parts, anim, start_no, nr_frames, frame_time, load_loop_frame, &stream);
+	if (stream.next) {
+		/* A foreground decode failed. Join and release the unused lookahead. */
+		cg_free(take_loop_frame(&stream));
+	}
+	if (ok) {
+		struct string *name = string_dup(cg_name);
+		if (anim->cg_name)
+			free_string(anim->cg_name);
+		anim->cg_name = name;
+	}
+	return ok;
 }
 
 bool PE_SetLoopCGSurfaceArea(int parts_no, int x, int y, int w, int h, int state)
@@ -4124,6 +4654,24 @@ void parts_world_matrix(struct parts *parts, mat4 out)
 		glm_mat4_copy(parts->world_matrix, out);
 		return;
 	}
+	if (parts->world_matrix_self == parts && parts->world_matrix_gen > 0
+			&& !parts_current->full_tree_dirty
+			&& v2_synced_ctx == parts_current
+			&& v2_synced_view_w == config.view_width
+			&& v2_synced_view_h == config.view_height) {
+		bool anc_dirty = false;
+		for (struct parts *a = parts; a; a = a->parent) {
+			if (a->transform_dirty) {
+				anc_dirty = true;
+				break;
+			}
+		}
+		if (!anc_dirty) {
+			glm_mat4_copy(parts->world_matrix, out);
+			parts->world_matrix_gen = parts_render_gen;
+			return;
+		}
+	}
 	// Child positions live in their parent's transformed coordinate system.
 	// Multiplying full matrices also retains shear from nonuniform scaling.
 	if (parts->parent) {
@@ -4186,6 +4734,7 @@ void PE_ReleaseAllParts(void)
 void PE_ReleaseAll_list(struct page **erase_number_list)
 {
 	if (erase_number_list) {
+		parts_list_ensure_sorted(parts_current);
 		struct parts *parts;
 		PARTS_LIST_FOREACH(parts) {
 			*erase_number_list = array_pushback(*erase_number_list,
@@ -4214,6 +4763,7 @@ void PE_ReleaseAllPartsWithoutSystem(void)
 void PE_ReleaseAllWithoutSystem(struct page **erase_number_list)
 {
 	// Release all parts not belonging to the system overlay controller
+	parts_list_ensure_sorted(parts_current);
 	struct parts *parts = TAILQ_FIRST(&parts_list);
 	while (parts) {
 		struct parts *next = TAILQ_NEXT(parts, parts_list_entry);
@@ -4334,7 +4884,10 @@ int PE_GetPartsWidth(int parts_no, int state)
 		parts_get_layout_size(parts, &w, &h);
 		return w;
 	}
-	return parts->states[state].common.w;
+	struct parts_state *s = &parts->states[state];
+	if (s->type == PARTS_TEXT && s->text.layout_width_limit > 0)
+		return min(s->common.w, s->text.layout_width_limit);
+	return s->common.w;
 }
 
 int PE_GetPartsHeight(int parts_no, int state)
@@ -4365,8 +4918,10 @@ int PE_GetPartsUpperLeftPosX(int parts_no, int state)
 		}
 		mat4 matrix;
 		parts_world_matrix(parts, matrix);
-		return matrix[3][0] + x;
+		return matrix[3][0] + lroundf(x * parts->global.scale.x);
 	}
+	int local_x = parts->local.pos.x;
+	x = local_x + lroundf((x - local_x) * parts->global.scale.x);
 	if (parts->parent)
 		x += parts->parent->global.pos.x;
 	return x;
@@ -4386,8 +4941,10 @@ int PE_GetPartsUpperLeftPosY(int parts_no, int state)
 		}
 		mat4 matrix;
 		parts_world_matrix(parts, matrix);
-		return matrix[3][1] + y;
+		return matrix[3][1] + lroundf(y * parts->global.scale.y);
 	}
+	int local_y = parts->local.pos.y;
+	y = local_y + lroundf((y - local_y) * parts->global.scale.y);
 	if (parts->parent)
 		y += parts->parent->global.pos.y;
 	return y;
@@ -4827,17 +5384,11 @@ bool PE_SetPartsCGDetectionSize(int parts_no, struct string *cg_name, int state)
 	if (rect->cg_name)
 		free_string(rect->cg_name);
 	rect->cg_name = cg_name ? string_dup(cg_name) : string_ref(&EMPTY_STRING);
-	if (cg_name && cg_name->size > 0) {
-		int cg_no;
-		struct cg *cg = asset_cg_load_by_name(cg_name->text, &cg_no);
-		if (cg) {
-			parts_common_set_alpha_from_cg(&rect->common, cg);
-			parts_set_dims(parts, &rect->common, cg->metrics.w, cg->metrics.h);
-			cg_free(cg);
-			return true;
-		}
-	}
-	return false;
+	int w = 0, h = 0;
+	if (rect->cg_name->size <= 0 || !parts_load_detection_mask(&rect->common, rect->cg_name->text, &w, &h))
+		return false;
+	parts_set_dims(parts, &rect->common, w, h);
+	return true;
 }
 
 int PE_GetFreeNumber(void)
@@ -4856,16 +5407,17 @@ int PE_GetFreeNumber(void)
 		return no;
 	}
 	// NOTE: per GUIEngine.dll (Rance 01)
-	static int first_free = 1000001000;
-	while (PE_IsExist(first_free)) {
-		first_free++;
+	while (PE_IsExist(parts_legacy_first_free)) {
+		parts_legacy_first_free++;
 	}
 	// XXX: the ID is incremented even if the parts is not created
-	return first_free++;
+	return parts_legacy_first_free++;
 }
 
 bool PE_IsExist(int parts_no)
 {
+	if (!parts_table)
+		return false;
 	return !!ht_get_int(parts_table, parts_no, NULL);
 }
 
@@ -4926,6 +5478,7 @@ int PE_AddController(int index)
 		ctrl_stack.input_roots[pos] = 0;
 		parts_get_layout_box(parts_get(id))->layout_type = PARTS_LAYOUT_FREE;
 		ctrl_stack_reindex();
+		parts_mark_ui_transition();
 		return id;
 	}
 	if (index != -1)
@@ -4938,6 +5491,7 @@ int PE_AddController(int index)
 
 	int no = ctrl_stack.nr_controllers++;
 	ctrl_stack.active = no;
+	parts_mark_ui_transition();
 	return no;
 }
 
@@ -5017,6 +5571,7 @@ void PE_RemoveController(struct page **erase_number_list, int index)
 		else if (ctrl_stack.active != PARTS_CONTROLLER_SYSTEM_OVERLAY && ctrl_stack.active > pos)
 			ctrl_stack.active--;
 		ctrl_stack_reindex();
+		parts_mark_ui_transition();
 		return;
 	}
 	if (index != -1)
@@ -5045,6 +5600,7 @@ void PE_RemoveController(struct page **erase_number_list, int index)
 	} else {
 		ctrl_stack.active = ctrl_stack.nr_controllers - 1;
 	}
+	parts_mark_ui_transition();
 }
 
 void PE_MoveController(int id, int index)
@@ -5293,6 +5849,10 @@ static void refresh_font_in_current_context(void)
 		}
 		if (p->widget && p->widget->text && p->widget->text->size > 0) {
 			parts_widget_rebuild_label(p);
+		}
+		if (p->text_box_label && p->text_box_label->type == PARTS_TEXT) {
+			parts_text_rerender_all(p, &p->text_box_label->text);
+			parts_component_dirty(p);
 		}
 		for (int st = 0; st < PARTS_NR_STATES; st++) {
 			struct parts_state *s = &p->states[st];
@@ -5613,6 +6173,7 @@ static void parts_cg_asset_on_gl_reset(void)
 			cg = asset_cg_load(asset->cg_no);
 		if (cg) {
 			gfx_init_texture_with_cg(&asset->texture, cg);
+			parts_mark_reloadable_texture(&asset->texture);
 			cg_free(cg);
 		} else {
 			asset->texture = (Texture){0};

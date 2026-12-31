@@ -1,11 +1,13 @@
 package io.github.kichikuou.xsystem4
 
 import android.app.Activity
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
@@ -103,7 +105,9 @@ data class Item @JvmOverloads constructor(
     companion object {
         private val iconBitmapCache = object : LruCache<String, Bitmap>(8 * 1024) {
             override fun sizeOf(key: String, value: Bitmap): Int =
-                (value.allocationByteCount / 1024).coerceAtLeast(1)
+                runCatching { value.allocationByteCount / 1024 }
+                    .getOrElse { (value.width * value.height * 4) / 1024 }
+                    .coerceAtLeast(1)
         }
 
         internal fun invalidateIconBitmapCache(iconFile: File?) {
@@ -117,6 +121,28 @@ data class Item @JvmOverloads constructor(
                 }
             }
         }
+
+        fun clearIconBitmapCache() {
+            synchronized(iconBitmapCache) {
+                iconBitmapCache.evictAll()
+            }
+        }
+
+        fun trimIconBitmapCache(level: Int) {
+            when {
+                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                    clearIconBitmapCache()
+                }
+                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+                    synchronized(iconBitmapCache) {
+                        iconBitmapCache.trimToSize(iconBitmapCache.maxSize() / 2)
+                    }
+                }
+            }
+        }
+
+        internal fun iconBitmapCacheSizeKbForTest(): Int =
+            synchronized(iconBitmapCache) { iconBitmapCache.size() }
 
         @JvmOverloads
         fun fromDirectory(dir: File, homedir: File, context: Context, isLinked: Boolean = false): Item =
@@ -435,12 +461,64 @@ data class Item @JvmOverloads constructor(
             return false
         }
 
+        private fun isSymbolicLinkSafe(file: File): Boolean =
+            runCatching { java.nio.file.Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
+
         fun canRestoreVanillaDir(dir: File): Boolean {
-            if (File(dir, NON_VANILLA_BASELINE_MARKER).isFile) {
+            if (!dir.isDirectory) return false
+            val topChildren = dir.listFiles() ?: return false
+            var hasJournal = false
+            var hasModMeta = false
+            var hasTopBackup = false
+            val subdirs = ArrayList<File>()
+            for (child in topChildren) {
+                val name = child.name
+                if (child.isFile) {
+                    if (name == NON_VANILLA_BASELINE_MARKER) {
+                        return false
+                    }
+                    if (name == ".mod_installed_files.txt") {
+                        hasJournal = true
+                    } else if (name == InstalledModInfo.META_FILE_NAME) {
+                        hasModMeta = true
+                    } else if (name.endsWith(".vanilla.bak")) {
+                        hasTopBackup = true
+                    }
+                } else if (child.isDirectory && !isIgnoredModDir(child) && !isSymbolicLinkSafe(child)) {
+                    subdirs.add(child)
+                }
+            }
+            if (hasJournal || hasTopBackup) {
+                return true
+            }
+            if (subdirs.isEmpty()) {
                 return false
             }
-            return File(dir, ".mod_installed_files.txt").isFile ||
-                (dir.listFiles()?.any { it.name.endsWith(".vanilla.bak") } == true)
+            val nestedDirs = if (hasModMeta) ArrayList<File>() else null
+            for (sub in subdirs) {
+                val children = sub.listFiles() ?: continue
+                for (entry in children) {
+                    if (entry.isFile && entry.name.endsWith(".vanilla.bak")) {
+                        return true
+                    }
+                    if (nestedDirs != null &&
+                        entry.isDirectory &&
+                        !isIgnoredModDir(entry) &&
+                        !isSymbolicLinkSafe(entry)
+                    ) {
+                        nestedDirs.add(entry)
+                    }
+                }
+            }
+            if (nestedDirs.isNullOrEmpty()) {
+                return false
+            }
+            return nestedDirs.any { nested ->
+                nested.walkTopDown()
+                    .maxDepth(2)
+                    .onEnter { d -> d == nested || (!isIgnoredModDir(d) && !isSymbolicLinkSafe(d)) }
+                    .any { it.isFile && it.name.endsWith(".vanilla.bak") }
+            }
         }
 
         private fun findIconFromFiles(dir: File, files: List<File>, context: Context, isLinked: Boolean): File? {
@@ -495,7 +573,8 @@ data class Item @JvmOverloads constructor(
     internal fun getCachedIconBitmap(reqSize: Int): Bitmap? {
         val iconFile = icon ?: return null
         val fp = cachedIconFingerprint?.takeIf { it.isNotEmpty() } ?: return null
-        val cacheKey = "${iconFile.absolutePath}:$fp:$reqSize"
+        val clampedSize = UiKit.normalizeBuiltInIconTargetPx(reqSize)
+        val cacheKey = "${iconFile.absolutePath}:$fp:$clampedSize"
         return runCatching {
             synchronized(iconBitmapCache) {
                 iconBitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }
@@ -506,11 +585,12 @@ data class Item @JvmOverloads constructor(
     fun getIconBitmap(reqSize: Int): Bitmap? {
         return try {
             val iconFile = icon ?: return null
-            getCachedIconBitmap(reqSize)?.let { return it }
+            val clampedSize = UiKit.normalizeBuiltInIconTargetPx(reqSize)
+            getCachedIconBitmap(clampedSize)?.let { return it }
             if (!iconFile.isFile) return null
             val fp = "${iconFile.lastModified()}:${iconFile.length()}"
             cachedIconFingerprint = fp
-            val cacheKey = "${iconFile.absolutePath}:$fp:$reqSize"
+            val cacheKey = "${iconFile.absolutePath}:$fp:$clampedSize"
             synchronized(iconBitmapCache) {
                 iconBitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }
             }?.let { return it }
@@ -555,7 +635,7 @@ data class Item @JvmOverloads constructor(
                     val bestMatchEntry = validEntries.minWith(compareBy({
                         val rawW = it[0].toInt() and 0xFF
                         val width = if (rawW == 0) 256 else rawW
-                        kotlin.math.abs(width - reqSize)
+                        kotlin.math.abs(width - clampedSize)
                     }, {
                         val entryBuf = ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN)
                         val planes = entryBuf.getShort(4).toInt() and 0xFFFF
@@ -568,13 +648,39 @@ data class Item @JvmOverloads constructor(
                 }
             }
 
-            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            if (decoded != null) {
-                synchronized(iconBitmapCache) {
-                    iconBitmapCache.put(cacheKey, decoded)
-                }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = UiKit.computeIconSampleSize(bounds.outWidth, bounds.outHeight, clampedSize)
+                inPreferredConfig = Bitmap.Config.RGB_565
             }
-            decoded
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+            val maxDim = maxOf(decoded.width, decoded.height)
+            val scaled = if (maxDim > clampedSize && decoded.width > 0 && decoded.height > 0) {
+                val scale = clampedSize.toFloat() / maxDim.toFloat()
+                val outW = kotlin.math.round(decoded.width * scale).toInt().coerceAtLeast(1)
+                val outH = kotlin.math.round(decoded.height * scale).toInt().coerceAtLeast(1)
+                val resized = Bitmap.createScaledBitmap(decoded, outW, outH, true)
+                if (resized !== decoded) decoded.recycle()
+                resized
+            } else {
+                decoded
+            }
+            val finalBitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val hw = runCatching { scaled.copy(Bitmap.Config.HARDWARE, false) }.getOrNull()
+                if (hw != null) {
+                    if (hw !== scaled) scaled.recycle()
+                    hw
+                } else {
+                    scaled
+                }
+            } else {
+                scaled
+            }
+            synchronized(iconBitmapCache) {
+                iconBitmapCache.put(cacheKey, finalBitmap)
+            }
+            finalBitmap
         } catch (_: Throwable) {
             null
         }
@@ -826,6 +932,14 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
                 runCatching { File(appCtx.filesDir, STARTUP_CACHE_FILE).delete() }
                 runCatching { File(appCtx.filesDir, "$STARTUP_CACHE_FILE.tmp").delete() }
             }
+        }
+
+        fun clearIconCaches() {
+            Item.clearIconBitmapCache()
+        }
+
+        fun trimMemory(level: Int) {
+            Item.trimIconBitmapCache(level)
         }
 
         internal fun computeDirSignature(dir: File, saveDir: File? = null): DirSignature =
@@ -1638,7 +1752,9 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
     }
 
     private fun finishActiveByUser(discardPartial: Boolean) {
-        if (installState !is InstallState.Installing) return
+        val active = installState as? InstallState.Installing ?: return
+        if (!active.cancellable) return
+        if (!discardPartial && !active.resumable) return
         cancelDiscardPartial = discardPartial
         val gen = activeSessionGen
         val job = installJob
@@ -2900,37 +3016,42 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
         if (item.isLinked) {
             // SAFETY: NEVER delete files on disk for externally linked games.
             backgroundCleanupScope.launch {
-                val unlinked = try {
+                val unlinkedKey = try {
                     withContext(Dispatchers.IO) {
-                        LinkedGameStorage.unlinkGamePath(appContext, item.path)
+                        val instanceKey = LinkedGameStorage.resolveSaveDirBaseName(appContext, item.path)
+                        if (LinkedGameStorage.unlinkGamePath(appContext, item.path)) instanceKey else null
                     }
                 } catch (t: Throwable) {
                     Log.w("GameList", "unlink failed: ${item.path}", t)
-                    false
+                    null
                 } finally {
                     uninstallingPaths.remove(key)
                 }
-                if (unlinked) {
+                if (unlinkedKey != null) {
                     System4BootEntry.clearSelectedEntry(appContext, item.path)
                     GameTextEncoding.clear(appContext, item.path)
+                    GameUpscaling.clear(appContext, item.path)
                     items.removeAll { it.path.absolutePath == key }
                     removeItemSignature(key)
                     bumpDataVersion()
                 }
-                onDone(unlinked)
+                onDone(unlinkedKey != null)
             }
             return true
         }
         backgroundCleanupScope.launch {
             var deleted: Boolean
             try {
-                deleted = withContext(Dispatchers.IO) {
+                val deletedKey = withContext(Dispatchers.IO) {
+                    val instanceKey = LinkedGameStorage.resolveSaveDirBaseName(appContext, item.path)
                     item.path.deleteRecursively()
-                    !item.path.exists()
+                    instanceKey.takeUnless { item.path.exists() }
                 }
-                if (deleted) {
+                deleted = deletedKey != null
+                if (deletedKey != null) {
                     System4BootEntry.clearSelectedEntry(appContext, item.path)
                     GameTextEncoding.clear(appContext, item.path)
+                    GameUpscaling.clear(appContext, item.path)
                     items.removeAll { it.path.absolutePath == key }
                     removeItemSignature(key)
                     bumpDataVersion()
@@ -2958,6 +3079,9 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
     fun canRestoreVanilla(item: Item): Boolean = Item.canRestoreVanillaDir(item.path)
 
     private fun maybeRecordPreinstalledModMeta(gameDir: File, srcUri: Uri) {
+        if (!OnlineInstaller.supportsCanonicalModSeriesDir(gameDir)) {
+            return
+        }
         if (!hasInstalledModDir(gameDir)) {
             return
         }
@@ -3019,7 +3143,9 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
     }
 
     fun restoreMod(item: Item): Boolean {
-        if (installState is InstallState.Installing || installJob?.isActive == true || isRestoringMod) return false
+        if (installState is InstallState.Installing || installJob?.isActive == true ||
+            retiringBarrierJob?.isActive == true || isRestoringMod
+        ) return false
         if (!canRestoreVanilla(item)) return false
         if (item.isLinked && !LinkedGameStorage.isDirectoryWritable(item.path)) return false
         isRestoringMod = true
@@ -3036,7 +3162,9 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
     }
 
     fun launchRestoreMod(item: Item, onDone: (Boolean) -> Unit): Boolean {
-        if (installState is InstallState.Installing || installJob?.isActive == true || isRestoringMod) {
+        if (installState is InstallState.Installing || installJob?.isActive == true ||
+            retiringBarrierJob?.isActive == true || isRestoringMod
+        ) {
             return false
         }
         if (!canRestoreVanilla(item)) {
@@ -3071,7 +3199,10 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
     fun installModDirectory(targetItem: Item, uri: Uri) {
         if (installState is InstallState.Installing || installJob?.isActive == true) return
         val gameId = GameCatalog.classifyItem(targetItem)
-        val isCnPatch = GameCatalog.descriptorFor(context, gameId).isCnPatch
+        val descriptor = GameCatalog.descriptorFor(context, gameId)
+        val isCnPatch = descriptor.isCnPatch
+        val supportsOnlineMod = descriptor.supportsOnlineMod
+        val useSeriesModLogic = supportsOnlineMod && !isCnPatch
         val overlayKind = if (isCnPatch) InstalledModInfo.KIND_CN_PATCH else InstalledModInfo.KIND_MOD
         val prevBarrier = retiringBarrierJob
         val (sessionGen, abortHandle) = beginInstallSession(
@@ -3094,9 +3225,16 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
                     if (targetItem.isLinked && !LinkedGameStorage.isDirectoryWritable(targetItem.path)) {
                         throw InstallFailureException(R.string.linked_path_read_only_error)
                     }
+                    val myJob = kotlin.coroutines.coroutineContext[Job]
+                    val checkCancelled = {
+                        if (abortHandle.isAborted || myJob?.isActive == false) {
+                            throw CancellationException()
+                        }
+                    }
+                    checkCancelled()
                     val prevInfo = InstalledModInfo.readOrInfer(targetItem.path)
                     val srcLabel = resolveUriDisplayName(uri)
-                    if (!isCnPatch && Item.detectInstalledMod(targetItem.path) &&
+                    if (useSeriesModLogic && Item.detectInstalledMod(targetItem.path) &&
                         !Item.canRestoreVanillaDir(targetItem.path)
                     ) {
                         val existingGroup = prevInfo?.group.orEmpty()
@@ -3107,25 +3245,59 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
                         }
                     }
                     staging = NativeGameImport.copyModTree(context, uri, storage) { progress ->
-                        if (abortHandle.isAborted) throw CancellationException()
+                        checkCancelled()
                         withContext(Dispatchers.Main) {
-                            setInstallProgress(sessionGen, progress, cancellable = true, resumable = false)
+                            if (!abortHandle.isAborted && myJob?.isActive == true) {
+                                setInstallProgress(sessionGen, progress, cancellable = true, resumable = false)
+                            }
                         }
                     }
+                    checkCancelled()
+                    val applyTitle = context.getString(
+                        if (isCnPatch) R.string.notif_title_local_cn_patch else R.string.notif_title_local_mod
+                    )
+                    withContext(Dispatchers.Main) {
+                        checkCancelled()
+                        setInstallProgress(
+                            sessionGen,
+                            applyTitle,
+                            permille = null,
+                            cancellable = false,
+                            resumable = false
+                        )
+                    }
+                    val mainHandler = Handler(Looper.getMainLooper())
                     val wasFull = applyModStagingToGameDir(
                         stagingDir = staging!!,
                         targetDir = targetItem.path,
                         cleanReplaceIfStandalone = true,
                         isCnPatch = isCnPatch,
-                        allowEvenicle2IncrementalDetect = true
+                        allowEvenicle2IncrementalDetect = true,
+                        checkCancelled = checkCancelled,
+                        onProgress = { doneFiles, totalFiles, currentName ->
+                            val pct = if (totalFiles > 0) ((doneFiles * 1000L) / totalFiles).toInt().coerceIn(0, 1000) else null
+                            val msg = "${doneFiles}/${totalFiles} · $currentName"
+                            mainHandler.post {
+                                if (myJob?.isActive == true) {
+                                    setInstallProgress(
+                                        sessionGen,
+                                        msg,
+                                        pct,
+                                        cancellable = false,
+                                        resumable = false
+                                    )
+                                }
+                            }
+                        }
                     )
                     val inferredVer = OnlineInstaller.inferLocalOverlayVersion(
                         fileName = srcLabel,
                         isPatchHint = !wasFull,
-                        fallbackIniDir = if (wasFull || isCnPatch) targetItem.path else null,
-                        isCnPatch = isCnPatch
+                        fallbackIniDir = if ((wasFull && useSeriesModLogic) || isCnPatch) targetItem.path else null,
+                        isCnPatch = isCnPatch,
+                        supportsOnlineMod = supportsOnlineMod
                     )
-                    val inferredGroup = if (isCnPatch) {
+                    val inferredGroup = if (!useSeriesModLogic) {
                         ""
                     } else {
                         OnlineInstaller.inferModGroup(srcLabel, targetItem.path)
@@ -3168,7 +3340,10 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
     fun installModArchive(targetItem: Item, uri: Uri) {
         if (installState is InstallState.Installing || installJob?.isActive == true) return
         val gameId = GameCatalog.classifyItem(targetItem)
-        val isCnPatch = GameCatalog.descriptorFor(context, gameId).isCnPatch
+        val descriptor = GameCatalog.descriptorFor(context, gameId)
+        val isCnPatch = descriptor.isCnPatch
+        val supportsOnlineMod = descriptor.supportsOnlineMod
+        val useSeriesModLogic = supportsOnlineMod && !isCnPatch
         val overlayKind = if (isCnPatch) InstalledModInfo.KIND_CN_PATCH else InstalledModInfo.KIND_MOD
         val prevBarrier = retiringBarrierJob
         val (sessionGen, abortHandle) = beginInstallSession(
@@ -3193,9 +3368,15 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
                         throw InstallFailureException(R.string.linked_path_read_only_error)
                     }
                     val myJob = kotlin.coroutines.coroutineContext[Job]
+                    val checkCancelled = {
+                        if (abortHandle.isAborted || myJob?.isActive == false) {
+                            throw CancellationException()
+                        }
+                    }
+                    checkCancelled()
                     val prevInfo = InstalledModInfo.readOrInfer(targetItem.path)
                     val srcLabel = resolveUriDisplayName(uri)
-                    if (!isCnPatch && Item.detectInstalledMod(targetItem.path) &&
+                    if (useSeriesModLogic && Item.detectInstalledMod(targetItem.path) &&
                         !Item.canRestoreVanillaDir(targetItem.path)
                     ) {
                         val existingGroup = prevInfo?.group.orEmpty()
@@ -3215,11 +3396,7 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
                         tempScratchParent = storagePath,
                         shouldSkip = { rel -> NativeGameImport.skip(rel) },
                         throwInstallFailureOnNoSpace = true,
-                        checkCancelled = {
-                            if (abortHandle.isAborted || myJob?.isActive == false) {
-                                throw CancellationException()
-                            }
-                        },
+                        checkCancelled = checkCancelled,
                         onProgress = { totalBytes, entryPath ->
                             val msg = context.getString(
                                 R.string.import_extract_progress,
@@ -3233,20 +3410,52 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
                             }
                         }
                     )
+                    checkCancelled()
+                    val applyTitle = context.getString(
+                        if (isCnPatch) R.string.notif_title_local_cn_patch else R.string.notif_title_local_mod
+                    )
+                    withContext(Dispatchers.Main) {
+                        mainHandler.removeCallbacksAndMessages(null)
+                        checkCancelled()
+                        setInstallProgress(
+                            sessionGen,
+                            applyTitle,
+                            permille = null,
+                            cancellable = false,
+                            resumable = false
+                        )
+                    }
                     val wasFull = applyModStagingToGameDir(
                         stagingDir = tempDir,
                         targetDir = targetItem.path,
                         cleanReplaceIfStandalone = true,
                         isCnPatch = isCnPatch,
-                        allowEvenicle2IncrementalDetect = true
+                        allowEvenicle2IncrementalDetect = true,
+                        checkCancelled = checkCancelled,
+                        onProgress = { doneFiles, totalFiles, currentName ->
+                            val pct = if (totalFiles > 0) ((doneFiles * 1000L) / totalFiles).toInt().coerceIn(0, 1000) else null
+                            val msg = "${doneFiles}/${totalFiles} · $currentName"
+                            mainHandler.post {
+                                if (myJob?.isActive == true) {
+                                    setInstallProgress(
+                                        sessionGen,
+                                        msg,
+                                        pct,
+                                        cancellable = false,
+                                        resumable = false
+                                    )
+                                }
+                            }
+                        }
                     )
                     val inferredVer = OnlineInstaller.inferLocalOverlayVersion(
                         fileName = srcLabel,
                         isPatchHint = !wasFull,
-                        fallbackIniDir = if (wasFull || isCnPatch) targetItem.path else null,
-                        isCnPatch = isCnPatch
+                        fallbackIniDir = if ((wasFull && useSeriesModLogic) || isCnPatch) targetItem.path else null,
+                        isCnPatch = isCnPatch,
+                        supportsOnlineMod = supportsOnlineMod
                     )
-                    val inferredGroup = if (isCnPatch) {
+                    val inferredGroup = if (!useSeriesModLogic) {
                         ""
                     } else {
                         OnlineInstaller.inferModGroup(srcLabel, targetItem.path)
@@ -3339,6 +3548,11 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
                         throw InstallFailureException(R.string.linked_path_read_only_error)
                     }
                     val myJob = kotlin.coroutines.coroutineContext[Job]
+                    val checkCancelled = {
+                        if (abortHandle.isAborted || myJob?.isActive == false) {
+                            throw CancellationException()
+                        }
+                    }
                     for ((idx, release) in steps.withIndex()) {
                         val stepPrefix = if (steps.size > 1) "[${idx + 1}/${steps.size}] " else ""
                         val req = ModDownloadRequest(
@@ -3355,11 +3569,7 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
                             stepPrefix = stepPrefix,
                             releaseLabel = release.version,
                             abortHandle = abortHandle,
-                            checkCancelled = {
-                                if (abortHandle.isAborted || myJob?.isActive == false) {
-                                    throw CancellationException()
-                                }
-                            },
+                            checkCancelled = checkCancelled,
                             onProgress = { update ->
                                 mainHandler.post {
                                     if (!abortHandle.isAborted && myJob?.isActive == true) {
@@ -3374,6 +3584,7 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
                                 }
                             },
                             applyStaging = { staging ->
+                                checkCancelled()
                                 val prevInfo = InstalledModInfo.readOrInfer(targetItem.path)
                                 if (!isCnPatch && Item.detectInstalledMod(targetItem.path) &&
                                     !Item.canRestoreVanillaDir(targetItem.path)
@@ -3384,16 +3595,27 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
                                         throw InstallFailureException(R.string.uninstall_mod_no_backup_msg)
                                     }
                                 }
+                                val applyTitle = stepPrefix + context.getString(
+                                    if (isCnPatch) R.string.notif_title_cn_patch_online else R.string.notif_title_mod_online,
+                                    release.version
+                                )
+                                withContext(Dispatchers.Main) {
+                                    mainHandler.removeCallbacksAndMessages(null)
+                                    checkCancelled()
+                                    setInstallProgress(
+                                        sessionGen,
+                                        applyTitle,
+                                        permille = null,
+                                        cancellable = false,
+                                        resumable = false
+                                    )
+                                }
                                 val wasFull = applyModStagingToGameDir(
                                     stagingDir = staging,
                                     targetDir = targetItem.path,
                                     cleanReplaceIfStandalone = !release.isPatch,
                                     isCnPatch = isCnPatch,
-                                    checkCancelled = {
-                                        if (abortHandle.isAborted || myJob?.isActive == false) {
-                                            throw CancellationException()
-                                        }
-                                    },
+                                    checkCancelled = checkCancelled,
                                     onProgress = { doneFiles, totalFiles, currentName ->
                                         val pct = if (totalFiles > 0) ((doneFiles * 1000L) / totalFiles).toInt().coerceIn(0, 1000) else null
                                         val msg = stepPrefix + "${doneFiles}/${totalFiles} · $currentName"
@@ -3532,10 +3754,156 @@ class GameList internal constructor(activity: Activity, initialScanAsync: Boolea
     )
 }
 
+private val MOD_ASSET_EXTENSIONS = setOf(
+    "ain", "afa", "ex", "ald", "alk", "alm", "bgi", "wai", "fnl",
+    "dat", "cg", "sco", "chs", "tbl", "kld", "s3l", "gr", "hel",
+    "inc", "dgn", "lin", "mai", "flat", "qnt", "pms", "vsp", "ajp",
+    "dcf", "ttf", "otf", "ttc", "fnt", "wav", "ogg", "mp3", "mid",
+    "midi", "mpg", "mp4", "koe", "aog", "act", "pat", "xsys35rc", "xsys4rc"
+)
+
+private val MOD_ASSET_KNOWN_FILES = setOf(
+    "alicestart.ini",
+    "alicestart2.ini",
+    "system40.ini",
+    "system39.ini",
+    "system3.ini",
+    "asratest.ini",
+    "uif_config.json",
+    "font.bmp",
+    ".xsys35rc",
+    ".xsys4rc"
+)
+
+private val EXCLUDED_MOD_SAVE_DAT_FILES = setOf(
+    "psleep.dat",
+    "msgskip.dat",
+    "keyfile.dat",
+    "key0104.dat"
+)
+
+private val KNOWN_MOD_ASSET_SUBDIRS = setOf(
+    "data", "nspic", "nspicdsr", "mai", "bgm", "cg", "movie", "music",
+    "voice", "sound", "script", "font", "fonts", "pic", "graph", "se",
+    "midi", "wav", "ogg", "flat", "resource", "resources", "system"
+)
+
+private fun isModEngineRcName(name: String): Boolean =
+    name.equals(".xsys35rc", ignoreCase = true) || name.equals(".xsys4rc", ignoreCase = true)
+
+private fun isIgnoredModDir(dir: File): Boolean {
+    val name = dir.name
+    return name.startsWith(".") ||
+        name.equals("__MACOSX", ignoreCase = true) ||
+        name.equals("android-port", ignoreCase = true) ||
+        name.equals("SaveData", ignoreCase = true) ||
+        name.equals("DirectX", ignoreCase = true)
+}
+
+private fun isModPathSkipped(relPath: String): Boolean {
+    if (relPath.isEmpty() || relPath.contains("..")) return true
+    val lower = relPath.lowercase(Locale.ROOT)
+    if (lower.endsWith(".vanilla.bak") || lower.endsWith(".vanilla.bak.tmp")) return true
+    if (relPath.split('/').any { it.equals("__MACOSX", ignoreCase = true) }) return true
+    return NativeGameImport.skip(relPath)
+}
+
 private fun isModAssetFile(file: File): Boolean {
     if (!file.isFile) return false
-    val ext = file.extension.lowercase()
-    return ext == "ain" || ext == "afa" || ext == "ex" || ext == "ald" || ext == "bgi" || ext == "wai" || ext == "fnl"
+    val lower = file.name.lowercase(Locale.ROOT)
+    if (lower in MOD_ASSET_KNOWN_FILES) return true
+    if (lower.startsWith(".")) return false
+    if (lower in EXCLUDED_MOD_SAVE_DAT_FILES ||
+        (lower.startsWith("asleep") && lower.endsWith(".dat"))
+    ) {
+        return false
+    }
+    val ext = file.extension.lowercase(Locale.ROOT)
+    return ext in MOD_ASSET_EXTENSIONS
+}
+
+private fun isEligibleModFile(
+    file: File,
+    relPathFromRoot: String,
+    targetDir: File?,
+    allowTargetExistingFallback: Boolean = true
+): Boolean {
+    if (!file.isFile) return false
+    if (isModPathSkipped(relPathFromRoot)) return false
+    if (isModAssetFile(file)) return true
+    if (allowTargetExistingFallback && targetDir != null && targetDir.isDirectory) {
+        val dest = resolveCaseInsensitiveDest(targetDir, relPathFromRoot)
+        if (dest.isFile) return true
+    }
+    return false
+}
+
+private fun isProtectedModAssetSubdir(dir: File, targetDir: File?): Boolean {
+    val name = dir.name
+    if (name.lowercase(Locale.ROOT) in KNOWN_MOD_ASSET_SUBDIRS) return true
+    if (targetDir == null || !targetDir.isDirectory) return false
+    if (File(targetDir, name).isDirectory) return true
+    val targetChildren = targetDir.listFiles() ?: return false
+    if (targetChildren.any { it.isDirectory && it.name.equals(name, ignoreCase = true) }) {
+        return true
+    }
+    if (name.any { it.code >= 0x80 }) {
+        val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(name)
+        if (targetChildren.any {
+                it.isDirectory && it.name.any { ch -> ch.code >= 0x80 } &&
+                    ArchiveExtractor.repairSjisAsGbkMojibake(it.name).equals(repaired, ignoreCase = true)
+            }
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+private fun subtreeContainsEligibleModFiles(
+    subtreeDir: File,
+    relRoot: File,
+    targetDir: File?,
+    allowTargetExistingFallback: Boolean = true
+): Boolean {
+    return subtreeDir.walkTopDown()
+        .onEnter { d -> d == subtreeDir || !isIgnoredModDir(d) }
+        .any { f ->
+            f.isFile && isEligibleModFile(
+                f,
+                f.relativeTo(relRoot).path.replace('\\', '/'),
+                targetDir,
+                allowTargetExistingFallback
+            )
+        }
+}
+
+private fun childDirContainsEligibleModFiles(
+    childDir: File,
+    parentDir: File,
+    targetDir: File?,
+    allowTargetExistingFallback: Boolean = true
+): Boolean {
+    if (subtreeContainsEligibleModFiles(childDir, parentDir, targetDir, allowTargetExistingFallback)) {
+        return true
+    }
+    if (!isProtectedModAssetSubdir(childDir, targetDir)) {
+        if (subtreeContainsEligibleModFiles(childDir, childDir, targetDir, allowTargetExistingFallback)) {
+            return true
+        }
+        val nestedDirs = childDir.listFiles()
+            ?.filter { it.isDirectory && !isIgnoredModDir(it) }
+            .orEmpty()
+        if (nestedDirs.size == 1 && !isProtectedModAssetSubdir(nestedDirs[0], targetDir)) {
+            return childDirContainsEligibleModFiles(
+                nestedDirs[0],
+                childDir,
+                targetDir,
+                allowTargetExistingFallback
+            )
+        }
+    }
+    return false
 }
 
 private fun isStandaloneFullModDir(modRoot: File): Boolean {
@@ -3556,24 +3924,48 @@ private fun isStandaloneFullModDir(modRoot: File): Boolean {
     return hasAin && (hasRibuluo || hasBfyy || hasDaiSengoku)
 }
 
-private fun findModRootDir(stagingDir: File, isCnPatch: Boolean = false): File {
+private fun findModRootDirWithMode(
+    stagingDir: File,
+    targetDir: File?,
+    allowTargetExistingFallback: Boolean
+): File? {
     var cur = stagingDir
     while (true) {
         val children = cur.listFiles() ?: break
-        if (children.any { isModAssetFile(it) }) {
+        if (children.any { it.isFile && isEligibleModFile(it, it.name, targetDir, allowTargetExistingFallback) }) {
             return cur
         }
-        val dirs = children.filter { it.isDirectory && !it.name.startsWith(".") }
-        if (dirs.size == 1) {
-            cur = dirs[0]
-        } else {
-            val found = dirs.firstOrNull { d -> d.walkTopDown().any { isModAssetFile(it) } }
-            if (found != null) {
-                cur = found
-            } else {
-                break
+        val nonHiddenDirs = children.filter { it.isDirectory && !isIgnoredModDir(it) }
+        val dirsWithEligible = nonHiddenDirs.filter { d ->
+            childDirContainsEligibleModFiles(d, cur, targetDir, allowTargetExistingFallback)
+        }
+        if (dirsWithEligible.size == 1) {
+            val onlyDir = dirsWithEligible[0]
+            if (!isProtectedModAssetSubdir(onlyDir, targetDir)) {
+                cur = onlyDir
+                continue
             }
         }
+        if (dirsWithEligible.isNotEmpty() &&
+            subtreeContainsEligibleModFiles(cur, cur, targetDir, allowTargetExistingFallback)
+        ) {
+            return cur
+        }
+        break
+    }
+    return null
+}
+
+private fun findModRootDir(
+    stagingDir: File,
+    targetDir: File? = null,
+    isCnPatch: Boolean = false
+): File {
+    // Prefer recognized engine assets first so incidental existing files (e.g. top-level readme.txt
+    // alongside wrapper/Game.ain) never prevent descending into the real payload wrapper directory.
+    findModRootDirWithMode(stagingDir, targetDir, allowTargetExistingFallback = false)?.let { return it }
+    if (targetDir != null && targetDir.isDirectory) {
+        findModRootDirWithMode(stagingDir, targetDir, allowTargetExistingFallback = true)?.let { return it }
     }
     throw GameList.InstallFailureException(
         if (isCnPatch) R.string.cn_patch_invalid_package else R.string.mod_invalid_package
@@ -3677,6 +4069,7 @@ internal fun restoreVanillaFromModDir(targetDir: File) {
 
     val manifestFile = File(targetDir, ".mod_installed_files.txt")
     if (manifestFile.exists()) {
+        val parentsToPrune = linkedSetOf<File>()
         for (rel in manifestFile.readLines()) {
             val trimmed = rel.trim().replace('\\', '/')
             if (trimmed.isEmpty() || trimmed.startsWith("/") || trimmed.contains("..")) continue
@@ -3691,10 +4084,12 @@ internal fun restoreVanillaFromModDir(targetDir: File) {
                 val hasBak = File(f.parentFile, "${f.name}.vanilla.bak").isFile
                 if (!hasBak) {
                     f.delete()
-                    pruneEmptyParentDirs(f.parentFile, targetDir)
+                    f.parentFile?.let { parentsToPrune.add(it) }
                 }
             }
         }
+        // Batch sibling removals so a large asset directory is not listed for every file.
+        for (parent in parentsToPrune) pruneEmptyParentDirs(parent, targetDir)
         manifestFile.delete()
     }
     val asraIni = File(targetDir, "AsraTest.ini")
@@ -3749,6 +4144,26 @@ private fun copyFileBuffered(src: File, dst: File, buf: ByteArray, checkCancelle
     }
 }
 
+private fun isRibuluoUidFile(file: File, prefix: String): Boolean {
+    if (!file.isFile) return false
+    val len = file.length()
+    if (len < prefix.length || len > 4096L) return false
+    return try {
+        val head = ByteArray(prefix.length)
+        file.inputStream().use { input ->
+            var read = 0
+            while (read < head.size) {
+                val n = input.read(head, read, head.size - read)
+                if (n <= 0) return false
+                read += n
+            }
+        }
+        String(head, Charsets.UTF_8) == prefix
+    } catch (_: Throwable) {
+        false
+    }
+}
+
 @JvmOverloads
 internal fun applyModStagingToGameDirInternal(
     stagingDir: File,
@@ -3761,12 +4176,13 @@ internal fun applyModStagingToGameDirInternal(
 ): Boolean {
     // Allow cancellation only before live targetDir mutation starts (restoreVanilla / file replacements).
     checkCancelled?.invoke()
-    val isEvenicle2Target = isCnPatch &&
-        GameCatalog.classifyDirectory(targetDir, targetDir.name) == GameCatalog.ID_EVENICLE2
+    val targetGameId = GameCatalog.classifyDirectory(targetDir, targetDir.name)
+    val isEvenicle2Target = isCnPatch && targetGameId == GameCatalog.ID_EVENICLE2
+    val isSeriesModGame = !isCnPatch && OnlineInstaller.supportsCanonicalModSeries(targetGameId)
     if (isEvenicle2Target) {
         normalizeEvenicle2CnPatchStaging(stagingDir)
     }
-    val modRoot = findModRootDir(stagingDir, isCnPatch = isCnPatch)
+    val modRoot = findModRootDir(stagingDir, targetDir = targetDir, isCnPatch = isCnPatch)
     val isFullStandalone = isStandaloneFullModDir(modRoot)
     val isDaiSengokuMod = modRoot.listFiles()?.any { child ->
         child.isFile && (
@@ -3782,12 +4198,41 @@ internal fun applyModStagingToGameDirInternal(
             )
     } == true
     val modFiles = modRoot.walkTopDown().filter { it.isFile }.toList()
+    val acceptedFiles = modFiles.mapNotNull { srcFile ->
+        val rawRelPath = srcFile.relativeTo(modRoot).path.replace('\\', '/')
+        val relPath = if (isDaiSengokuMod && rawRelPath.startsWith("NSPic/", ignoreCase = true)) {
+            "NSPicDSR/" + rawRelPath.substring("NSPic/".length)
+        } else {
+            rawRelPath
+        }
+        val isEngineRcLeaf = isModEngineRcName(relPath)
+        val hasIgnoredMacOsDir = relPath.split('/').any { it.equals("__MACOSX", ignoreCase = true) }
+        if (relPath.isEmpty() ||
+            (relPath.startsWith(".") && !isEngineRcLeaf) ||
+            relPath.contains("..") ||
+            hasIgnoredMacOsDir ||
+            relPath.endsWith(".vanilla.bak", ignoreCase = true) ||
+            relPath.endsWith(".vanilla.bak.tmp", ignoreCase = true) ||
+            NativeGameImport.skip(rawRelPath) ||
+            NativeGameImport.skip(relPath) ||
+            (isEvenicle2Target && isEvenicle2CnPatchJunkRelPath(relPath))
+        ) {
+            null
+        } else {
+            srcFile to relPath
+        }
+    }
+    if (acceptedFiles.isEmpty()) {
+        throw GameList.InstallFailureException(
+            if (isCnPatch) R.string.cn_patch_invalid_package else R.string.mod_invalid_package
+        )
+    }
     val effectiveCleanReplace = if (isEvenicle2Target && cleanReplaceIfStandalone && allowEvenicle2IncrementalDetect) {
         modFiles.any { it.name.equals("Evenicle2CG.afa", ignoreCase = true) }
     } else {
         cleanReplaceIfStandalone
     }
-    val nonVanillaBaseline = !isCnPatch &&
+    val nonVanillaBaseline = isSeriesModGame &&
         Item.detectInstalledMod(targetDir) &&
         !Item.canRestoreVanillaDir(targetDir)
     if (nonVanillaBaseline) {
@@ -3808,6 +4253,19 @@ internal fun applyModStagingToGameDirInternal(
             if (!markerTmp.renameTo(marker)) {
                 markerTmp.delete()
                 throw IOException("Failed to commit non-vanilla baseline marker: $marker")
+            }
+        }
+    }
+    val preservedUidFiles = LinkedHashMap<String, ByteArray>()
+    if (!isCnPatch && effectiveCleanReplace) {
+        for ((uidName, uidPrefix) in arrayOf("AsraTest.ini" to "DKuid:", "AsraBound.ini" to "bound:")) {
+            val uidFile = File(targetDir, uidName)
+            if (isRibuluoUidFile(uidFile, uidPrefix)) {
+                try {
+                    preservedUidFiles[uidName] = uidFile.readBytes()
+                } catch (_: Throwable) {
+                    // Best-effort preservation across MOD upgrades
+                }
             }
         }
     }
@@ -3836,29 +4294,8 @@ internal fun applyModStagingToGameDirInternal(
         }
         persistedFiles = addedFiles.toSet()
     }
-    val acceptedFiles = modFiles.mapNotNull { srcFile ->
-        val rawRelPath = srcFile.relativeTo(modRoot).path.replace('\\', '/')
-        val relPath = if (isDaiSengokuMod && rawRelPath.startsWith("NSPic/", ignoreCase = true)) {
-            "NSPicDSR/" + rawRelPath.substring("NSPic/".length)
-        } else {
-            rawRelPath
-        }
-        if (relPath.isEmpty() ||
-            relPath.startsWith(".") ||
-            relPath.contains("..") ||
-            relPath.endsWith(".vanilla.bak") ||
-            relPath.endsWith(".vanilla.bak.tmp") ||
-            NativeGameImport.skip(rawRelPath) ||
-            NativeGameImport.skip(relPath) ||
-            (isEvenicle2Target && isEvenicle2CnPatchJunkRelPath(relPath))
-        ) {
-            null
-        } else {
-            srcFile to relPath
-        }
-    }
     val addedFileNames = java.util.TreeSet(String.CASE_INSENSITIVE_ORDER).apply { addAll(addedFiles) }
-    val dirListingCache = HashMap<String, List<File>>()
+    val dirListingCache = HashMap<String, ModDirectoryIndex>()
     val plannedDestByKey = HashMap<String, File>()
     val resolvedDestinations = ArrayList<Triple<File, String, File>>(acceptedFiles.size)
     val copyBuf = ByteArray(256 * 1024)
@@ -3956,6 +4393,25 @@ internal fun applyModStagingToGameDirInternal(
                 tmpDest.delete()
             }
         }
+        for ((uidName, uidBytes) in preservedUidFiles) {
+            val incomingHasFile = resolvedDestinations.any { it.second.equals(uidName, ignoreCase = true) }
+            if (!incomingHasFile) {
+                val dst = File(targetDir, uidName)
+                if (!dst.exists()) {
+                    val tmpUid = File(targetDir, ".mod_apply_${uidName}.tmp")
+                    tmpUid.delete()
+                    tmpUid.outputStream().use { out ->
+                        out.write(uidBytes)
+                        out.flush()
+                        out.fd.sync()
+                    }
+                    if (!tmpUid.renameTo(dst)) {
+                        copyFileBuffered(tmpUid, dst, copyBuf, null)
+                        tmpUid.delete()
+                    }
+                }
+            }
+        }
         if (File(targetDir, "Rance10.ain").isFile &&
             !File(targetDir, "AsraTest.ini.vanilla.bak").isFile
         ) {
@@ -3980,40 +4436,64 @@ internal fun applyModStagingToGameDirInternal(
     return effectiveCleanReplace || isFullStandalone
 }
 
+private fun File.isModDestination(file: Boolean): Boolean =
+    if (file) isFile && !name.endsWith(".vanilla.bak") && !name.endsWith(".vanilla.bak.tmp")
+    else isDirectory
+
+// Only the planning pass has a stable directory listing. Callers that write files as
+// they go must see the latest directory contents on every lookup.
+internal class ModDirectoryIndex(dir: File) {
+    private val children = dir.listFiles().orEmpty()
+    private val files by lazy(LazyThreadSafetyMode.NONE) { index(file = true) }
+    private val directories by lazy(LazyThreadSafetyMode.NONE) { index(file = false) }
+    private val repairedFiles by lazy(LazyThreadSafetyMode.NONE) { index(file = true, repair = true) }
+    private val repairedDirectories by lazy(LazyThreadSafetyMode.NONE) { index(file = false, repair = true) }
+
+    private fun index(file: Boolean, repair: Boolean = false): Map<String, File> {
+        val names = java.util.TreeMap<String, File>(String.CASE_INSENSITIVE_ORDER)
+        for (child in children) {
+            val name = child.name
+            if (repair && name.all { it.code < 0x80 }) continue
+            if (!child.isModDestination(file)) continue
+            val key = if (repair) ArchiveExtractor.repairSjisAsGbkMojibake(name) else name
+            // Keep the first eligible entry from listFiles(), even if two names fold to one key.
+            names.putIfAbsent(key, child)
+        }
+        return names
+    }
+
+    fun find(name: String, file: Boolean): File? {
+        (if (file) files else directories)[name]?.let { return it }
+        if (name.all { it.code < 0x80 }) return null
+        return (if (file) repairedFiles else repairedDirectories)[ArchiveExtractor.repairSjisAsGbkMojibake(name)]
+    }
+}
+
+private fun File.findModDestination(name: String, file: Boolean): File? {
+    val children = listFiles() ?: return null
+    children.firstOrNull { it.name.equals(name, ignoreCase = true) && it.isModDestination(file) }
+        ?.let { return it }
+    if (name.all { it.code < 0x80 }) return null
+    val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(name)
+    return children.firstOrNull { child ->
+        child.name.any { it.code >= 0x80 } && child.isModDestination(file) &&
+            ArchiveExtractor.repairSjisAsGbkMojibake(child.name).equals(repaired, ignoreCase = true)
+    }
+}
+
 internal fun resolveCaseInsensitiveDest(
     targetDir: File,
     relPath: String,
-    listingCache: MutableMap<String, List<File>>? = null
+    listingCache: MutableMap<String, ModDirectoryIndex>? = null
 ): File {
     val parts = relPath.replace('\\', '/').split('/').filter { it.isNotEmpty() && it != "." }
     var cur = targetDir
     for ((idx, seg) in parts.withIndex()) {
         val isLast = idx == parts.lastIndex
-        val rawChildren = if (listingCache != null) {
-            listingCache.getOrPut(cur.path) { cur.listFiles()?.toList() ?: emptyList() }
+        val matched = if (listingCache == null) {
+            cur.findModDestination(seg, isLast)
         } else {
-            cur.listFiles()?.toList() ?: emptyList()
-        }
-        val children = rawChildren.filter { child ->
-            if (isLast) {
-                child.isFile &&
-                    !child.name.endsWith(".vanilla.bak") &&
-                    !child.name.endsWith(".vanilla.bak.tmp")
-            } else {
-                child.isDirectory
-            }
-        }
-        val exactMatch = children.firstOrNull { child ->
-            child.name.equals(seg, ignoreCase = true)
-        }
-        val matched = exactMatch ?: if (seg.any { it.code >= 0x80 }) {
-            val repairedSeg = ArchiveExtractor.repairSjisAsGbkMojibake(seg)
-            children.firstOrNull { child ->
-                child.name.any { it.code >= 0x80 } &&
-                    ArchiveExtractor.repairSjisAsGbkMojibake(child.name).equals(repairedSeg, ignoreCase = true)
-            }
-        } else {
-            null
+            listingCache.getOrPut(cur.path) { ModDirectoryIndex(cur) }.find(seg, isLast)
         }
         cur = matched ?: File(cur, seg)
     }

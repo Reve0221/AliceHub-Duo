@@ -43,6 +43,9 @@
 #ifdef ALICEHUB_IOS
 #include "EnginePlatform.h"
 #endif
+#ifdef _WIN32
+#include "manual_win32.h"
+#endif
 
 static int SystemService_GetMixerName(int n, struct string **name)
 {
@@ -79,6 +82,8 @@ static int SystemService_GetGameVersion(void)
 
 static const char *game_version_text(void)
 {
+	if (game_version_text_override[0])
+		return game_version_text_override;
 	if (game_rance10) {
 		// This API returns a compatibility identifier, not a dotted version.
 		// Captured from the original Rance X v1.04 runtime.
@@ -92,6 +97,8 @@ static const char *game_version_text(void)
 		return "8938gohds983ogh1223fg086qirkcvn36";
 	if (game_haharanman)
 		return "bmjr78365hd5ghd2337fh2jf";
+	if (game_okusama_en)
+		return "fea00b54000004io0";
 	if (game_okusama)
 		return "0000004fn0000d6e000097tn9000";
 	if (game_night_remaster)
@@ -270,7 +277,7 @@ struct window_settings {
 	bool close_game_confirm;
 };
 
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS) || defined(__vita__)
 #define SYSTEMSERVICE_MOBILE_PLATFORM 1
 #endif
 
@@ -560,7 +567,7 @@ static bool SystemService_IsExistPlayingManual(void) {
 	return exists;
 }
 
-#if !defined(_WIN32) && !defined(ALICEHUB_IOS)
+#if !defined(_WIN32) && !defined(ALICEHUB_IOS) && !defined(__ANDROID__) && !defined(ALICEHUB_OHOS)
 static char *percent_encode(const char *str) {
 	const char *hex = "0123456789ABCDEF";
 	// Worst case all characters are percent-encoded
@@ -597,6 +604,8 @@ static void SystemService_OpenPlayingManual(void) {
 	char *filename = get_manual_filename();
 	alicehub_ios_open_manual(filename);
 	free(filename);
+#elif defined(ALICEHUB_OHOS)
+	return;
 #else
 	char *filename = get_manual_filename();
 
@@ -607,13 +616,14 @@ static void SystemService_OpenPlayingManual(void) {
 	}
 
 #ifdef _WIN32
-	const char *prefix = "file:///";
-	char *path_component = real_path;
+	wchar_t *path = utf8_to_wchar(real_path);
+	if (!open_manual_win32(path)) {
+		WARNING("Failed to open manual at '%s'", real_path);
+	}
+	free(path);
 #else
 	const char *prefix = "file://";
 	char *path_component = percent_encode(real_path);
-	free(real_path);
-#endif
 	char *url = xmalloc(strlen(prefix) + strlen(path_component) + 1);
 	strcpy(url, prefix);
 	strcat(url, path_component);
@@ -624,6 +634,8 @@ static void SystemService_OpenPlayingManual(void) {
 
 	free(url);
 	free(path_component);
+#endif
+	free(real_path);
 #endif
 }
 
@@ -937,10 +949,14 @@ static struct string *SystemService_GetOSInfo(void)
 {
 #if defined(__ANDROID__)
 	return cstr_to_string("Android");
+#elif defined(ALICEHUB_OHOS)
+	return cstr_to_string("HarmonyOS");
 #elif defined(ALICEHUB_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 	return cstr_to_string("iOS");
 #elif defined(__SWITCH__)
 	return cstr_to_string("Nintendo Switch");
+#elif defined(__vita__)
+	return cstr_to_string("PlayStation Vita");
 #elif defined(_WIN32)
 	return cstr_to_string("Windows");
 #elif defined(__APPLE__)

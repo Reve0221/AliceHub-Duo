@@ -623,6 +623,20 @@ struct rsm_xpe_part {
 	int32_t nr_children, cap_children;
 };
 
+static bool rsm_ts_is_native_supported(const struct rsm_ts *ts)
+{
+	if (ts->scale_x != 0.0f && (ts->scale_x < 0.999f || ts->scale_x > 1.001f))
+		return false;
+	if (ts->space_scale_x != 0.0f && (ts->space_scale_x < 0.999f || ts->space_scale_x > 1.001f))
+		return false;
+	if (ts->font_spacing < -100000.0f || ts->font_spacing > 100000.0f)
+		return false;
+	float diff = ts->font_spacing - (float)(int)ts->font_spacing;
+	if (diff <= -0.001f || diff >= 0.001f)
+		return false;
+	return true;
+}
+
 static void rsm_read_ts(struct rsm_ir *r, struct rsm_ts *ts)
 {
 	ts->face = rsm_ir_i32(r);
@@ -713,6 +727,15 @@ static bool rsm_read_xpe_state(struct rsm_ir *r, struct rsm_xpe_state *st,
 	case 2: /* TEXT */ {
 		st->i0 = rsm_ir_i32(r); /* line_space */
 		rsm_read_ts(r, &st->ts);
+		if (version >= 40) {
+			float x_offset = rsm_ir_f32(r);
+			int32_t use_float_coords = rsm_ir_i32(r);
+			int32_t no_advance_edges = rsm_ir_i32(r);
+			if (r->err || x_offset != 0.0f || use_float_coords != 0 || no_advance_edges != 0)
+				return false;
+		}
+		if (!rsm_ts_is_native_supported(&st->ts))
+			return false;
 		int32_t nl = rsm_ir_i32(r);
 		if (r->err || nl < 0 || nl > 100000) { r->err = true; return false; }
 		size_t cap = 64, len = 0;
@@ -736,6 +759,18 @@ static bool rsm_read_xpe_state(struct rsm_ir *r, struct rsm_xpe_state *st,
 			free(line);
 		}
 		st->text_joined = joined;
+		if (version >= 41) {
+			int32_t text_pos = rsm_ir_i32(r);
+			int32_t enable_tag = rsm_ir_i32(r);
+			int32_t show_time = rsm_ir_i32(r);
+			int32_t count_return = rsm_ir_i32(r);
+			int32_t en_wrap_width = rsm_ir_i32(r);
+			char *raw_text = rsm_ir_str(r, NULL);
+			free(raw_text);
+			if (r->err || text_pos != 0 || enable_tag != 0 || show_time != 0
+					|| count_return != 0 || en_wrap_width != 0)
+				return false;
+		}
 		return !r->err;
 	}
 	case 3: /* ANIMATION */
@@ -826,6 +861,14 @@ static bool rsm_read_xpe_state(struct rsm_ir *r, struct rsm_xpe_state *st,
 				op->i[1] = rsm_ir_i32(r); /* y */
 				op->i[2] = rsm_ir_i32(r); /* line_space */
 				rsm_read_ts(r, &op->ts);
+				if (version >= 40) {
+					float x_offset = rsm_ir_f32(r);
+					int32_t no_advance_edges = rsm_ir_i32(r);
+					if (r->err || x_offset != 0.0f || no_advance_edges != 0)
+						return false;
+				}
+				if (!rsm_ts_is_native_supported(&op->ts))
+					return false;
 				break;
 			case 11: /* GRAY_FILTER */
 				for (int j = 0; j < 5; j++) op->i[j] = rsm_ir_i32(r);
@@ -871,6 +914,11 @@ static bool rsm_read_xpe_state(struct rsm_ir *r, struct rsm_xpe_state *st,
 			int32_t pending_seek_delta = rsm_ir_i32(r);
 			rsm_skip_flat_layer(r, 0);
 			if (stopped || begin_seek_frame != 0 || pending_seek_delta != 0)
+				return false;
+		}
+		if (version >= 43) {
+			int32_t nr_disabled = rsm_ir_i32(r);
+			if (r->err || nr_disabled < 0 || nr_disabled > 4096 || nr_disabled != 0)
 				return false;
 		}
 		return !r->err;
@@ -1805,7 +1853,7 @@ static bool rsm_convert_xpe_array(struct rsave *rs, int32_t heap_idx,
 
 	struct rsm_ir r = { .slots = a->slots, .n = a->nr_slots, .pos = 4, .err = false };
 	int32_t version = rsm_ir_i32(&r);
-	if (r.err || version < 12 || version > 38)
+	if (r.err || version < 12 || version > 43)
 		return false;
 
 	/* Numeral fonts */
@@ -2145,7 +2193,7 @@ static bool rsm_convert_xpp2_array(struct rsave *rs, int32_t heap_idx,
 	struct rsm_ir r = { .slots = a->slots, .n = a->nr_slots, .pos = 5, .err = false };
 	int32_t version = rsm_ir_i32(&r);
 	int32_t total_size = rsm_ir_i32(&r);
-	if (r.err || version < 32 || version > 38 || total_size != a->nr_slots)
+	if (r.err || version < 32 || version > 43 || total_size != a->nr_slots)
 		return false;
 
 	int32_t nfonts = rsm_ir_i32(&r);

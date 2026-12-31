@@ -316,14 +316,18 @@ static void SDL_DestroyTexture(SDL_Texture *t) { (void)t; }
             + r"""
 int main(void)
 {
+	int fake_renderer = 0;
 	SDL_Surface panel = { .w = 640, .h = 360 };
-	assert(switch_menu_present_sdl(NULL, &panel));
+	assert(!switch_menu_present_sdl(NULL, &panel));
+	assert(!switch_menu_present_sdl(&fake_renderer, NULL));
+	assert(!cleared && !presented);
+	assert(switch_menu_present_sdl(&fake_renderer, &panel));
 	assert(cleared == 1 && presented == 1);
 	assert(last_dst.x == 0 && last_dst.y == 60 && last_dst.w == 640 && last_dst.h == 360);
 
 	/* Output-size fallback when logical size is 0 (16:9 1280x720) */
 	logical_w = logical_h = 0;
-	assert(switch_menu_present_sdl(NULL, &panel));
+	assert(switch_menu_present_sdl(&fake_renderer, &panel));
 	assert(last_dst.x == 0 && last_dst.y == 0 && last_dst.w == 1280 && last_dst.h == 720);
 	puts("OK");
 	return 0;
@@ -353,7 +357,7 @@ struct apeg_context { bool playing; uint32_t start_ticks_ms; };
 struct movie_context {
 	void *plm;
 	struct apeg_context *apeg;
-	bool plm_playing;
+	bool playing;
 	bool skipped;
 	uint32_t wall_time_ms;
 	SDL_mutex *timer_mutex;
@@ -373,8 +377,8 @@ int main(void)
 	int dummy_plm = 1;
 	struct apeg_context apeg = { .playing = true, .start_ticks_ms = 900 };
 	struct movie_context m_apeg = { .apeg = &apeg };
-	struct movie_context m_plm = { .plm = &dummy_plm, .plm_playing = true, .wall_time_ms = 1200 };
-	struct movie_context m_zero = { .plm = &dummy_plm, .plm_playing = true, .wall_time_ms = 0 };
+	struct movie_context m_plm = { .plm = &dummy_plm, .playing = true, .wall_time_ms = 1200 };
+	struct movie_context m_zero = { .plm = &dummy_plm, .playing = true, .wall_time_ms = 0 };
 	active_movies[0] = &m_apeg;
 	active_movies[1] = &m_plm;
 	active_movies[2] = &m_zero;
@@ -598,7 +602,10 @@ int main(void) {
         self.assertIn("!defined(__ANDROID__) && !defined(ALICEHUB_IOS) && !defined(__SWITCH__)", s3_cmake)
 
         savedata_c = (XSYS35 / "src" / "savedata.c").read_text(encoding="utf-8")
-        self.assertIn("if (backed_up && bak)\n\t\tremove(bak);", savedata_c)
+        # A backup that this write did not make must survive the cleanup of other spellings.
+        finalize = savedata_c.split("static void save_finalize_write(int no, bool backed_up) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (!backed_up) {", finalize)
+        self.assertIn("fc_remove_case_variants(canonical, true, backup_path);", finalize)
         self.assertIn('snprintf(bak, n, "%s.bak", canonical);\n\t\tremove(bak);', savedata_c)
 
         ios_app = (ROOT / "ios/App/AliceHubApp.swift").read_text(encoding="utf-8")

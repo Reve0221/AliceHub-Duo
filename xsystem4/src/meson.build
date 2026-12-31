@@ -28,10 +28,12 @@ xsystem4 = [version_h,
             'modifier.c',
             'msgqueue.c',
             'page.c',
+            'quicksave.c',
             'resume.c',
             'savedata.c',
             'scene.c',
             'screenshot.c',
+            'shader_cache.c',
             'sprite.c',
             'swf.c',
             'system4.c',
@@ -161,6 +163,7 @@ xsystem4 = [version_h,
             'hll/PlayDemo.c',
             'hll/PlayMovie.c',
             'hll/ReignEngine.c',
+            'hll/ReplaceText.c',
             'hll/SACT2.c',
             'hll/SengokuRanceFont.c',
             'hll/SoundFilePlayer.c',
@@ -202,6 +205,12 @@ xsystem4 = [version_h,
 ]
 
 xsystem4_deps = [libm, zlib, sdl2, ft2, ffi, cglm, sndfile, libsys4_dep] + gl_deps
+if host_machine.system() == 'windows'
+    xsystem4_deps += winhttp_lib
+elif libcurl.found()
+    xsystem4_deps += libcurl
+    add_project_arguments('-DHAVE_LIBCURL=1', language : 'c')
+endif
 
 xsystem4 += 'movie_plmpeg.c'
 

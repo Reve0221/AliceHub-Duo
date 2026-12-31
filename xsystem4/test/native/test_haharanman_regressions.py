@@ -781,6 +781,7 @@ int main(void) {{
         """Whole-screen mouse events fire before per-part click so 背景を見る stays hidden."""
         fn_update_mouse = extract_function("src/parts/input.c", "parts_update_mouse")
         fn_update_drop = extract_function("src/parts/input.c", "update_drop_target")
+        fn_drag_end = extract_function("src/parts/input.c", "notify_drag_end")
         fn_update_input = extract_function("src/parts/input.c", "PE_UpdateInputState")
 
         harness = (
@@ -866,6 +867,8 @@ struct parts {
 static struct parts *g_parts[4];
 static int g_nr_parts = 0;
 
+static void *parts_current;
+static void parts_list_ensure_sorted(void *ctx) { (void)ctx; }
 #define PARTS_LIST_FOREACH_REVERSE(p) \
 	for (int _i = g_nr_parts - 1; _i >= 0 && ((p) = g_parts[_i], 1); _i--)
 
@@ -890,6 +893,8 @@ static int click_down_parts = 0;
 static int click_down_repeat_ms = 0;
 static bool click_down_repeating = false;
 static int clicked_parts = 0;
+static int last_clicked_parts_no = 0;
+static bool last_clicked_parts_gone = false;
 static bool click_fired_this_frame = false;
 static bool parts_hold_active = false;
 static Point parts_prev_pos = {0, 0};
@@ -952,6 +957,8 @@ static void parts_engine_dirty(void) {}
 static void parts_set_state(struct parts *p, int st) { p->state = st; }
 static void parts_set_posf(struct parts *p, SDL_FPoint pos) { p->local.pos = pos; p->x = (int)pos.x; p->y = (int)pos.y; }
 static void parts_input_reset_part(struct parts *p) { if (drag_parts == p) drag_parts = NULL; }
+static void parts_check_touch_hover_transition(void) {}
+static bool input_is_touch_hover_suppressed(void) { return false; }
 static bool parts_needs_mouse_hittest(struct parts *p) { (void)p; return true; }
 static bool parts_hittest(struct parts *p, int st, Point pos)
 {
@@ -989,6 +996,8 @@ static void drag_state_reset(void) { is_dragging = false; drag_parts = NULL; dro
             + fn_update_mouse
             + "\n"
             + fn_update_drop
+            + "\n"
+            + fn_drag_end
             + "\n"
             + fn_update_input
             + r"""
@@ -1121,6 +1130,8 @@ int main(void)
 
 struct string { int size; char text[64]; };
 typedef struct { unsigned handle; int w, h; bool opaque; } Texture;
+enum gfx_texture_backup_priority { GFX_TEX_BACKUP_REQUIRED, GFX_TEX_BACKUP_RELOADABLE, GFX_TEX_BACKUP_CACHE };
+static void gfx_texture_set_backup_priority(Texture *t, enum gfx_texture_backup_priority p) { (void)t; (void)p; }
 struct cg { struct { int w, h; bool has_alpha; } metrics; };
 struct parts { int dummy; };
 struct parts_common { Texture texture; int w, h; };

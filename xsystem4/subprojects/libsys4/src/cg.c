@@ -78,7 +78,8 @@ const char *cg_file_extensions[_ALCG_NR_FORMATS] = {
 	[ALCG_JPEG]    = "jpg",
 	[ALCG_PCF]     = "pcf",
 	[ALCG_ROU]     = "rou",
-	[ALCG_TGA]     = "tga",
+	[ALCG_TGA]      = "tga",
+	[ALCG_PNG_FAST] = "png",
 };
 
 /*
@@ -133,6 +134,8 @@ bool cg_get_metrics_internal(uint8_t *buf, size_t buf_size, struct cg_metrics *d
 {
 	if (!dst)
 		return false;
+	// Some getters return without touching dst on malformed data.
+	memset(dst, 0, sizeof(*dst));
 	switch (cg_check_format_sized(buf, buf_size)) {
 	case ALCG_QNT:
 		if (!qnt_get_metrics_sized(buf, buf_size, dst))
@@ -292,6 +295,21 @@ struct cg *cg_load(struct archive *ar, int no)
 	return cg;
 }
 
+struct cg *cg_load_by_name(struct archive *ar, const char *name)
+{
+	struct cg *cg;
+	struct archive_data *dfile;
+
+	if (!ar || !name || !(dfile = archive_get_by_name(ar, name))) {
+		WARNING("Failed to load CG");
+		return NULL;
+	}
+
+	cg = cg_load_data(dfile);
+	archive_free_data(dfile);
+	return cg;
+}
+
 struct cg *cg_load_file(const char *filename)
 {
 	size_t buf_size;
@@ -315,6 +333,8 @@ int cg_write(struct cg *cg, enum cg_type type, FILE *f)
 		return qnt_write_file(cg, f);
 	case ALCG_PNG:
 		return png_cg_write(cg, f);
+	case ALCG_PNG_FAST:
+		return png_cg_write_fast(cg, f);
 	case ALCG_WEBP:
 		return webp_write(cg, f);
 	default:

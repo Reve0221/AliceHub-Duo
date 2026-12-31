@@ -29,6 +29,9 @@
 #include "gfx/gfx.h"
 #include "kiwi.h"
 #include "movie.h"
+#ifdef HAVE_FFMPEG_ASF
+#include "movie_ffmpeg.h"
+#endif
 #include "mixer.h"
 #include "sprite.h"
 #include "sts_mixer.h"
@@ -80,6 +83,9 @@ struct apeg_context {
 
 struct movie_context {
 	plm_t *plm;
+#ifdef HAVE_FFMPEG_ASF
+	struct ff_movie *ffmpeg;
+#endif
 	struct apeg_context *apeg;
 	SDL_mutex *decoder_mutex;
 
@@ -91,8 +97,12 @@ struct movie_context {
 	sts_mixer_stream_t sts_stream;
 	int voice;
 	int volume;
+	int crop_left;
+	int crop_right;
+	int crop_top;
+	int crop_bottom;
 
-	bool plm_playing;
+	bool playing;
 	bool skipped;
 	bool unsupported;
 
@@ -101,7 +111,45 @@ struct movie_context {
 	double stream_time;  // in seconds
 	uint32_t wall_time_ms;
 	SDL_mutex *timer_mutex;
+#ifdef __EMSCRIPTEN__
+	struct movie_em_audio_chunk *em_q;
+	unsigned em_q_head;
+	unsigned em_q_tail;
+	unsigned em_q_count;
+	bool em_audio_eof;
+	float em_out_interleaved[PLM_AUDIO_SAMPLES_PER_FRAME * 2];
+#endif
 };
+
+#ifdef __EMSCRIPTEN__
+#define MOVIE_EM_AUDIO_QUEUE_CAP 32
+struct movie_em_audio_chunk {
+	double time;
+	unsigned count;
+	float interleaved[PLM_AUDIO_SAMPLES_PER_FRAME * 2];
+};
+
+static void movie_em_fill_audio(struct movie_context *mc)
+{
+	if (!mc || !mc->plm || !mc->em_q || mc->em_audio_eof)
+		return;
+	while (mc->em_q_count < MOVIE_EM_AUDIO_QUEUE_CAP) {
+		SDL_LockMutex(mc->decoder_mutex);
+		plm_samples_t *frame = plm_decode_audio(mc->plm);
+		SDL_UnlockMutex(mc->decoder_mutex);
+		if (!frame) {
+			mc->em_audio_eof = true;
+			break;
+		}
+		struct movie_em_audio_chunk *slot = &mc->em_q[mc->em_q_tail];
+		slot->time = frame->time;
+		slot->count = frame->count > PLM_AUDIO_SAMPLES_PER_FRAME ? PLM_AUDIO_SAMPLES_PER_FRAME : frame->count;
+		memcpy(slot->interleaved, frame->interleaved, (size_t)slot->count * 2 * sizeof(float));
+		mc->em_q_tail = (mc->em_q_tail + 1) % MOVIE_EM_AUDIO_QUEUE_CAP;
+		mc->em_q_count++;
+	}
+}
+#endif
 
 static struct movie_context **active_movies = NULL;
 static int nr_active_movies = 0;
@@ -139,7 +187,7 @@ static bool movie_context_is_playing(struct movie_context *mc)
 		return false;
 	if (mc->apeg)
 		return mc->apeg->playing && !movie_is_end(mc);
-	return mc->plm_playing && !movie_is_end(mc);
+	return mc->playing && !movie_is_end(mc);
 }
 
 static void apeg_decode_block(plm_video_t *self, int block)
@@ -593,6 +641,36 @@ static int audio_callback(sts_mixer_sample_t *sample, void *data)
 	struct movie_context *mc = data;
 	assert(sample == &mc->sts_stream.sample);
 
+#ifdef __EMSCRIPTEN__
+	// Never call plm_decode_audio() inside the audio callback on WASM: .mpg files
+	// live on LAZYFS and fd_read cannot Asyncify-suspend inside audio mixing.
+	if (mc->em_q && mc->em_q_count > 0) {
+		struct movie_em_audio_chunk *slot = &mc->em_q[mc->em_q_head];
+		unsigned count = slot->count;
+		memcpy(mc->em_out_interleaved, slot->interleaved, (size_t)count * 2 * sizeof(float));
+		double t = slot->time;
+		mc->em_q_head = (mc->em_q_head + 1) % MOVIE_EM_AUDIO_QUEUE_CAP;
+		mc->em_q_count--;
+
+		sample->length = count * 2;
+		sample->data = mc->em_out_interleaved;
+		SDL_LockMutex(mc->timer_mutex);
+		mc->stream_time = t;
+		mc->wall_time_ms = SDL_GetTicks();
+		SDL_UnlockMutex(mc->timer_mutex);
+		return STS_STREAM_CONTINUE;
+	}
+	if (mc->em_audio_eof || !mc->em_q) {
+		sample->length = 0;
+		sample->data = NULL;
+		mc->voice = -1;
+		return STS_STREAM_COMPLETE;
+	}
+	memset(mc->em_out_interleaved, 0, sizeof(mc->em_out_interleaved));
+	sample->length = PLM_AUDIO_SAMPLES_PER_FRAME * 2;
+	sample->data = mc->em_out_interleaved;
+	return STS_STREAM_CONTINUE;
+#else
 	SDL_LockMutex(mc->decoder_mutex);
 	plm_samples_t *frame = plm_decode_audio(mc->plm);
 	SDL_UnlockMutex(mc->decoder_mutex);
@@ -611,6 +689,7 @@ static int audio_callback(sts_mixer_sample_t *sample, void *data)
 	mc->wall_time_ms = SDL_GetTicks();
 	SDL_UnlockMutex(mc->timer_mutex);
 	return STS_STREAM_CONTINUE;
+#endif
 }
 
 static void prepare_movie_shader(struct gfx_render_job *job, void *data)
@@ -680,15 +759,53 @@ static void update_texture(GLuint unit, struct movie_context *mc, int idx, plm_p
 {
 	glActiveTexture(unit);
 	glBindTexture(GL_TEXTURE_2D, mc->textures[idx]);
+#ifdef __vita__
+	const GLenum internal_fmt = GL_LUMINANCE;
+	const GLenum tex_fmt = GL_LUMINANCE;
+#else
+	const GLenum internal_fmt = GL_R8;
+	const GLenum tex_fmt = GL_RED;
+#endif
 	if (mc->tex_w[idx] == plane->width && mc->tex_h[idx] == plane->height) {
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, plane->width, plane->height,
-		                GL_RED, GL_UNSIGNED_BYTE, plane->data);
+		                tex_fmt, GL_UNSIGNED_BYTE, plane->data);
 	} else {
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, plane->width, plane->height, 0,
-		             GL_RED, GL_UNSIGNED_BYTE, plane->data);
+		glTexImage2D(GL_TEXTURE_2D, 0, internal_fmt, plane->width, plane->height, 0,
+		             tex_fmt, GL_UNSIGNED_BYTE, plane->data);
 		mc->tex_w[idx] = plane->width;
 		mc->tex_h[idx] = plane->height;
 	}
+}
+
+static void update_texture_cropped(GLuint unit, struct movie_context *mc, int idx,
+		plm_plane_t *plane, unsigned cx, unsigned cy, unsigned cw, unsigned ch)
+{
+	if (cx == 0 && cy == 0 && cw == plane->width && ch == plane->height) {
+		update_texture(unit, mc, idx, plane);
+		return;
+	}
+	if (cx == 0 && cw == plane->width) {
+		plm_plane_t sub = {
+			.width = cw,
+			.height = ch,
+			.data = plane->data + (size_t)cy * plane->width,
+		};
+		update_texture(unit, mc, idx, &sub);
+		return;
+	}
+	uint8_t *tmp = malloc((size_t)cw * ch);
+	if (!tmp) {
+		update_texture(unit, mc, idx, plane);
+		return;
+	}
+	for (unsigned row = 0; row < ch; row++) {
+		memcpy(tmp + (size_t)row * cw,
+		       plane->data + (size_t)(cy + row) * plane->width + cx,
+		       cw);
+	}
+	plm_plane_t sub = { .width = cw, .height = ch, .data = tmp };
+	update_texture(unit, mc, idx, &sub);
+	free(tmp);
 }
 
 struct movie_context *movie_load(const char *filename)
@@ -714,16 +831,50 @@ struct movie_context *movie_load(const char *filename)
 	struct movie_context *mc = xcalloc(1, sizeof(struct movie_context));
 	mc->voice = -1;
 	mc->volume = 100;
+#ifdef HAVE_FFMPEG_ASF
+	// MangaGamer's rance6op.mpg is an ASF file, and Beat Blades Haruka ENG's
+	// .alm movies are WebM/Matroska (EBML). Check their headers before PL_MPEG
+	// scans the entire movie looking for an MPEG pack header.
+	static const uint8_t asf_guid[] = {
+		0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11,
+		0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c
+	};
+	static const uint8_t ebml_magic[] = { 0x1a, 0x45, 0xdf, 0xa3 };
+	uint8_t header[sizeof(asf_guid)];
+	size_t nread = fread(header, 1, sizeof(header), fp);
+	if ((nread == sizeof(header) && !memcmp(header, asf_guid, sizeof(header))) ||
+			(nread >= sizeof(ebml_magic) && !memcmp(header, ebml_magic, sizeof(ebml_magic)))) {
+		fclose(fp);
+		mc->ffmpeg = ff_movie_load(path);
+		free(path);
+		if (mc->ffmpeg) {
+			register_movie(mc);
+		} else {
+			mc->unsupported = true;
+			mc->skipped = true;
+		}
+		return mc;
+	}
+	rewind(fp);
+#endif
 	mc->plm = plm_create_with_file(fp, TRUE);
 	if (!mc->plm || !plm_has_headers(mc->plm) ||
 			plm_get_num_video_streams(mc->plm) <= 0) {
-		WARNING("%s: unsupported movie format (not MPEG-1 PS); skipping playback", path);
 		if (mc->plm) {
 			plm_destroy(mc->plm);
 			mc->plm = NULL;
 		} else {
 			fclose(fp);
 		}
+#ifdef HAVE_FFMPEG_ASF
+		mc->ffmpeg = ff_movie_load(path);
+		if (mc->ffmpeg) {
+			free(path);
+			register_movie(mc);
+			return mc;
+		}
+#endif
+		WARNING("%s: unsupported movie format (not MPEG-1 PS); skipping playback", path);
 		free(path);
 		mc->unsupported = true;
 		mc->skipped = true;
@@ -890,6 +1041,13 @@ void movie_free(struct movie_context *mc)
 	if (!mc)
 		return;
 	unregister_movie(mc);
+#ifdef HAVE_FFMPEG_ASF
+	if (mc->ffmpeg) {
+		ff_movie_free(mc->ffmpeg);
+		free(mc);
+		return;
+	}
+#endif
 	mc->voice = -1;
 	mixer_stream_stop_stream(&mc->sts_stream);
 
@@ -909,6 +1067,10 @@ void movie_free(struct movie_context *mc)
 	}
 	if (mc->plm)
 		plm_destroy(mc->plm);
+#ifdef __EMSCRIPTEN__
+	free(mc->em_q);
+	mc->em_q = NULL;
+#endif
 	gfx_unregister_reset_callback(movie_mc_on_gl_reset, mc);
 	if (mc->textures[0] && SDL_GL_GetCurrentContext() && glIsTexture(mc->textures[0]))
 		glDeleteTextures(3, mc->textures);
@@ -928,16 +1090,31 @@ bool movie_play(struct movie_context *mc)
 	if (mc->apeg)
 		return movie_play_at(mc, 0);
 
+	mc->skipped = false;
+	mc->playing = true;
+	movie_playback_seq++;
+#ifdef HAVE_FFMPEG_ASF
+	if (mc->ffmpeg) {
+		ff_movie_play(mc->ffmpeg, mc->volume);
+		return true;
+	}
+#endif
 	mc->voice = -1;
 	mixer_stream_stop_stream(&mc->sts_stream);
-	mc->skipped = false;
-	mc->plm_playing = true;
-	movie_playback_seq++;
 
 	// Start the audio stream.
 	mc->stream_time = 0.0;
 	mc->wall_time_ms = SDL_GetTicks();
 	if (plm_get_num_audio_streams(mc->plm) > 0 && plm_get_samplerate(mc->plm) > 0) {
+#ifdef __EMSCRIPTEN__
+		if (!mc->em_q)
+			mc->em_q = xcalloc(MOVIE_EM_AUDIO_QUEUE_CAP, sizeof(*mc->em_q));
+		mc->em_q_head = 0;
+		mc->em_q_tail = 0;
+		mc->em_q_count = 0;
+		mc->em_audio_eof = false;
+		movie_em_fill_audio(mc);
+#endif
 		mc->sts_stream.userdata = mc;
 		mc->sts_stream.callback = audio_callback;
 		mc->sts_stream.sample.frequency = plm_get_samplerate(mc->plm);
@@ -1020,6 +1197,10 @@ bool movie_draw(struct movie_context *mc, struct sact_sprite *sprite)
 	if (mc->unsupported || mc->skipped)
 		return sprite != NULL;
 
+#ifdef HAVE_FFMPEG_ASF
+	if (mc->ffmpeg)
+		return ff_movie_draw(mc->ffmpeg, sprite);
+#endif
 	plm_frame_t *frame = NULL;
 	if (mc->apeg) {
 		struct apeg_context *apeg = mc->apeg;
@@ -1052,6 +1233,9 @@ bool movie_draw(struct movie_context *mc, struct sact_sprite *sprite)
 		apeg->has_rendered_frame = true;
 		SDL_UnlockMutex(mc->decoder_mutex);
 	} else {
+#ifdef __EMSCRIPTEN__
+		movie_em_fill_audio(mc);
+#endif
 		// Decode a frame, unless we already have one.
 		frame = mc->pending_video_frame;
 		mc->pending_video_frame = NULL;
@@ -1093,9 +1277,40 @@ bool movie_draw(struct movie_context *mc, struct sact_sprite *sprite)
 		movie_alloc_yuv_textures(mc);
 	}
 	// Render the frame.
-	update_texture(GL_TEXTURE0, mc, 0, &frame->y);
-	update_texture(GL_TEXTURE1, mc, 1, &frame->cb);
-	update_texture(GL_TEXTURE2, mc, 2, &frame->cr);
+	unsigned y_x = 0, y_y = 0, y_w = frame->y.width, y_h = frame->y.height;
+	unsigned c_x = 0, c_y = 0, c_w = frame->cb.width, c_h = frame->cb.height;
+	if (mc->crop_left >= 0 && mc->crop_right >= 0 &&
+			mc->crop_top >= 0 && mc->crop_bottom >= 0 &&
+			(mc->crop_left || mc->crop_right || mc->crop_top || mc->crop_bottom)) {
+		unsigned src_w = frame->width > 0 && frame->width <= frame->y.width ? frame->width : frame->y.width;
+		unsigned src_h = frame->height > 0 && frame->height <= frame->y.height ? frame->height : frame->y.height;
+		if ((unsigned)mc->crop_left < src_w &&
+				(unsigned)mc->crop_right < src_w - (unsigned)mc->crop_left &&
+				(unsigned)mc->crop_top < src_h &&
+				(unsigned)mc->crop_bottom < src_h - (unsigned)mc->crop_top) {
+			unsigned x0 = (unsigned)mc->crop_left & ~1u;
+			unsigned y0 = (unsigned)mc->crop_top & ~1u;
+			unsigned x1 = src_w - (unsigned)mc->crop_right;
+			unsigned y1 = src_h - (unsigned)mc->crop_bottom;
+			unsigned cw = (x1 - x0 + 1u) / 2u;
+			unsigned ch = (y1 - y0 + 1u) / 2u;
+			if (x0 / 2u + cw <= frame->cb.width && y0 / 2u + ch <= frame->cb.height &&
+					x0 / 2u + cw <= frame->cr.width && y0 / 2u + ch <= frame->cr.height) {
+				y_x = x0; y_y = y0; y_w = x1 - x0; y_h = y1 - y0;
+				c_x = x0 / 2u; c_y = y0 / 2u; c_w = cw; c_h = ch;
+			}
+		}
+	}
+	if (y_x == 0 && y_y == 0 && y_w == frame->y.width && y_h == frame->y.height &&
+			c_x == 0 && c_y == 0 && c_w == frame->cb.width && c_h == frame->cb.height) {
+		update_texture(GL_TEXTURE0, mc, 0, &frame->y);
+		update_texture(GL_TEXTURE1, mc, 1, &frame->cb);
+		update_texture(GL_TEXTURE2, mc, 2, &frame->cr);
+	} else {
+		update_texture_cropped(GL_TEXTURE0, mc, 0, &frame->y, y_x, y_y, y_w, y_h);
+		update_texture_cropped(GL_TEXTURE1, mc, 1, &frame->cb, c_x, c_y, c_w, c_h);
+		update_texture_cropped(GL_TEXTURE2, mc, 2, &frame->cr, c_x, c_y, c_w, c_h);
+	}
 	glActiveTexture(GL_TEXTURE0);
 
 	float w, h;
@@ -1139,6 +1354,10 @@ bool movie_is_end(struct movie_context *mc)
 {
 	if (!mc || mc->unsupported || mc->skipped)
 		return true;
+#ifdef HAVE_FFMPEG_ASF
+	if (mc->ffmpeg)
+		return ff_movie_is_end(mc->ffmpeg);
+#endif
 	if (mc->apeg) {
 		struct apeg_context *apeg = mc->apeg;
 		if (apeg->has_sond_chunk) {
@@ -1160,6 +1379,10 @@ int movie_get_position(struct movie_context *mc)
 {
 	if (!mc || mc->unsupported)
 		return 0;
+#ifdef HAVE_FFMPEG_ASF
+	if (mc->ffmpeg)
+		return mc->playing ? ff_movie_get_position(mc->ffmpeg) : 0;
+#endif
 	if (mc->apeg) {
 		struct apeg_context *apeg = mc->apeg;
 		if (apeg->has_manual_time)
@@ -1186,6 +1409,10 @@ int movie_get_width(struct movie_context *mc)
 {
 	if (!mc)
 		return 0;
+#ifdef HAVE_FFMPEG_ASF
+	if (mc->ffmpeg)
+		return ff_movie_get_width(mc->ffmpeg);
+#endif
 	if (mc->apeg)
 		return mc->apeg->width;
 	return mc->plm ? plm_get_width(mc->plm) : 0;
@@ -1195,6 +1422,10 @@ int movie_get_height(struct movie_context *mc)
 {
 	if (!mc)
 		return 0;
+#ifdef HAVE_FFMPEG_ASF
+	if (mc->ffmpeg)
+		return ff_movie_get_height(mc->ffmpeg);
+#endif
 	if (mc->apeg)
 		return mc->apeg->height;
 	return mc->plm ? plm_get_height(mc->plm) : 0;
@@ -1209,8 +1440,28 @@ bool movie_set_volume(struct movie_context *mc, int volume)
 	else if (volume > 100)
 		volume = 100;
 	mc->volume = volume;
+#ifdef HAVE_FFMPEG_ASF
+	if (mc->ffmpeg) {
+		ff_movie_set_volume(mc->ffmpeg, volume);
+		return true;
+	}
+#endif
 	mixer_stream_set_volume_stream(&mc->sts_stream, volume);
 	return true;
+}
+
+void movie_set_crop(struct movie_context *mc, int left, int right, int top, int bottom)
+{
+	if (!mc)
+		return;
+	mc->crop_left = left;
+	mc->crop_right = right;
+	mc->crop_top = top;
+	mc->crop_bottom = bottom;
+#ifdef HAVE_FFMPEG_ASF
+	if (mc->ffmpeg)
+		ff_movie_set_crop(mc->ffmpeg, left, right, top, bottom);
+#endif
 }
 
 static void movie_skip_one(struct movie_context *mc)
@@ -1218,6 +1469,13 @@ static void movie_skip_one(struct movie_context *mc)
 	if (!mc || mc->skipped)
 		return;
 	mc->skipped = true;
+	mc->playing = false;
+#ifdef HAVE_FFMPEG_ASF
+	if (mc->ffmpeg) {
+		ff_movie_stop(mc->ffmpeg);
+		return;
+	}
+#endif
 	mc->voice = -1;
 	mixer_stream_stop_stream(&mc->sts_stream);
 	if (mc->apeg) {
@@ -1226,8 +1484,6 @@ static void movie_skip_one(struct movie_context *mc)
 		apeg->current_time_ms = apeg->end_time_ms;
 		if (apeg->has_audio && apeg->sound_id > 0)
 			kiwi_stop_sound(apeg->sound_id);
-	} else if (mc->plm) {
-		mc->plm_playing = false;
 	}
 }
 
@@ -1286,9 +1542,15 @@ void movie_on_background(bool paused)
 		struct movie_context *mc = active_movies[i];
 		if (!mc || mc->skipped)
 			continue;
+#ifdef HAVE_FFMPEG_ASF
+		if (mc->ffmpeg && mc->playing) {
+			ff_movie_resume(mc->ffmpeg, delta, now_ticks);
+			continue;
+		}
+#endif
 		if (mc->apeg && mc->apeg->playing) {
 			mc->apeg->start_ticks_ms = shift_movie_tick_clamped(mc->apeg->start_ticks_ms, delta, now_ticks);
-		} else if (mc->plm && mc->plm_playing) {
+		} else if (mc->plm && mc->playing) {
 			SDL_LockMutex(mc->timer_mutex);
 			if (mc->wall_time_ms) {
 				uint32_t shifted = shift_movie_tick_clamped(mc->wall_time_ms, delta, now_ticks);

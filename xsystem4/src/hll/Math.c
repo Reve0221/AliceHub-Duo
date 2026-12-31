@@ -14,6 +14,8 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
@@ -32,6 +34,50 @@
 
 static struct mt19937 mt;
 static bool mt_initialized;
+static struct mt19937 mt2002;
+static bool mt2002_initialized;
+
+static void mt2002_init(uint32_t seed)
+{
+	mt19937_init_2002(&mt2002, seed);
+	mt2002_initialized = true;
+}
+
+static uint32_t mt2002_genrand(void)
+{
+	if (!mt2002_initialized)
+		mt2002_init(5489u);
+	return mt19937_genrand(&mt2002);
+}
+
+uint32_t math_entropy_seed(void)
+{
+	static atomic_uint_fast32_t seq = 0;
+	uint64_t t = (uint64_t)time(NULL);
+#ifdef _MSC_VER
+	t ^= ((uint64_t)clock() << 16);
+	struct timespec ts;
+	if (timespec_get(&ts, TIME_UTC) == TIME_UTC)
+		t ^= ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec;
+#else
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+		t ^= ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec;
+	if (clock_gettime(CLOCK_REALTIME, &ts) == 0)
+		t ^= ((uint64_t)ts.tv_nsec << 11) ^ (uint64_t)ts.tv_sec;
+#endif
+	uint32_t s = (uint32_t)(t ^ (t >> 32));
+	uint32_t n = (uint32_t)atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed) + 1u;
+	s ^= n * 2654435761u;
+	s ^= (uint32_t)((uintptr_t)&mt >> 4);
+	/* Murmur3 fmix32 avalanche so closely spaced startups diverge completely */
+	s ^= s >> 16;
+	s *= 0x85ebca6bu;
+	s ^= s >> 13;
+	s *= 0xc2b2ae35u;
+	s ^= s >> 16;
+	return s;
+}
 
 static uint32_t math_genrand(void)
 {
@@ -87,9 +133,28 @@ static void Math_SetSeed(int seed)
 	mt_initialized = true;
 }
 
+static void Math_MTSetSeed(int seed)
+{
+	mt2002_init((uint32_t)seed);
+}
+
+void math_seed_for_new_session(void)
+{
+	uint32_t seed = math_entropy_seed() | 1u;
+	if (seed == 4357u)
+		seed = (seed ^ 0x9e3779b8u) | 1u;
+	Math_SetSeed((int)seed);
+	mt2002_init(math_entropy_seed());
+}
+
 static void Math_SetSeedByCurrentTime(void)
 {
-	Math_SetSeed(time(NULL));
+	Math_SetSeed((int)math_entropy_seed());
+}
+
+static void Math_MTSetSeedByCurrentTime(void)
+{
+	mt2002_init(math_entropy_seed());
 }
 
 static int Math_Min(int a, int b)
@@ -206,6 +271,16 @@ static float Math_RandF(void)
 	return (float)(math_genrand() * (1.0 / 4294967296.0));
 }
 
+static int Math_MTRand(void)
+{
+	return (int)(mt2002_genrand() >> 1);
+}
+
+static float Math_MTRandF(void)
+{
+	return (float)((double)mt2002_genrand() * (1.0 / 4294967296.0));
+}
+
 static void shuffle_array(int *a, int len)
 {
 	for (int i = len - 1; i > 0; i--) {
@@ -267,6 +342,7 @@ static void Math_ModuleFini(void)
 	}
 	shuffle_tables = NULL;
 	mt_initialized = false;
+	mt2002_initialized = false;
 }
 
 //void Math_RandTable2Init(int num, struct page *array);
@@ -303,7 +379,8 @@ static int Math_Round(float f)
 
 static float Math_MTRandFInclude1(void)
 {
-	return (float)(math_genrand() * (1.0 / 4294967295.0));
+	// Matches System 4.3 (Evenicle 2): MT19937-2002 scaled by 2^-32.
+	return (float)((double)mt2002_genrand() * (1.0 / 4294967296.0));
 }
 
 static bool Math_BezierCurve(struct page **x_array, struct page **y_array, int num, float t, int *result_x, int *result_y)
@@ -349,10 +426,10 @@ HLL_LIBRARY(Math,
 	    //HLL_EXPORT(SetRandMode, Math_SetRandMode),
 	    HLL_EXPORT(Rand, Math_Rand),
 	    HLL_EXPORT(RandF, Math_RandF),
-	    HLL_EXPORT(MTSetSeed, Math_SetSeed),
-	    HLL_EXPORT(MTSetSeedByCurrentTime, Math_SetSeedByCurrentTime),
-	    HLL_EXPORT(MTRand, Math_Rand),
-	    HLL_EXPORT(MTRandF, Math_RandF),
+	    HLL_EXPORT(MTSetSeed, Math_MTSetSeed),
+	    HLL_EXPORT(MTSetSeedByCurrentTime, Math_MTSetSeedByCurrentTime),
+	    HLL_EXPORT(MTRand, Math_MTRand),
+	    HLL_EXPORT(MTRandF, Math_MTRandF),
 	    HLL_EXPORT(MTRandFInclude1, Math_MTRandFInclude1),
 	    HLL_EXPORT(RandTableInit, Math_RandTableInit),
 	    HLL_EXPORT(RandTable, Math_RandTable),

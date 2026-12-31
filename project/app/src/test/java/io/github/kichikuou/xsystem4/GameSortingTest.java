@@ -3,6 +3,8 @@ package io.github.kichikuou.xsystem4;
 import android.app.Activity;
 import android.content.Context;
 import android.content.res.Configuration;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.view.ContextThemeWrapper;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -13,6 +15,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -243,7 +246,7 @@ public class GameSortingTest {
         assertEquals(ids(missing), ids(sort(missing, GameSortMode.RATING)));
     }
     @Test public void settingsDialogSelectsPersistsAndAnnouncesCurrentMode() {
-        org.robolectric.android.controller.ActivityController<SettingsActivity> controller = Robolectric.buildActivity(SettingsActivity.class).setup();
+        ActivityController<SettingsActivity> controller = Robolectric.buildActivity(SettingsActivity.class).setup();
         SettingsActivity settings = controller.get();
         try {
             View row = settings.findViewById(R.id.row_settings_game_sort);
@@ -265,11 +268,176 @@ public class GameSortingTest {
             assertEquals(settings.getString(R.string.settings_game_sort) + ", " + label, row.getContentDescription().toString());
         } finally { controller.pause().stop().destroy(); }
     }
+
+    @Test public void launcherToolbarSortSubmenuSelectsPersistsReordersAndSyncsWithSettings() {
+        AppSettings.INSTANCE.completeOnboarding(activity, false);
+        AppSettings.INSTANCE.setUpdateCheckEnabled(activity, false);
+        try (ActivityController<LauncherActivity> controller =
+                     Robolectric.buildActivity(LauncherActivity.class).setup()) {
+            LauncherActivity launcher = controller.get();
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+            android.widget.ListView listView = launcher.findViewById(R.id.list);
+            android.widget.ListAdapter listAdapter = listView.getAdapter();
+            assertNotNull(listAdapter);
+
+            android.view.Menu menu = new android.widget.PopupMenu(launcher, new View(launcher)).getMenu();
+            assertTrue(launcher.onCreateOptionsMenu(menu));
+            assertTrue(launcher.onPrepareOptionsMenu(menu));
+
+            assertEquals(R.id.action_search, menu.getItem(0).getItemId());
+            assertEquals(R.id.action_sort, menu.getItem(1).getItemId());
+            assertEquals(R.id.action_settings, menu.getItem(2).getItemId());
+            android.view.MenuItem sortItem = menu.findItem(R.id.action_sort);
+            assertNotNull(sortItem);
+            assertEquals(
+                    launcher.getString(R.string.settings_game_sort) + ", " + launcher.getString(R.string.game_sort_catalog_short),
+                    sortItem.getContentDescription().toString());
+
+            android.view.SubMenu sort = sortItem.getSubMenu();
+            assertNotNull(sort);
+            assertEquals(4, sort.size());
+            int[] itemIds = {R.id.action_sort_catalog, R.id.action_sort_name, R.id.action_sort_rating, R.id.action_sort_release_date};
+            int[] fullLabels = {R.string.game_sort_catalog, R.string.game_sort_name, R.string.game_sort_rating, R.string.game_sort_release_date};
+            for (int i = 0; i < fullLabels.length; i++) {
+                android.view.MenuItem item = sort.findItem(itemIds[i]);
+                assertNotNull(item);
+                assertEquals(launcher.getString(fullLabels[i]), item.getTitle().toString());
+            }
+            assertTrue(sort.findItem(R.id.action_sort_catalog).isChecked());
+            assertFalse(sort.findItem(R.id.action_sort_rating).isChecked());
+
+            List<String> catalogOrder = listGameIds(listAdapter);
+            assertTrue(catalogOrder.size() > 10);
+
+            // Selecting RATING via submenu persists, reorders the visible ListView, and updates menu state.
+            assertTrue(launcher.onOptionsItemSelected(sort.findItem(R.id.action_sort_rating)));
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+            assertEquals(GameSortMode.RATING, AppSettings.INSTANCE.getGameSortMode(launcher));
+            List<String> ratingOrder = listGameIds(listAdapter);
+            assertNotEquals("selecting rating sort must reorder ListView items", catalogOrder, ratingOrder);
+            assertEquals(GameCatalog.ID_RANCE10, ratingOrder.get(0));
+
+            assertTrue(launcher.onPrepareOptionsMenu(menu));
+            assertTrue(sort.findItem(R.id.action_sort_rating).isChecked());
+            assertFalse(sort.findItem(R.id.action_sort_catalog).isChecked());
+            assertEquals(
+                    launcher.getString(R.string.settings_game_sort) + ", " + launcher.getString(R.string.game_sort_rating_short),
+                    sortItem.getContentDescription().toString());
+
+            // Selecting RELEASE_DATE reorders ListView again (newest listed edition first).
+            assertTrue(launcher.onOptionsItemSelected(sort.findItem(R.id.action_sort_release_date)));
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+            assertEquals(GameSortMode.RELEASE_DATE, AppSettings.INSTANCE.getGameSortMode(launcher));
+            List<String> releaseOrder = listGameIds(listAdapter);
+            assertNotEquals(ratingOrder, releaseOrder);
+            assertEquals(GameCatalog.ID_YORUGAKURU, releaseOrder.get(0));
+
+            // SettingsActivity stays in sync with toolbar sort changes and vice versa.
+            try (ActivityController<SettingsActivity> settingsCtrl =
+                         Robolectric.buildActivity(SettingsActivity.class).setup()) {
+                SettingsActivity settings = settingsCtrl.get();
+                assertEquals(
+                        settings.getString(R.string.game_sort_release_date_short),
+                        ((TextView) settings.findViewById(R.id.value_settings_game_sort)).getText().toString());
+                AppSettings.INSTANCE.setGameSortMode(settings, GameSortMode.NAME);
+            }
+            controller.pause().resume();
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+            List<String> nameOrder = listGameIds(listAdapter);
+            assertNotEquals(releaseOrder, nameOrder);
+            assertTrue(launcher.onPrepareOptionsMenu(menu));
+            assertTrue(sort.findItem(R.id.action_sort_name).isChecked());
+        }
+    }
+
+    private static List<String> listGameIds(android.widget.ListAdapter adapter) {
+        List<String> ids = new ArrayList<>();
+        for (int i = 0; i < adapter.getCount(); i++) {
+            Object item = adapter.getItem(i);
+            if (item instanceof GameSelectEntry) {
+                ids.add(((GameSelectEntry) item).getDescriptor().getId());
+            }
+        }
+        return ids;
+    }
+
     private BaseAdapter adapter(GameList list) throws Exception {
         java.lang.reflect.Constructor<?> ctor = Class.forName("io.github.kichikuou.xsystem4.GameSelectAdapter")
                 .getDeclaredConstructor(Activity.class, GameList.class, String.class);
         ctor.setAccessible(true); return (BaseAdapter) ctor.newInstance(activity, list, GameCatalog.INSTANCE.getRunningGameRoot(activity));
     }
+
+    public static class CountingActivity extends Activity {
+        int filesDirLookups;
+        @Override public File getFilesDir() {
+            filesDirLookups++;
+            return super.getFilesDir();
+        }
+    }
+
+    @Test @Config(qualifiers = "night")
+    public void launcherBindsRowsWithoutRecheckingPaletteFiles() throws Exception {
+        try (ActivityController<CountingActivity> controller =
+                     Robolectric.buildActivity(CountingActivity.class).setup()) {
+            CountingActivity host = controller.get();
+            host.setTheme(R.style.Theme_Launcher);
+            activity = host;
+            AppSettings.INSTANCE.setGameFavorite(host, GameCatalog.ID_RANCE10, true);
+            AppSettings.INSTANCE.setOnlineInstallEnabled(host, true);
+            AppSettings.INSTANCE.setColorPalette(host, AppSettings.PALETTE_CUSTOM);
+            AppSettings.INSTANCE.setCustomPaletteColor(host, 0xff3068cc);
+            CustomPalette.Tokens colors = CustomPalette.activeTokens(host);
+            GameList list = new GameList(host);
+            try {
+                BaseAdapter rows = adapter(list);
+                AppSettings.INSTANCE.setCustomPaletteColor(host, 0xffca3050);
+                host.filesDirLookups = 0;
+                View header = rows.getView(0, null, null);
+                int rancePosition = gamePosition(rows, GameCatalog.ID_RANCE10);
+                assertEquals(1, rancePosition);
+                View card = rows.getView(rancePosition, null, null);
+                assertEquals(0, host.filesDirLookups);
+                assertEquals(colors.getPrimary(),
+                        ((TextView) header.findViewById(R.id.section_header_title)).getCurrentTextColor());
+                assertEquals(View.VISIBLE, card.findViewById(R.id.favorite_star).getVisibility());
+                TextView chip = card.findViewById(R.id.translation_badge);
+                assertEquals(colors.getTonePrimaryFg(), chip.getCurrentTextColor());
+                assertEquals(colors.getTonePrimaryBg(),
+                        ((GradientDrawable) chip.getBackground()).getColor().getDefaultColor());
+                LayerDrawable ripple = (LayerDrawable) card.findViewById(R.id.card_container).getBackground();
+                LayerDrawable layers = (LayerDrawable) ripple.getDrawable(0);
+                assertEquals(colors.getSurface(),
+                        ((GradientDrawable) layers.getDrawable(0)).getColor().getDefaultColor());
+
+                // A recreated launcher must pick up the new seed.
+                BaseAdapter freshRows = adapter(list);
+                View freshHeader = freshRows.getView(0, null, null);
+                int headerPrimary = ((TextView) freshHeader.findViewById(R.id.section_header_title)).getCurrentTextColor();
+                assertNotEquals(colors.getPrimary(), headerPrimary);
+                assertEquals(UiKit.INSTANCE.primaryColor(host), headerPrimary);
+                int freshPosition = gamePosition(freshRows, GameCatalog.ID_RANCE10);
+                assertEquals(1, freshPosition);
+                View fresh = freshRows.getView(freshPosition, null, null);
+                TextView freshChip = fresh.findViewById(R.id.translation_badge);
+                int primary = freshChip.getCurrentTextColor();
+                CustomPalette.Tokens freshColors = CustomPalette.activeTokens(host);
+                assertNotEquals(colors.getTonePrimaryFg(), primary);
+                assertEquals(freshColors.getTonePrimaryFg(), primary);
+            } finally {
+                list.close();
+            }
+        }
+    }
+
+    private static int gamePosition(BaseAdapter adapter, String id) {
+        for (int i = 0; i < adapter.getCount(); i++) {
+            Object item = adapter.getItem(i);
+            if (item instanceof GameSelectEntry &&
+                    id.equals(((GameSelectEntry) item).getDescriptor().getId())) return i;
+        }
+        return -1;
+    }
+
     private void call(Object target, String name, Object... args) throws Exception {
         Class<?>[] types = Arrays.stream(args).map(Object::getClass).toArray(Class<?>[]::new);
         java.lang.reflect.Method method = target.getClass().getDeclaredMethod(name, types);
@@ -315,6 +483,58 @@ public class GameSortingTest {
             list.close(); new File(dir, "AliceStart.ini").delete(); new File(dir, "Rance10.ain").delete(); dir.delete();
         }
     }
+
+    @Test public void launcherHidesTranslationBadgeWhenOnlineInstallDisabled() throws Exception {
+        try (ActivityController<Activity> controller =
+                     Robolectric.buildActivity(Activity.class).setup()) {
+            Activity host = controller.get();
+            host.setTheme(R.style.Theme_Launcher);
+            activity = host;
+            GameList list = new GameList(host);
+            try {
+                // Default: online download disabled -> hide 熟肉/生肉 badge and exclude from search.
+                assertFalse(AppSettings.INSTANCE.isOnlineInstallEnabled(host));
+                BaseAdapter rows = adapter(list);
+                int rancePos = gamePosition(rows, GameCatalog.ID_RANCE10);
+                assertTrue(rancePos >= 0);
+                View card = rows.getView(rancePos, null, null);
+                TextView chip = card.findViewById(R.id.translation_badge);
+                assertEquals(View.GONE, chip.getVisibility());
+
+                call(rows, "setFilter", host.getString(R.string.game_translation_cn));
+                assertEquals(0, rows.getCount());
+                call(rows, "setFilter", host.getString(R.string.game_translation_raw));
+                assertEquals(0, rows.getCount());
+                call(rows, "setFilter", "");
+
+                // Enable online download and reload -> badge becomes visible and searchable.
+                AppSettings.INSTANCE.setOnlineInstallEnabled(host, true);
+                java.lang.reflect.Method reload = rows.getClass().getDeclaredMethod("reload", String.class);
+                reload.setAccessible(true);
+                reload.invoke(rows, GameCatalog.INSTANCE.getRunningGameRoot(host));
+                View reboundCard = rows.getView(gamePosition(rows, GameCatalog.ID_RANCE10), card, null);
+                TextView reboundChip = reboundCard.findViewById(R.id.translation_badge);
+                assertEquals(View.VISIBLE, reboundChip.getVisibility());
+                assertEquals(host.getString(R.string.game_translation_cn), reboundChip.getText().toString());
+
+                call(rows, "setFilter", host.getString(R.string.game_translation_cn));
+                assertTrue(rows.getCount() > 0);
+                call(rows, "setFilter", "");
+
+                // Disable online download again -> recycled card hides badge cleanly.
+                AppSettings.INSTANCE.setOnlineInstallEnabled(host, false);
+                reload.invoke(rows, GameCatalog.INSTANCE.getRunningGameRoot(host));
+                View hiddenAgain = rows.getView(gamePosition(rows, GameCatalog.ID_RANCE10), reboundCard, null);
+                assertEquals(View.GONE, hiddenAgain.findViewById(R.id.translation_badge).getVisibility());
+
+                call(rows, "setFilter", host.getString(R.string.game_translation_cn));
+                assertEquals(0, rows.getCount());
+            } finally {
+                list.close();
+            }
+        }
+    }
+
     @Test public void settingsRowIsInlineAccessibleAndEllipsizesShortValuesInAllLanguages() {
         int[] shortLabels = {R.string.game_sort_catalog_short, R.string.game_sort_name_short, R.string.game_sort_rating_short, R.string.game_sort_release_date_short};
         for (String language : Arrays.asList("en", "zh", "ja")) {

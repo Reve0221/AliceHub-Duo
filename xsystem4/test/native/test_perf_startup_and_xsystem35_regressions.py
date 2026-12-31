@@ -45,6 +45,8 @@ import tempfile
 import unittest
 import zlib
 
+from native_harness import link_stubs
+
 ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = ROOT.parent
 X35_ROOT = REPO_ROOT / "xsystem35"
@@ -100,7 +102,7 @@ def run_c_binary(
             cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
         cmd += cflags
         cmd += [str(harness), *(str(p) for p in extra_srcs)]
-        cmd += ["-o", str(exe)]
+        cmd += [*link_stubs([*cflags, *ldflags]), "-o", str(exe)]
         cmd += ldflags
         res_c = subprocess.run(cmd, capture_output=True, text=True)
         if res_c.returncode != 0:
@@ -518,15 +520,15 @@ static int g_vs_compiles = 0;
 static int g_fs_compiles = 0;
 static char g_last_fs[128] = "";
 
-GLuint __real_gfx_load_shader_file(const char *path, GLenum type);
-GLuint __wrap_gfx_load_shader_file(const char *path, GLenum type) {
+GLuint __real_gfx_load_shader_file(const char *path, GLenum type, const char *defines);
+GLuint __wrap_gfx_load_shader_file(const char *path, GLenum type, const char *defines) {
     if (type == GL_VERTEX_SHADER && path && strstr(path, "render.v.glsl"))
         g_vs_compiles++;
     else if (type == GL_FRAGMENT_SHADER && path) {
         g_fs_compiles++;
         snprintf(g_last_fs, sizeof(g_last_fs), "%s", path);
     }
-    return __real_gfx_load_shader_file(path, type);
+    return __real_gfx_load_shader_file(path, type, defines);
 }
 
 static void verify_lazy_flow(void) {
@@ -622,7 +624,7 @@ int main(void) {
         env.pop("LIBGL_ALWAYS_SOFTWARE", None)
         res = run_c_binary(
             harness,
-            [ROOT / "src/video.c", ROOT / "src/draw.c"],
+            [ROOT / "src/video.c", ROOT / "src/draw.c", ROOT / "src/shader_cache.c"],
             cflags=[
                 "-ffunction-sections", "-fdata-sections",
                 "-DUSE_GLES", f'-DXSYS4_DATA_DIR="{ROOT}"',
@@ -1085,6 +1087,9 @@ bool gfx_dirty_flag_unused = false;
 static NACTINFO g_nact;
 NACTINFO *nact = &g_nact;
 void modal_render_overlay(void) {{}}
+void gfx_servicePendingScreenshot(void) {{}}
+void gfx_desktop_on_pre_swap(void) {{}}
+void gfx_desktop_post_present_wait(void) {{}}
 bool ags_clipCopyRect(const SDL_Rect *sw, const SDL_Rect *dw, int *sx, int *sy, int *dx, int *dy, int *w, int *h) {{
     SDL_Rect sr = {{ *sx, *sy, *w, *h }};
     if (!SDL_GetRectIntersection(&sr, sw, &sr)) return false;
@@ -1295,15 +1300,27 @@ void gfx_delete_texture(Texture *t) {{ (void)t; }}
 
 int main(void) {{
     memset(&g_sp, 0, sizeof(g_sp));
-    g_sp.texture.w = 128;
-    g_sp.texture.h = 96;
     assert(DrawRipple_Init(1));
+    struct draw_ripple_plugin *pl = get_draw_ripple_plugin(1);
+    assert(pl != NULL);
+    DrawRipple_SetNumof(1, -1);
+    DrawRipple_Start(1);
+    assert(!pl->ripples);
     DrawRipple_SetNumof(1, 1);
     DrawRipple_SetSize(1, 40.0f, 30.0f);
     DrawRipple_SetTime(1, 1000);
+    DrawRipple_SetTime(1, 0);
+    assert(pl->time == 1000);
     DrawRipple_Start(1);
-    struct draw_ripple_plugin *pl = get_draw_ripple_plugin(1);
-    assert(pl != NULL);
+    DrawRipple_update(&g_sp);
+    assert(!pl->ripples && !g_upload_calls);
+    // The texture may become available before the display rectangle.
+    g_sp.texture.w = 128;
+    g_sp.texture.h = 96;
+    DrawRipple_update(&g_sp);
+    assert(pl->ripples && pl->ripples[0].x < 128 && pl->ripples[0].y < 96);
+    DrawRipple_SetTime(1, -1);
+    assert(pl->time == 1000);
 
     // Frame 1: allocates persistent pixel buffer
     pl->ripples[0].x = 64.0f;
@@ -1347,6 +1364,15 @@ int main(void) {{
     DrawRipple_update(&g_sp);
     assert(pl->pixels == grown_buf && pl->pixels_cap == 256u * 192u);
 
+    // Large radii used to overflow the midpoint algorithm's 32-bit products.
+    draw_ellipse(pl->pixels, 64, 64, 32, 32, 512, 384);
+    DrawRipple_free(&pl->p);
+
+    g_sp.plugin = NULL;
+    assert(DrawRipple_Init(1));
+    DrawRipple_Start(1);
+    pl = get_draw_ripple_plugin(1);
+    assert(pl && pl->ripples);
     DrawRipple_free(&pl->p);
     puts("PASS: N10 DrawRipple persistent pixel buffer reuse & ASan-clean teardown");
     return 0;

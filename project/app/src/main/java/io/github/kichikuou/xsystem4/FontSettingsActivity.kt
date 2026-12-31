@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.text.InputType
 import android.text.format.Formatter
 import android.view.LayoutInflater
 import android.view.MenuItem
@@ -12,7 +13,10 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ListView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
@@ -48,6 +52,23 @@ class FontSettingsActivity : ThemedActivity(), GameAccentHost {
         val title: String,
         val meta: String,
         val inUse: Boolean
+    )
+
+    private data class FontFileMeta(
+        val file: File,
+        val length: Long,
+        val lastModified: Long
+    )
+
+    private data class RefreshSnapshot(
+        val selectedName: String?,
+        val fonts: List<FontFileMeta>,
+        val library: File,
+        val fontId: String,
+        val fontSizePct: Int,
+        val letterSpacingPct: Int,
+        val lineSpacingPct: Int,
+        val overflowGuard: Boolean
     )
 
     private class FontAdapter(
@@ -113,6 +134,11 @@ class FontSettingsActivity : ThemedActivity(), GameAccentHost {
     private var refreshJob: Job? = null
     private var skipInitialResumeRefresh = false
     private var gameKey: String? = null
+    private var activeFontId: String = FontAdjustments.DEFAULT_FONT_ID
+    private var activeFontSizePct: Int = GameModifierBridge.DEFAULT_FONT_SCALE_PCT
+    private var activeLetterSpacingPct: Int = GameModifierBridge.DEFAULT_LETTER_SPACING_PCT
+    private var activeLineSpacingPct: Int = FontAdjustments.DEFAULT_LINE_SPACING_PCT
+    private var activeOverflowGuard: Boolean = true
     private var accentColor: Int? = null
     private lateinit var adapter: FontAdapter
     private lateinit var headerView: View
@@ -171,8 +197,12 @@ class FontSettingsActivity : ThemedActivity(), GameAccentHost {
             }
         }
         header.findViewById<View>(R.id.btn_import_font).setOnClickListener { startImportFonts() }
-        header.findViewById<View>(R.id.btn_reset_font).setOnClickListener { applyFont(null) }
+        header.findViewById<View>(R.id.btn_reset_font).setOnClickListener { resetFontAdjustments() }
+        header.findViewById<View>(R.id.btn_font_size).setOnClickListener { showPercentDialog(0) }
+        header.findViewById<View>(R.id.btn_font_spacing).setOnClickListener { showPercentDialog(1) }
+        header.findViewById<View>(R.id.btn_font_line_spacing).setOnClickListener { showPercentDialog(2) }
         applyAccent()
+        setAdjustmentActionsEnabled(false)
         refreshList()
         skipInitialResumeRefresh = true
     }
@@ -211,13 +241,36 @@ class FontSettingsActivity : ThemedActivity(), GameAccentHost {
         val currentGameKey = gameKey
         refreshJob?.cancel()
         refreshJob = scope.launch {
-            val (selectedName, fonts, library) = withContext(Dispatchers.IO) {
+            val snapshot = withContext(Dispatchers.IO) {
                 val sel = GameFontSettings.getSelectedFontName(appCtx, currentGameKey)
-                val list = GameFontSettings.listFonts(appCtx)
+                val list = GameFontSettings.listFonts(appCtx).map { file ->
+                    FontFileMeta(file = file, length = file.length(), lastModified = file.lastModified())
+                }
                 val root = GameFontSettings.fontsRoot(appCtx)
-                Triple(sel, list, root)
+                val selectedFile = sel?.let { name ->
+                    File(root, name).takeIf { it.isFile && GameFontSettings.isSupportedFontName(it.name) }
+                }
+                val fontId = selectedFile?.let { FontAdjustments.md5(appCtx, it) } ?: FontAdjustments.DEFAULT_FONT_ID
+                RefreshSnapshot(
+                    selectedName = sel,
+                    fonts = list,
+                    library = root,
+                    fontId = fontId,
+                    fontSizePct = FontAdjustments.effectiveFontSizePercentForFontId(appCtx, currentGameKey, fontId),
+                    letterSpacingPct = FontAdjustments.effectiveLetterSpacingPercentForFontId(appCtx, currentGameKey, fontId),
+                    lineSpacingPct = FontAdjustments.effectiveLineSpacingPercentForFontId(appCtx, currentGameKey, fontId),
+                    overflowGuard = FontAdjustments.effectiveOverflowGuardForFontId(appCtx, currentGameKey, fontId)
+                )
             }
             if (isFinishing || isDestroyed || refreshGen.get() != gen) return@launch
+            activeFontId = snapshot.fontId
+            activeFontSizePct = snapshot.fontSizePct
+            activeLetterSpacingPct = snapshot.letterSpacingPct
+            activeLineSpacingPct = snapshot.lineSpacingPct
+            activeOverflowGuard = snapshot.overflowGuard
+            val selectedName = snapshot.selectedName
+            val fonts = snapshot.fonts
+            val library = snapshot.library
             entries = buildList {
                 add(
                     FontEntry(
@@ -227,14 +280,15 @@ class FontSettingsActivity : ThemedActivity(), GameAccentHost {
                         inUse = selectedName == null
                     )
                 )
-                for (file in fonts) {
-                    val size = Formatter.formatShortFileSize(this@FontSettingsActivity, file.length())
+                for (meta in fonts) {
+                    val file = meta.file
+                    val size = Formatter.formatShortFileSize(this@FontSettingsActivity, meta.length)
                     add(
                         FontEntry(
                             file = file,
                             title = file.name,
                             meta = getString(
-                                R.string.font_file_meta, size, dateFormat.format(Date(file.lastModified()))
+                                R.string.font_file_meta, size, dateFormat.format(Date(meta.lastModified))
                             ),
                             inUse = selectedName == file.name
                         )
@@ -247,15 +301,57 @@ class FontSettingsActivity : ThemedActivity(), GameAccentHost {
                 selectedName ?: getString(R.string.font_settings_default),
                 library.absolutePath
             )
+            headerView.findViewById<Button>(R.id.btn_font_size)?.text = getString(
+                R.string.font_settings_font_size_value,
+                snapshot.fontSizePct
+            )
+            headerView.findViewById<Button>(R.id.btn_font_spacing)?.text = getString(
+                R.string.font_settings_font_spacing_value,
+                snapshot.letterSpacingPct
+            )
+            headerView.findViewById<Button>(R.id.btn_font_line_spacing)?.text = getString(
+                R.string.font_settings_line_spacing_value,
+                snapshot.lineSpacingPct
+            )
+            headerView.findViewById<Switch>(R.id.switch_overflow_guard)?.let { sw ->
+                sw.setOnCheckedChangeListener(null)
+                sw.isChecked = snapshot.overflowGuard
+                sw.setOnCheckedChangeListener { _, checked ->
+                    if (!isFinishing && !isDestroyed) {
+                        val targetKey = gameKey
+                        val targetFontId = activeFontId
+                        val targetCtx = applicationContext
+                        activeOverflowGuard = checked
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                FontAdjustments.setOverflowGuardForFontId(
+                                    targetCtx,
+                                    targetKey,
+                                    targetFontId,
+                                    checked
+                                )
+                            }
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(
+                                    this@FontSettingsActivity,
+                                    R.string.font_settings_saved_restart,
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                }
+            }
             setActionsEnabled(!importInProgress)
         }
     }
 
     private fun applyFont(file: File?) {
         GameFontSettings.setSelectedFont(this, gameKey, file?.name)
+        setAdjustmentActionsEnabled(false)
         refreshList()
         val message = if (file == null) {
-            getString(R.string.font_settings_reset_done)
+            getString(R.string.font_settings_default_font_selected)
         } else {
             getString(R.string.font_settings_applied, file.name)
         }
@@ -283,22 +379,15 @@ class FontSettingsActivity : ThemedActivity(), GameAccentHost {
         adapter.accentColor = accent
         headerView.findViewById<View>(R.id.font_header_card)?.background =
             UiKit.accentCard(this, accent, R.dimen.ui_radius_card, clickable = false)
-        listOf(R.id.btn_import_font, R.id.btn_reset_font).forEach { id ->
+        listOf(R.id.btn_import_font, R.id.btn_reset_font, R.id.btn_font_size, R.id.btn_font_spacing, R.id.btn_font_line_spacing).forEach { id ->
             headerView.findViewById<Button>(id)?.let { UiKit.styleTonalAccentButton(it, accent) }
         }
+        headerView.findViewById<Switch>(R.id.switch_overflow_guard)?.let { UiKit.tintSwitch(it, accent) }
     }
 
     private fun startImportFonts() {
         if (importInProgress) return
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        try {
-            startActivityForResult(intent, REQ_IMPORT_FONTS)
-        } catch (_: Throwable) {
+        if (!DocumentPickerLauncher.launch(this, REQ_IMPORT_FONTS, allowMultiple = true)) {
             Toast.makeText(
                 this, getString(R.string.font_settings_import_failed, getString(R.string.font_import_unsupported)),
                 Toast.LENGTH_LONG
@@ -368,13 +457,16 @@ class FontSettingsActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun confirmDeleteFont(file: File) {
+        if (isFinishing || isDestroyed) return
         val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.font_delete_title)
             .setMessage(getString(R.string.font_delete_message, file.name))
             .setPositiveButton(R.string.ok) { _, _ -> deleteFont(file) }
             .setNegativeButton(R.string.cancel, null)
             .show()
+        HighRefreshRate.apply(dialog)
         accentColor?.let { UiKit.tintAlertDialog(dialog, it) }
+        trackHostedDialog(dialog)
     }
 
     private fun deleteFont(file: File) {
@@ -404,8 +496,156 @@ class FontSettingsActivity : ThemedActivity(), GameAccentHost {
         }
     }
 
+    /** Resets the font size, letter spacing, line spacing and overflow guard of the font selected now. */
+    private fun resetFontAdjustments() {
+        val currentKey = gameKey
+        val currentFontId = activeFontId
+        val appCtx = applicationContext
+        setAdjustmentActionsEnabled(false)
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                FontAdjustments.resetForFontId(appCtx, currentKey, currentFontId)
+            }
+            if (isFinishing || isDestroyed) return@launch
+            refreshList()
+            Toast.makeText(this@FontSettingsActivity, R.string.font_settings_reset_done, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun setAdjustmentActionsEnabled(enabled: Boolean) {
+        headerView.findViewById<View>(R.id.btn_reset_font).isEnabled = enabled
+        headerView.findViewById<View>(R.id.btn_font_size).isEnabled = enabled
+        headerView.findViewById<View>(R.id.btn_font_spacing).isEnabled = enabled
+        headerView.findViewById<View>(R.id.btn_font_line_spacing).isEnabled = enabled
+        headerView.findViewById<View>(R.id.switch_overflow_guard)?.isEnabled = enabled
+    }
+
     private fun setActionsEnabled(enabled: Boolean) {
         headerView.findViewById<View>(R.id.btn_import_font).isEnabled = enabled
-        headerView.findViewById<View>(R.id.btn_reset_font).isEnabled = enabled
+        setAdjustmentActionsEnabled(enabled)
+    }
+
+    /**
+     * Font size, letter spacing and line spacing are independent per-font percentages
+     * on top of the engine defaults (100 = default).
+     */
+    private fun showPercentDialog(kind: Int) {
+        if (isFinishing || isDestroyed) return
+        // kind: 0 = font size, 1 = letter spacing, 2 = line spacing
+        val fontId = activeFontId
+        val min = when (kind) {
+            0 -> GameModifierBridge.MIN_FONT_SCALE_PCT
+            1 -> GameModifierBridge.MIN_LETTER_SPACING_PCT
+            else -> FontAdjustments.MIN_LINE_SPACING_PCT
+        }
+        val max = when (kind) {
+            0 -> GameModifierBridge.MAX_FONT_SCALE_PCT
+            1 -> GameModifierBridge.MAX_LETTER_SPACING_PCT
+            else -> FontAdjustments.MAX_LINE_SPACING_PCT
+        }
+        val current = when (kind) {
+            0 -> activeFontSizePct
+            1 -> activeLetterSpacingPct
+            else -> activeLineSpacingPct
+        }
+        val titleRes = when (kind) {
+            0 -> R.string.font_setting_size_title
+            1 -> R.string.font_setting_spacing_title
+            else -> R.string.font_setting_line_spacing_title
+        }
+        val hintRes = when (kind) {
+            0 -> R.string.font_setting_size_hint
+            1 -> R.string.font_setting_spacing_hint
+            else -> R.string.font_setting_line_spacing_hint
+        }
+        val appliedRes = when (kind) {
+            0 -> R.string.font_setting_size_applied
+            1 -> R.string.font_setting_spacing_applied
+            else -> R.string.font_setting_line_spacing_applied
+        }
+        val padding = UiKit.dpInt(this, 20)
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(current.toString())
+            setSelection(text.length)
+        }
+        val container = FrameLayout(this).apply {
+            setPadding(
+                padding, 0,
+                padding, UiKit.dpInt(this@FontSettingsActivity, 4)
+            )
+            addView(
+                input,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(titleRes)
+            .setMessage(getString(hintRes, min, max))
+            .setView(container)
+            .setNeutralButton(R.string.font_setting_reset_default, null)
+            .setPositiveButton(R.string.ok, null)
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val targetKey = gameKey
+                val appCtx = applicationContext
+                dialog.dismiss()
+                setAdjustmentActionsEnabled(false)
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        when (kind) {
+                            0 -> FontAdjustments.clearFontSizePercentForFontId(appCtx, targetKey, fontId)
+                            1 -> FontAdjustments.clearLetterSpacingPercentForFontId(appCtx, targetKey, fontId)
+                            else -> FontAdjustments.clearLineSpacingPercentForFontId(appCtx, targetKey, fontId)
+                        }
+                    }
+                    if (isFinishing || isDestroyed) return@launch
+                    refreshList()
+                    Toast.makeText(this@FontSettingsActivity, R.string.font_setting_reset_done, Toast.LENGTH_SHORT).show()
+                }
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val parsed = input.text.toString().trim().toIntOrNull()
+                if (parsed == null) {
+                    Toast.makeText(this, R.string.font_setting_invalid, Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val pct: Int = when (kind) {
+                    0 -> GameModifierBridge.clampFontScale(parsed)
+                    1 -> GameModifierBridge.clampLetterSpacing(parsed)
+                    else -> FontAdjustments.clampLineSpacing(parsed)
+                }
+                val targetKey = gameKey
+                val appCtx = applicationContext
+                dialog.dismiss()
+                setAdjustmentActionsEnabled(false)
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        when (kind) {
+                            0 -> FontAdjustments.setFontSizePercentForFontId(appCtx, targetKey, fontId, pct)
+                            1 -> FontAdjustments.setLetterSpacingPercentForFontId(appCtx, targetKey, fontId, pct)
+                            else -> FontAdjustments.setLineSpacingPercentForFontId(appCtx, targetKey, fontId, pct)
+                        }
+                    }
+                    if (isFinishing || isDestroyed) return@launch
+                    refreshList()
+                    Toast.makeText(this@FontSettingsActivity, getString(appliedRes, pct), Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        dialog.show()
+        // The dialog message has a large bottom padding; tighten it so the input field
+        // sits right below the description instead of leaving a big empty gap.
+        dialog.findViewById<TextView>(android.R.id.message)?.let { message ->
+            message.setPadding(message.paddingLeft, message.paddingTop, message.paddingRight, 0)
+        }
+        HighRefreshRate.apply(dialog)
+        accentColor?.let { UiKit.tintAlertDialog(dialog, it) }
+        trackHostedDialog(dialog)
     }
 }

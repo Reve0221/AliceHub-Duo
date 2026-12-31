@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 project(AliceHubSystem3 LANGUAGES C CXX)
+option(ALICEHUB_OHOS "Build system3 shared library for HarmonyOS NEXT (OpenHarmony)" OFF)
+option(ALICEHUB_VITA "Build system3 executable for PlayStation Vita (VitaSDK)" OFF)
 
 if(POLICY CMP0135)
   cmake_policy(SET CMP0135 NEW)
@@ -20,10 +22,31 @@ FetchContent_Declare(sdl2_ttf
   SOURCE_SUBDIR unused)
 FetchContent_MakeAvailable(system3_source ymfm sdl2_ttf)
 
-if(NOT TARGET SDL2::SDL2)
-  find_package(SDL2 CONFIG REQUIRED)
+if(EMSCRIPTEN)
+  add_library(SDL2::SDL2 INTERFACE IMPORTED)
+  set_target_properties(SDL2::SDL2 PROPERTIES
+    INTERFACE_COMPILE_OPTIONS "-sUSE_SDL=2"
+    INTERFACE_LINK_OPTIONS "-sUSE_SDL=2")
+  add_library(Freetype::Freetype INTERFACE IMPORTED)
+  set_target_properties(Freetype::Freetype PROPERTIES
+    INTERFACE_COMPILE_OPTIONS "-sUSE_FREETYPE=1"
+    INTERFACE_LINK_OPTIONS "-sUSE_FREETYPE=1")
+  add_library(ZLIB::ZLIB INTERFACE IMPORTED)
+  set_target_properties(ZLIB::ZLIB PROPERTIES
+    INTERFACE_COMPILE_OPTIONS "-sUSE_ZLIB=1"
+    INTERFACE_LINK_OPTIONS "-sUSE_ZLIB=1")
+else()
+  if(NOT TARGET SDL2::SDL2)
+    if(ALICEHUB_VITA)
+      find_package(PkgConfig REQUIRED)
+      pkg_check_modules(VITA_SDL2 REQUIRED IMPORTED_TARGET sdl2)
+      add_library(SDL2::SDL2 ALIAS PkgConfig::VITA_SDL2)
+    else()
+      find_package(SDL2 CONFIG REQUIRED)
+    endif()
+  endif()
+  find_package(Freetype REQUIRED)
 endif()
-find_package(Freetype REQUIRED)
 
 set(src "${system3_source_SOURCE_DIR}/src")
 file(GLOB vm_sources "${src}/sys/*.cpp")
@@ -1153,6 +1176,7 @@ alicehub_patch_replace(patched_makofm_cpp
   "MakoFM::ExecHWLFO write OPNA HW LFO register 0x22 instead of assert")
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/fm/makofm.cpp" CONTENT "${patched_makofm_cpp}" @ONLY)
 
+if(NOT EMSCRIPTEN)
 # --- Patch generic/mako.cpp ---
 set(orig_mako_cpp "${src}/generic/mako.cpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${orig_mako_cpp}")
@@ -1304,7 +1328,22 @@ alicehub_patch_replace(patched_mako_cpp
 		SDL_CloseAudioDevice(g_device);
 		g_device = 0;
 	}
+	fm.reset();
+	music.reset();
+	if (pcm_stream) {
+		SDL_FreeAudioStream(pcm_stream);
+		pcm_stream = nullptr;
+	}
+	pcm_src.clear();
+	pcm_loops = 0;
+	pcm_input_finished = false;
 	g_audio_paused = false;
+	g_fm_active.store(false, std::memory_order_release);
+	g_music_active.store(false, std::memory_order_release);
+	g_music_playing.store(false, std::memory_order_relaxed);
+	g_pcm_playing.store(false, std::memory_order_release);
+	g_fm_mark.store(0, std::memory_order_relaxed);
+	g_fm_loop.store(0, std::memory_order_relaxed);
 #ifndef __EMSCRIPTEN__
 	for (const char* p : playlist)
 		free(const_cast<char*>(p));
@@ -1491,7 +1530,8 @@ void system3_handle_audio_device_removed(uint32_t dev)
 	if (g_device && dev == static_cast<uint32_t>(g_device)) {
 		SDL_CloseAudioDevice(g_device);
 		g_device = 0;
-		system3_open_audio_device();
+		if (!g_audio_paused)
+			system3_open_audio_device();
 	}
 }
 
@@ -1655,6 +1695,197 @@ alicehub_patch_replace(patched_mako_music_cpp
   "MakoMusic::mix consecutive-EOF deadlock guard without resampler false positives")
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mako_music.cpp" CONTENT "${patched_mako_music_cpp}" @ONLY)
 list(APPEND vm_sources "${CMAKE_CURRENT_BINARY_DIR}/mako_music.cpp")
+else()
+# --- Patch emscripten/mako.cpp (AMSE bounds, NISE_NAGURI 4-bit PCM, FM header guard, Emscripten 7.0.5 EM_ASM, audio stubs) ---
+set(orig_mako_cpp "${src}/emscripten/mako.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${orig_mako_cpp}")
+file(READ "${orig_mako_cpp}" patched_mako_cpp)
+alicehub_patch_replace(patched_mako_cpp
+  [=[	for (int i = 1; i <= 99; i++)
+		cd_track[i] = 0;]=]
+  [=[	for (int i = 0; i <= 99; i++)
+		cd_track[i] = 0;]=]
+  "Emscripten MAKO::MAKO zero-initialize cd_track[0]")
+alicehub_patch_replace(patched_mako_cpp
+  [=[void MAKO::play_music(int page)
+{
+	if (current_music == page)
+		return;
+
+	stop_music();
+
+	int track = page < 100 ? cd_track[page] : 0;
+	if (track && is_cd_available()) {
+		EM_ASM_ARGS({ xsystem35.cdPlayer.play($0, $1); },
+					cd_track[page] + 1, next_loop ? 0 : 1);
+	} else {
+		std::vector<uint8_t> data = amus.load(page);
+		if (data.empty())
+			return;
+		int rate = EM_ASM_INT({ return xsystem35.audio.enable_audio_hook(); });
+		fm = std::make_unique<MakoYmfm>(rate, std::move(data));
+	}]=]
+  [=[void MAKO::play_music(int page)
+{
+	if (page <= 0) {
+		stop_music();
+		return;
+	}
+	if (current_music == page)
+		return;
+
+	stop_music();
+
+	int track = (page >= 0 && page < 100) ? cd_track[page] : 0;
+	if (track && is_cd_available()) {
+		EM_ASM({ if (globalThis.xsystem35?.cdPlayer?.play) globalThis.xsystem35.cdPlayer.play($0, $1); },
+			   cd_track[page] + 1, next_loop ? 1 : 0);
+	} else {
+		std::vector<uint8_t> data = amus.load(page);
+		if (data.size() < 4 + 9 * 4 ||
+		    (data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0))
+			return;
+		int rate = EM_ASM_INT({ return globalThis.xsystem35?.audio?.enable_audio_hook ? globalThis.xsystem35.audio.enable_audio_hook() : 0; });
+		if (rate <= 0)
+			return;
+		fm = std::make_unique<MakoYmfm>(rate, std::move(data));
+	}]=]
+  "Emscripten MAKO::play_music page/FM header validation and EM_ASM modernization")
+alicehub_patch_replace(patched_mako_cpp
+  [=[	return EM_ASM_INT_V( return xsystem35.cdPlayer.getPosition(); ) != 0;]=]
+  [=[	return EM_ASM_INT({ return globalThis.xsystem35?.cdPlayer?.getPosition ? globalThis.xsystem35.cdPlayer.getPosition() : 0; }) != 0;]=]
+  "Emscripten MAKO::check_music modernize EM_ASM_INT_V")
+alicehub_patch_replace(patched_mako_cpp
+  [=[	// WAV形式 (Only You)
+	std::vector<uint8_t> wav_buffer = awav.load(page);
+	if (wav_buffer.empty()) {
+		std::vector<uint8_t> buffer = amse.load(page);
+		if (!buffer.empty()) {
+			// AMSE形式 (乙女戦記)
+			uint32_t amse_size = SDL_SwapLE32(*reinterpret_cast<uint32_t*>(&buffer[8]));
+			int samples = (amse_size - 12) * 2;
+			int total = samples + 0x24;
+
+			wav_buffer.resize(total + 8);
+			memcpy(wav_buffer.data(), header, 44);
+			wav_buffer[ 4] = (total >>  0) & 0xff;
+			wav_buffer[ 5] = (total >>  8) & 0xff;
+			wav_buffer[ 6] = (total >> 16) & 0xff;
+			wav_buffer[ 7] = (total >> 24) & 0xff;
+			wav_buffer[40] = (samples >>  0) & 0xff;
+			wav_buffer[41] = (samples >>  8) & 0xff;
+			wav_buffer[42] = (samples >> 16) & 0xff;
+			wav_buffer[43] = (samples >> 24) & 0xff;
+			for (uint32_t i = 12, p = 44; i < amse_size; i++) {
+				wav_buffer[p++] = buffer[i] & 0xf0;
+				wav_buffer[p++] = (buffer[i] & 0x0f) << 4;
+			}
+		}
+	}
+	if (muspcm_load_data(wav_buffer.data(), wav_buffer.size()))
+		EM_ASM({ xsystem35.audio.pcm_start(0, $0); }, loops);]=]
+  [=[	// WAV形式 (Only You)
+	std::vector<uint8_t> wav_buffer = awav.load(page);
+	if (wav_buffer.empty() && game_id.is(GameId::NISE_NAGURI)) {
+		// Zero-terminated 4-bit PCM in AMUS.DAT (にせなぐりまくりたわあ).
+		std::vector<uint8_t> data = amus.load(page);
+		if (!data.empty()) {
+			size_t pos = 0;
+			uint32_t freq = 8000;
+			if (data.size() >= 16 && data[0] == 'M' && data[1] == 'P' &&
+			    data[2] == 100 && data[3] == 0) {
+				freq = static_cast<uint32_t>(data[4] | (data[5] << 8)) * 100u;
+				pos = 16;
+			}
+			if (freq > 0) {
+				size_t end = pos;
+				while (end < data.size() && data[end] != 0)
+					end++;
+				if (end < data.size() && end > pos) {
+					uint32_t samples = static_cast<uint32_t>((end - pos) * 2);
+					uint32_t total = samples + 0x24u;
+					wav_buffer.resize(static_cast<size_t>(total) + 8);
+					memcpy(wav_buffer.data(), header, 44);
+					wav_buffer[ 4] = (total >>  0) & 0xff;
+					wav_buffer[ 5] = (total >>  8) & 0xff;
+					wav_buffer[ 6] = (total >> 16) & 0xff;
+					wav_buffer[ 7] = (total >> 24) & 0xff;
+					wav_buffer[24] = (freq >>  0) & 0xff;
+					wav_buffer[25] = (freq >>  8) & 0xff;
+					wav_buffer[26] = (freq >> 16) & 0xff;
+					wav_buffer[27] = (freq >> 24) & 0xff;
+					wav_buffer[28] = (freq >>  0) & 0xff;
+					wav_buffer[29] = (freq >>  8) & 0xff;
+					wav_buffer[30] = (freq >> 16) & 0xff;
+					wav_buffer[31] = (freq >> 24) & 0xff;
+					wav_buffer[40] = (samples >>  0) & 0xff;
+					wav_buffer[41] = (samples >>  8) & 0xff;
+					wav_buffer[42] = (samples >> 16) & 0xff;
+					wav_buffer[43] = (samples >> 24) & 0xff;
+					for (size_t i = pos, p = 44; i < end; i++) {
+						wav_buffer[p++] = data[i] & 0xf0;
+						wav_buffer[p++] = (data[i] & 0x0f) << 4;
+					}
+				}
+			}
+		}
+	} else if (wav_buffer.empty()) {
+		std::vector<uint8_t> buffer = amse.load(page);
+		if (buffer.size() >= 12) {
+			// AMSE形式 (乙女戦記)
+			uint32_t amse_size = SDL_SwapLE32(*reinterpret_cast<uint32_t*>(&buffer[8]));
+			if (amse_size > buffer.size())
+				amse_size = static_cast<uint32_t>(buffer.size());
+			if (amse_size > 12) {
+				uint32_t samples = (amse_size - 12) * 2;
+				uint32_t total = samples + 0x24u;
+
+				wav_buffer.resize(static_cast<size_t>(total) + 8);
+				memcpy(wav_buffer.data(), header, 44);
+				wav_buffer[ 4] = (total >>  0) & 0xff;
+				wav_buffer[ 5] = (total >>  8) & 0xff;
+				wav_buffer[ 6] = (total >> 16) & 0xff;
+				wav_buffer[ 7] = (total >> 24) & 0xff;
+				wav_buffer[40] = (samples >>  0) & 0xff;
+				wav_buffer[41] = (samples >>  8) & 0xff;
+				wav_buffer[42] = (samples >> 16) & 0xff;
+				wav_buffer[43] = (samples >> 24) & 0xff;
+				for (uint32_t i = 12, p = 44; i < amse_size; i++) {
+					wav_buffer[p++] = buffer[i] & 0xf0;
+					wav_buffer[p++] = (buffer[i] & 0x0f) << 4;
+				}
+			}
+		}
+	}
+	if (!wav_buffer.empty() && muspcm_load_data(wav_buffer.data(), wav_buffer.size()))
+		EM_ASM({ if (globalThis.xsystem35?.audio?.pcm_start) globalThis.xsystem35.audio.pcm_start(0, $0); }, loops);]=]
+  "Emscripten MAKO::play_pcm AMSE bounds check and NISE_NAGURI 4-bit PCM support")
+alicehub_patch_replace(patched_mako_cpp
+  [=[extern "C" {
+
+EMSCRIPTEN_KEEPALIVE
+bool audio_callback(Uint8 *stream, int len) {]=]
+  [=[void system3_set_audio_paused(bool paused)
+{
+	(void)paused;
+}
+
+void system3_handle_audio_device_removed(uint32_t dev)
+{
+	(void)dev;
+}
+
+void system3_retry_audio_device()
+{
+}
+
+extern "C" {
+
+EMSCRIPTEN_KEEPALIVE
+bool audio_callback(Uint8 *stream, int len) {]=]
+  "Emscripten MAKO audio lifecycle stubs")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mako.cpp" CONTENT "${patched_mako_cpp}" @ONLY)
+endif()
 
 # --- Patch encoding.cpp ---
 set(orig_encoding_cpp "${src}/encoding.cpp")
@@ -1998,13 +2229,23 @@ alicehub_patch_replace(patched_fileio_cpp
 #endif]=]
   [=[#include "fileio.h"
 #include <ctype.h>
+#include <errno.h>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 #include <string.h>
 #include <stdlib.h>
 #include <sys/types.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <io.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dirent.h>
 #include <unistd.h>
 #endif]=]
@@ -2216,6 +2457,106 @@ void RecordCreatedFile(const std::string& dir, const std::string& actual_path) {
 }
 #endif
 
+#ifndef __EMSCRIPTEN__
+struct StagedSave {
+	std::string dir;
+	std::string final_path;
+	std::string tmp_path;
+};
+
+std::mutex g_staged_saves_mutex;
+std::unordered_map<FILE*, StagedSave> g_staged_saves;
+
+#ifdef _WIN32
+bool utf8_to_wide_path(const std::string& path, std::wstring& out) {
+	if (path.empty())
+		return false;
+	UINT cp = CP_UTF8;
+	DWORD flags = MB_ERR_INVALID_CHARS;
+	int n = MultiByteToWideChar(cp, flags, path.c_str(), -1, nullptr, 0);
+	if (n <= 0) {
+		cp = CP_ACP;
+		flags = 0;
+		n = MultiByteToWideChar(cp, flags, path.c_str(), -1, nullptr, 0);
+	}
+	if (n <= 0)
+		return false;
+	out.resize(static_cast<size_t>(n));
+	return MultiByteToWideChar(cp, flags, path.c_str(), -1, &out[0], n) > 0;
+}
+
+void remove_staged_tmp(const std::string& tmp_path) {
+	std::wstring wtmp;
+	if (utf8_to_wide_path(tmp_path, wtmp)) {
+		if (_wremove(wtmp.c_str()) == 0)
+			return;
+	}
+	remove(tmp_path.c_str());
+}
+#else
+void remove_staged_tmp(const std::string& tmp_path) {
+	remove(tmp_path.c_str());
+}
+#endif
+
+bool atomic_replace_save(const std::string& tmp_path, const std::string& final_path) {
+#ifdef _WIN32
+	std::wstring wtmp, wdst;
+	if (!utf8_to_wide_path(tmp_path, wtmp) || !utf8_to_wide_path(final_path, wdst))
+		return false;
+	const DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+	for (int attempt = 0; attempt < 5; ++attempt) {
+		if (MoveFileExW(wtmp.c_str(), wdst.c_str(), flags))
+			return true;
+		DWORD err = GetLastError();
+		if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION)
+			break;
+		Sleep(static_cast<DWORD>(10u * static_cast<unsigned>(attempt + 1)));
+	}
+	return false;
+#elif defined(__vita__) || defined(ALICEHUB_VITA)
+	/* VitaSDK newlib _rename_r() unlinks dst before renaming src -> dst;
+	 * move any existing save aside to .switch-old first so a power loss never leaves no save. */
+	struct stat st;
+	if (stat(final_path.c_str(), &st) == 0) {
+		if (!S_ISREG(st.st_mode))
+			return false;
+		std::string bak = final_path + ".switch-old";
+		remove(bak.c_str());
+		if (rename(final_path.c_str(), bak.c_str()) != 0)
+			return false;
+		if (rename(tmp_path.c_str(), final_path.c_str()) == 0) {
+			remove(bak.c_str());
+			return true;
+		}
+		rename(bak.c_str(), final_path.c_str());
+		return false;
+	}
+	if (errno != ENOENT)
+		return false;
+	return rename(tmp_path.c_str(), final_path.c_str()) == 0;
+#elif defined(__SWITCH__)
+	if (rename(tmp_path.c_str(), final_path.c_str()) == 0)
+		return true;
+	struct stat st;
+	if (stat(final_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+		return false;
+	std::string bak = final_path + ".switch-old";
+	remove(bak.c_str());
+	if (rename(final_path.c_str(), bak.c_str()) != 0)
+		return false;
+	if (rename(tmp_path.c_str(), final_path.c_str()) == 0) {
+		remove(bak.c_str());
+		return true;
+	}
+	rename(bak.c_str(), final_path.c_str());
+	return false;
+#else
+	return rename(tmp_path.c_str(), final_path.c_str()) == 0;
+#endif
+}
+#endif
+
 } // namespace
 
 void fileio_clear_dir_cache()
@@ -2257,17 +2598,55 @@ int FILEIO::stat_save(int index, struct stat* buf)
 
 FILEIO::~FILEIO(void)
 {
+#ifndef __EMSCRIPTEN__
+	StagedSave staged;
+	bool is_staged = false;
+	if (fp) {
+		std::lock_guard<std::mutex> lock(g_staged_saves_mutex);
+		auto it = g_staged_saves.find(fp);
+		if (it != g_staged_saves.end()) {
+			staged = std::move(it->second);
+			g_staged_saves.erase(it);
+			is_staged = true;
+		}
+	}
+	if (is_staged) {
+		bool ok = !ferror(fp) && fflush(fp) == 0;
+#ifdef _WIN32
+		if (ok && _commit(_fileno(fp)) != 0)
+			ok = false;
+#elif !defined(__SWITCH__) && !defined(__vita__) && !defined(ALICEHUB_VITA)
+		if (ok && fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS && errno != ENOSYS)
+			ok = false;
+#endif
+		if (fclose(fp) != 0)
+			ok = false;
+		if (ok) {
+			if (atomic_replace_save(staged.tmp_path, staged.final_path)) {
+#ifndef _WIN32
+				RecordCreatedFile(staged.dir, staged.final_path);
+#endif
+			} else {
+				remove_staged_tmp(staged.tmp_path);
+			}
+		} else {
+			remove_staged_tmp(staged.tmp_path);
+		}
+		return;
+	}
+#endif
 	fclose(fp);
 #ifdef __EMSCRIPTEN__
 	if (mode_ & FILEIO_WRITE_BINARY)
-		EM_ASM( xsystem35.shell.syncfs(); );
+		EM_ASM({ if (globalThis.xsystem35?.shell?.syncfs) globalThis.xsystem35.shell.syncfs(); });
 #endif
 }
 
 // static
 std::unique_ptr<FILEIO> FILEIO::open(const char *file_name, int mode)
 {
-	const std::string dir = (mode & FILEIO_SAVEDATA) ? savedir : ".";
+	const bool is_savedata = (mode & FILEIO_SAVEDATA) != 0;
+	const std::string dir = is_savedata ? savedir : ".";
 	mode &= ~FILEIO_SAVEDATA;
 
 	FILE* fp = NULL;
@@ -2296,11 +2675,23 @@ std::unique_ptr<FILEIO> FILEIO::open(const char *file_name, int mode)
 			path = FindFileCached(dir, file_name, false, nullptr);
 		}
 #endif
-		fp = fopen(path.c_str(), "wb");
-#ifndef _WIN32
-		if (fp)
-			RecordCreatedFile(dir, path);
+#ifndef __EMSCRIPTEN__
+		if (is_savedata) {
+			std::string tmp_path = path + ".tmp";
+			fp = fopen(tmp_path.c_str(), "wb");
+			if (fp) {
+				std::lock_guard<std::mutex> lock(g_staged_saves_mutex);
+				g_staged_saves[fp] = StagedSave{dir, path, tmp_path};
+			}
+		} else
 #endif
+		{
+			fp = fopen(path.c_str(), "wb");
+#ifndef _WIN32
+			if (fp)
+				RecordCreatedFile(dir, path);
+#endif
+		}
 	}
 	return fp ? std::unique_ptr<FILEIO>(new FILEIO(fp, mode)) : nullptr;
 }]=]
@@ -2562,10 +2953,14 @@ file(READ "${_nact_h_src}" patched_nact_h)
 alicehub_patch_replace(patched_nact_h
   [=[	int get_scenario_page() const { return sco.page(); }]=]
   [=[	int get_scenario_page() const { return sco.page(); }
+	MsgSkip* get_msgskip() const { return msgskip; }
+	void sys_sleep_interruptible(int ms);
 	bool is_msgskip_active() const;
 #ifdef __ANDROID__
 	void flush_inject_paragraph(bool next_is_a = false);
 	void prefetch_upcoming_paragraphs();
+#endif
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 	void handle_translated_page_break() {
 		cmd_a();
 		if (game_id.is_system1_dps()) {
@@ -2579,7 +2974,47 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/nact.h" CONTENT "${patched_na
 
 set(_msgskip_src "${src}/sys/msgskip.cpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_msgskip_src}")
-configure_file("${_msgskip_src}" "${CMAKE_CURRENT_BINARY_DIR}/msgskip.cpp" COPYONLY)
+file(READ "${_msgskip_src}" patched_msgskip_cpp)
+alicehub_patch_replace(patched_msgskip_cpp
+  [=[void MsgSkip::activate(bool enable)
+{
+	if (activated != enable) {
+		activated = enable;
+		g_nact->set_skip_menu_state(enabled, activated);
+	}
+}]=]
+  [=[void MsgSkip::activate(bool enable)
+{
+	bool changed = false;
+	if (enable && (flags & MSGSKIP_SKIP_UNSEEN) && !enabled) {
+		enabled = true;
+		changed = true;
+	}
+	if (activated != enable) {
+		activated = enable;
+		changed = true;
+	}
+	if (changed && g_nact) {
+		g_nact->set_skip_menu_state(enabled, activated);
+	}
+}]=]
+  "MsgSkip::activate unlock enabled when MSGSKIP_SKIP_UNSEEN is set")
+alicehub_patch_replace(patched_msgskip_cpp
+  [=[void MsgSkip::set_flags(unsigned val, unsigned mask) {
+	flags &= ~mask;
+	flags |= (val & mask);
+}]=]
+  [=[void MsgSkip::set_flags(unsigned val, unsigned mask) {
+	flags &= ~mask;
+	flags |= (val & mask);
+	if ((flags & MSGSKIP_SKIP_UNSEEN) && !enabled) {
+		enabled = true;
+		if (g_nact)
+			g_nact->set_skip_menu_state(enabled, activated);
+	}
+}]=]
+  "MsgSkip::set_flags re-enable skip menu when MSGSKIP_SKIP_UNSEEN is set")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/msgskip.cpp" CONTENT "${patched_msgskip_cpp}" @ONLY)
 list(APPEND vm_sources "${CMAKE_CURRENT_BINARY_DIR}/msgskip.cpp")
 
 # --- Patch sys/dri.cpp (prevent page<=0 buffer underflow & invalid header sector crash) ---
@@ -2677,22 +3112,17 @@ alicehub_patch_replace(patched_dri_cpp
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dri.cpp" CONTENT "${patched_dri_cpp}" @ONLY)
 list(APPEND vm_sources "${CMAKE_CURRENT_BINARY_DIR}/dri.cpp")
 
-# --- Patch sys/nact_gakuenking.cpp (cmd_n D04 bit shift, touch/D-pad input, load_game/troop fixes) ---
+# --- Patch sys/nact_gakuenking.cpp (touch/D-pad input, load_game/troop fixes) ---
 set(orig_gakuenking_cpp "${src}/sys/nact_gakuenking.cpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${orig_gakuenking_cpp}")
 file(READ "${orig_gakuenking_cpp}" patched_gakuenking_cpp)
 alicehub_patch_replace(patched_gakuenking_cpp
   [=[#include "nact.h"]=]
-  [=[#include "nact.h"
+  [=[#include <cstdlib>
+#include "nact.h"
 
 bool system3_last_key_from_pointer();]=]
   "Gakuen KING declare system3_last_key_from_pointer")
-alicehub_patch_replace(patched_gakuenking_cpp
-  [=[			D03 = cell & 0xff;
-			D04 = cell & 0x1f;]=]
-  [=[			D03 = cell & 0xff;
-			D04 = (cell >> 8) & 0x1f;]=]
-  "Gakuen KING cmd_n D04 bit shift fix")
 alicehub_patch_replace(patched_gakuenking_cpp
   [=[			if (key & 0x30) {
 				int x, y;
@@ -3829,14 +4259,14 @@ alicehub_patch_replace(patched_ags_window_cpp
 
 void AGS::open_menu_window(int index)
 {]=]
-  [=[#ifdef __ANDROID__
+  [=[#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 void ags_android_clear_pending_menu_draws();
 void ags_android_flush_pending_menu_draws(AGS* ags);
 #endif
 
 void AGS::clear_menu_window()
 {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 	ags_android_clear_pending_menu_draws();
 #endif
 	SDL_Rect rect = {0, 0, 640, 480};
@@ -3846,7 +4276,7 @@ void AGS::clear_menu_window()
 
 void AGS::open_menu_window(int index)
 {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 	ags_android_flush_pending_menu_draws(this);
 #endif]=]
   "AGS menu batching hooks in clear_menu_window and open_menu_window")
@@ -4223,9 +4653,18 @@ alicehub_patch_replace(patched_nact_cpp
   [=[extern SDL_Window* g_window;]=]
   [=[extern SDL_Window* g_window;
 void system3_reset_input_state();
+bool system3_has_active_touch();
 void fileio_clear_dir_cache();
 void dri_clear_open_cache();
-bool ags_pc98_font_is_gb2312_for_encoding(const char* encoding);]=]
+bool ags_pc98_font_is_gb2312_for_encoding(const char* encoding);
+extern "C" {
+void alicehub_sys3_idle_wait_ms(Uint32 max_ms);
+void alicehub_sys3_set_timerslack_mode(int mode);
+uint64_t alicehub_sys3_get_rendered_frame_count(void);
+#ifdef __EMSCRIPTEN__
+int system3_scale_sleep_ms(int ms);
+#endif
+}]=]
   "NACT input state reset decl")
 alicehub_patch_replace(patched_nact_cpp
   [=[	ags = new AGS(config, game_id);]=]
@@ -4267,11 +4706,35 @@ alicehub_patch_replace(patched_nact_cpp
 		g_debugger->on_sleep();
 #endif
 #ifdef __EMSCRIPTEN__
-	emscripten_sleep(ms);
+	int scaled = system3_scale_sleep_ms(ms);
+	Uint32 elapsed = SDL_GetTicks() - t0;
+	int rem = (scaled > 0 && elapsed < static_cast<Uint32>(scaled)) ? (scaled - static_cast<int>(elapsed)) : 0;
+	emscripten_sleep(rem);
 #else
 	Uint32 elapsed = SDL_GetTicks() - t0;
 	if (ms > 0 && elapsed < static_cast<Uint32>(ms))
 		SDL_Delay(static_cast<Uint32>(ms) - elapsed);
+#endif
+}
+
+void NACT::sys_sleep_interruptible(int ms) {
+	Uint32 t0 = SDL_GetTicks();
+	pump_events();
+	system3_modifier_tick(this);
+	ags->update_screen();
+#ifdef ENABLE_DEBUGGER
+	if (g_debugger)
+		g_debugger->on_sleep();
+#endif
+#ifdef __EMSCRIPTEN__
+	int scaled = system3_scale_sleep_ms(ms);
+	Uint32 elapsed = SDL_GetTicks() - t0;
+	int rem = (scaled > 0 && elapsed < static_cast<Uint32>(scaled)) ? (scaled - static_cast<int>(elapsed)) : 0;
+	emscripten_sleep(rem);
+#else
+	Uint32 elapsed = SDL_GetTicks() - t0;
+	if (ms > 0 && elapsed < static_cast<Uint32>(ms))
+		alicehub_sys3_idle_wait_ms(static_cast<Uint32>(ms) - elapsed);
 #endif
 }]=]
   "NACT::sys_sleep subtract VSync/present elapsed time to restore 60 FPS")
@@ -4563,8 +5026,10 @@ alicehub_patch_replace(patched_nact_cpp
 #ifdef __ANDROID__
 #include <algorithm>
 #include <cstdlib>
+#include "translated_text.h"
 extern "C" {
 bool alicehub_sys3_is_inject_enabled(void);
+bool alicehub_sys3_is_prefetch_enabled(void);
 char *alicehub_sys3_begin_inject(const char *utf8, bool cache_only, bool *out_pending);
 char *alicehub_sys3_poll_inject(const char *utf8, bool *out_still_running);
 char *alicehub_sys3_translate_for_inject(const char *utf8, bool cache_only);
@@ -4572,7 +5037,7 @@ void alicehub_sys3_prefetch_batch(const char *payload_utf8, size_t len, bool blo
 void system3_drain_stale_taps_after_wait(void);
 }
 bool ags_android_decode_sys3_text(std::string_view raw, bool draw_hankaku, std::string& out_utf8);
-void ags_android_draw_prebuilt_utf8(AGS* ags, std::string_view utf8, bool text_wait);
+void ags_android_draw_prebuilt_utf8(AGS* ags, std::string_view source, std::string_view utf8, bool text_wait);
 void ags_android_draw_raw_no_inject(AGS* ags, std::string_view raw, bool text_wait);
 void ags_android_clear_pending_menu_draws();
 
@@ -4586,15 +5051,17 @@ struct Sys3InjectParaBuf {
 struct Sys3AsyncSwap {
 	bool active = false;
 	std::string source_utf;
-	int win_sx = 0;
-	int win_sy = 0;
-	int win_w = 0;
-	int win_h = 0;
+	int screen = 0;
+	int first_row = 0;
+	int end_row = 0;
 	std::vector<uint8_t> saved_pixels;
 	AGS::TextContext saved_text = {};
 	Uint32 start_ticks = 0;
 };
+constexpr Uint32 kSys3TranslateTimeoutMs = 65000u;
+constexpr int kSys3VramWidth = 640;
 Sys3InjectParaBuf g_sys3_para_buf;
+sys3_text::TimedLine g_sys3_timed_line;
 Sys3AsyncSwap g_sys3_async_swap;
 int g_sys3_last_prefetch_page = -1;
 int g_sys3_last_prefetch_start = -1;
@@ -4607,12 +5074,22 @@ void sys3_cancel_async_swap()
 	g_sys3_async_swap.saved_pixels.clear();
 }
 
+void sys3_reset_inject_state()
+{
+	sys3_cancel_async_swap();
+	g_sys3_para_buf = Sys3InjectParaBuf{};
+	g_sys3_timed_line = {};
+	g_sys3_last_prefetch_page = -1;
+	g_sys3_last_prefetch_start = -1;
+	ags_android_clear_pending_menu_draws();
+}
+
 bool sys3_poll_async_swap(AGS* ags, int text_window, bool show_push)
 {
 	if (!g_sys3_async_swap.active || !ags)
 		return false;
-	if (!alicehub_sys3_is_inject_enabled() ||
-	    static_cast<Uint32>(SDL_GetTicks() - g_sys3_async_swap.start_ticks) >= 35000u) {
+	if (!alicehub_sys3_is_inject_enabled() || ags->dest_screen != g_sys3_async_swap.screen ||
+	    static_cast<Uint32>(SDL_GetTicks() - g_sys3_async_swap.start_ticks) >= kSys3TranslateTimeoutMs) {
 		sys3_cancel_async_swap();
 		return false;
 	}
@@ -4621,17 +5098,18 @@ bool sys3_poll_async_swap(AGS* ags, int text_window, bool show_push)
 	if (tr_utf && tr_utf[0] != '\0') {
 		Sys3AsyncSwap swap = std::move(g_sys3_async_swap);
 		g_sys3_async_swap = Sys3AsyncSwap{};
-		for (int dy = 0; dy < swap.win_h; ++dy) {
-			for (int dx = 0; dx < swap.win_w; ++dx) {
-				ags->set_pixel(0, swap.win_sx + dx, swap.win_sy + dy,
-					swap.saved_pixels[static_cast<size_t>(dy * swap.win_w + dx)]);
+		auto pixel = swap.saved_pixels.begin();
+		for (int y = swap.first_row; y < swap.end_row; ++y) {
+			for (int x = 0; x < kSys3VramWidth; ++x, ++pixel) {
+				// set_pixel invalidates each changed pixel on the visible screen.
+				if (ags->get_pixel(swap.screen, x, y) != *pixel)
+					ags->set_pixel(swap.screen, x, y, *pixel);
 			}
 		}
 		ags->text = swap.saved_text;
-		ags_android_draw_prebuilt_utf8(ags, tr_utf, false);
+		ags_android_draw_prebuilt_utf8(ags, swap.source_utf, tr_utf, false);
 		if (show_push)
 			ags->draw_push(text_window);
-		ags->invalidate_screen(swap.win_sx, swap.win_sy, swap.win_w, swap.win_h);
 		ags->update_screen();
 		std::free(tr_utf);
 		return true;
@@ -4692,7 +5170,7 @@ void NACT::flush_inject_paragraph(bool next_is_a)
 			while (alicehub_sys3_is_inject_enabled() && !terminate &&
 			       static_cast<Uint32>(SDL_GetTicks() - join_start) < 75u) {
 				SDL_PumpEvents();
-				SDL_Delay(6);
+				alicehub_sys3_idle_wait_ms(16);
 				tr_utf = alicehub_sys3_poll_inject(merged_utf.c_str(), &still_running);
 				if (tr_utf || !still_running)
 					break;
@@ -4706,39 +5184,29 @@ void NACT::flush_inject_paragraph(bool next_is_a)
 					// Only use live-swap when the original paragraph fits on a single page;
 					// multi-page paragraphs fall through to synchronous wait so an inner
 					// overflow cmd_a() can never prematurely swap the whole paragraph onto page 1.
-					bool fits_single_page = (ags->text.pos.y + ags->text.font_size <= ey);
-					if (fits_single_page) {
-						AGS::TextContext sim = ags->text;
-						for (size_t i = 0; i + 1 < para.raw_lines.size(); ++i) {
-							if (sim.current_line_height < sim.font_size)
-								sim.current_line_height = sim.font_size;
-							sim.newline();
-							if (sim.pos.y + sim.font_size > ey) {
-								fits_single_page = false;
-								break;
-							}
-						}
+					AGS::TextContext sim = ags->text;
+					bool fits_single_page = (sim.pos.y + sim.font_size <= ey);
+					for (size_t i = 1; fits_single_page && i < para.raw_lines.size(); ++i) {
+						sim.newline();
+						fits_single_page = (sim.pos.y + sim.font_size <= ey);
 					}
-					int c_sx = std::max(0, sx);
-					int c_sy = std::max(0, sy);
-					int c_ex = std::min(639, ex);
-					int c_ey = std::min(479, ey);
-					int w = c_ex - c_sx + 1;
-					int h = c_ey - c_sy + 1;
-					if (fits_single_page && w > 0 && h > 0) {
-						pending_swap.saved_pixels.resize(static_cast<size_t>(w * h));
-						for (int dy = 0; dy < h; ++dy) {
-							for (int dx = 0; dx < w; ++dx) {
-								pending_swap.saved_pixels[static_cast<size_t>(dy * w + dx)] =
-									ags->get_pixel(0, c_sx + dx, c_sy + dy);
-							}
+					// T can move the cursor outside the text window. Raw glyphs also
+					// extend past its right edge, so save the affected VRAM rows on
+					// the actual target screen with one em of vertical overhang.
+					const int first = std::max(0, ags->text.pos.y - sim.font_size);
+					const int end = std::min(480, sim.pos.y + 2 * sim.font_size);
+					if (fits_single_page && first < end) {
+						pending_swap.screen = ags->dest_screen;
+						pending_swap.first_row = first;
+						pending_swap.end_row = end;
+						pending_swap.saved_pixels.resize((end - first) * kSys3VramWidth);
+						auto pixel = pending_swap.saved_pixels.begin();
+						for (int y = first; y < end; ++y) {
+							for (int x = 0; x < kSys3VramWidth; ++x)
+								*pixel++ = ags->get_pixel(pending_swap.screen, x, y);
 						}
 						pending_swap.active = true;
 						pending_swap.source_utf = merged_utf;
-						pending_swap.win_sx = c_sx;
-						pending_swap.win_sy = c_sy;
-						pending_swap.win_w = w;
-						pending_swap.win_h = h;
 						pending_swap.saved_text = ags->text;
 						pending_swap.start_ticks = SDL_GetTicks();
 						armed_async_swap = true;
@@ -4748,9 +5216,9 @@ void NACT::flush_inject_paragraph(bool next_is_a)
 			if (!tr_utf && still_running && !armed_async_swap) {
 				const Uint32 wait_start = SDL_GetTicks();
 				while (alicehub_sys3_is_inject_enabled() && !terminate &&
-				       static_cast<Uint32>(SDL_GetTicks() - wait_start) < 65000u) {
+				       static_cast<Uint32>(SDL_GetTicks() - wait_start) < kSys3TranslateTimeoutMs) {
 					SDL_PumpEvents();
-					SDL_Delay(6);
+					alicehub_sys3_idle_wait_ms(16);
 					tr_utf = alicehub_sys3_poll_inject(merged_utf.c_str(), &still_running);
 					if (tr_utf || !still_running)
 						break;
@@ -4759,7 +5227,7 @@ void NACT::flush_inject_paragraph(bool next_is_a)
 			}
 		}
 		if (tr_utf && tr_utf[0] != '\0') {
-			ags_android_draw_prebuilt_utf8(ags, tr_utf, para.text_wait_enb);
+			ags_android_draw_prebuilt_utf8(ags, merged_utf, tr_utf, para.text_wait_enb);
 			drew_translated = true;
 		}
 		std::free(tr_utf);
@@ -4790,11 +5258,14 @@ void NACT::flush_inject_paragraph(bool next_is_a)
 
 void NACT::prefetch_upcoming_paragraphs()
 {
-	if (!alicehub_sys3_is_inject_enabled() || is_msgskip_active() || !encoding)
+	if (!alicehub_sys3_is_prefetch_enabled() || is_msgskip_active() || !encoding)
 		return;
 	const uint8_t* data = sco.raw_data();
 	const size_t size = sco.raw_size();
-	int cur = sco.current_addr();
+	// execute() has already fetched the opcode when it flushes a paragraph.
+	// Start at the opcode so its operands never become dialogue. Jumps and
+	// loads reset both scenario addresses to the destination.
+	const int cur = sco.cmd_addr();
 	if (!data || cur < 0 || static_cast<size_t>(cur) >= size)
 		return;
 
@@ -4812,6 +5283,7 @@ void NACT::prefetch_upcoming_paragraphs()
 	std::vector<std::string> upcoming;
 	upcoming.reserve(max_items);
 	std::string cur_para;
+	bool para_active = false;
 	bool cur_translatable = false;
 	bool cur_para_trailing_r = false;
 	bool in_menu = false;
@@ -4823,6 +5295,7 @@ void NACT::prefetch_upcoming_paragraphs()
 			upcoming.push_back(std::move(cur_para));
 		}
 		cur_para.clear();
+		para_active = false;
 		cur_translatable = false;
 		cur_para_trailing_r = false;
 	};
@@ -4864,6 +5337,7 @@ void NACT::prefetch_upcoming_paragraphs()
 	};
 
 	const bool is_sys3 = (game_id.sys_ver == 3);
+	sys3_text::TimedLine timed;
 	int steps = 0;
 	while (pos < limit && upcoming.size() < max_items && steps < 800) {
 		steps++;
@@ -4877,14 +5351,28 @@ void NACT::prefetch_upcoming_paragraphs()
 				pos += static_cast<size_t>(mbl);
 			}
 			if (pos > seg_start) {
+				std::string_view segment(reinterpret_cast<const char*>(data + seg_start), pos - seg_start);
 				std::string line_utf;
-				bool tr = ags_android_decode_sys3_text(
-						std::string_view(reinterpret_cast<const char*>(data + seg_start), pos - seg_start),
-						ags->draw_hankaku, line_utf);
+				// Match message(): a timed line is its own request, even before R.
+				// Inspect the actual page so the scan limit cannot split a cache key.
+				if (is_sys3 && !in_menu && !para_active && pos < size && data[pos] == 'Y') {
+					auto raw = timed.collect(cur_page, data, size, pos, segment,
+						[&](uint8_t ch) { return encoding->mblen(ch); });
+					if (!raw.empty()) {
+						pos = timed.end_offset();
+						if (pos > limit)
+							break;
+						if (ags_android_decode_sys3_text(raw, ags->draw_hankaku, line_utf))
+							upcoming.push_back(std::move(line_utf));
+						continue;
+					}
+				}
+				bool tr = ags_android_decode_sys3_text(segment, ags->draw_hankaku, line_utf);
 				if (in_menu) {
 					if (tr) menu_translatable = true;
 					menu_item.append(line_utf);
 				} else {
+					para_active = true;
 					if (tr) cur_translatable = true;
 					if (!line_utf.empty()) {
 						if (!cur_para.empty() && cur_para_trailing_r)
@@ -4925,6 +5413,7 @@ void NACT::prefetch_upcoming_paragraphs()
 					if (tr) menu_translatable = true;
 					menu_item.append(line_utf);
 				} else {
+					para_active = true;
 					if (tr) cur_translatable = true;
 					if (!line_utf.empty()) {
 						if (!cur_para.empty() && cur_para_trailing_r)
@@ -4943,7 +5432,7 @@ void NACT::prefetch_upcoming_paragraphs()
 		if (c == 'R') {
 			// Match NACT::cmd_r(): a single R keeps lines in the same paragraph; a second
 			// consecutive R flushes the paragraph so prefetched keys match runtime keys.
-			if (!cur_para.empty()) {
+			if (para_active) {
 				if (!cur_para_trailing_r) {
 					cur_para_trailing_r = true;
 				} else {
@@ -5133,7 +5622,40 @@ alicehub_patch_replace(patched_nact_cpp
 alicehub_patch_replace(patched_nact_cpp
   [=[	ags->draw_text(buf, text_wait_enb);]=]
   [=[#ifdef __ANDROID__
-	if (!ags->draw_menu && alicehub_sys3_is_inject_enabled()) {
+	// Preserve script timing and msgskip positions even when an entire
+	// typewriter line needs to be translated as one sentence.
+	auto& timed = g_sys3_timed_line;
+	const bool inject = !ags->draw_menu && alicehub_sys3_is_inject_enabled();
+	bool handled = false;
+	if (inject && !g_sys3_para_buf.active && game_id.sys_ver == 3 && is_message(first_byte)) {
+		std::string part;
+		handled = timed.take(sco.page(), sco.current_addr(), part);
+		if (!handled) {
+			auto raw = timed.collect(sco.page(), sco.raw_data(), sco.raw_size(), sco.current_addr(),
+				buf, [&](uint8_t c) { return encoding->mblen(c); });
+			if (!raw.empty()) {
+				std::string line;
+				char *translated = ags_android_decode_sys3_text(raw, ags->draw_hankaku, line)
+					? alicehub_sys3_translate_for_inject(line.c_str(), is_msgskip_active()) : nullptr;
+				timed.distribute(translated ? translated : "", line);
+				std::free(translated);
+				handled = timed.take(sco.page(), sco.current_addr(), part);
+			}
+		}
+		if (handled) {
+			if (!timed.translated) {
+				ags_android_draw_raw_no_inject(ags, buf, text_wait_enb);
+			} else if (!part.empty()) {
+				// Layout is already applied to the whole line. A part can end in a word space.
+				ags_android_draw_prebuilt_utf8(ags, {}, part, text_wait_enb);
+			}
+		}
+	} else {
+		timed = {};
+	}
+	if (!inject) {
+		ags->draw_text(buf, text_wait_enb);
+	} else if (!handled) {
 		if (g_sys3_para_buf.active && !g_sys3_para_buf.trailing_newline && !g_sys3_para_buf.raw_lines.empty()) {
 			g_sys3_para_buf.raw_lines.back().append(buf);
 		} else {
@@ -5145,9 +5667,10 @@ alicehub_patch_replace(patched_nact_cpp
 			g_sys3_para_buf.trailing_newline = false;
 		}
 		g_sys3_para_buf.text_wait_enb = text_wait_enb;
-	} else
-#endif
-	ags->draw_text(buf, text_wait_enb);]=]
+	}
+#else
+	ags->draw_text(buf, text_wait_enb);
+#endif]=]
   "NACT::message coalesce consecutive dialogue lines for Android inject")
 alicehub_patch_replace(patched_nact_cpp
   [=[void NACT::cmd_r()
@@ -5234,21 +5757,60 @@ alicehub_patch_replace(patched_nact_cpp
 	get_wheel();  // clear wheel input
 
 	// キーが押されて離されるまで待機
+	int static_idle_iters = 0;
+	bool slack_relaxed = false;
 	while (!msgskip->skipping()) {
 		if(terminate) {
 #ifdef __ANDROID__
 			sys3_cancel_async_swap();
 #endif
+			if (slack_relaxed)
+				alicehub_sys3_set_timerslack_mode(0);
 			return;
 		}
+		const uint64_t frames_before = alicehub_sys3_get_rendered_frame_count();
 #ifdef __ANDROID__
 		sys3_poll_async_swap(ags, text_window, show_push);
 #endif
 		if (get_key() || get_wheel() < 0) {
 			break;
 		}
-		sys_sleep(16);
+		const bool has_async_swap =
+#ifdef __ANDROID__
+			g_sys3_async_swap.active;
+#else
+			false;
+#endif
+		const bool has_touch = system3_has_active_touch();
+		const bool has_dirty = !SDL_RectEmpty(&ags->dirty_rect) ||
+		                       alicehub_sys3_get_rendered_frame_count() != frames_before;
+		if (has_dirty || has_async_swap || has_touch) {
+			static_idle_iters = 0;
+			if (slack_relaxed) {
+				alicehub_sys3_set_timerslack_mode(0);
+				slack_relaxed = false;
+			}
+			sys_sleep(16);
+		} else if (static_idle_iters >= 4) {
+			if (!slack_relaxed) {
+				alicehub_sys3_set_timerslack_mode(1);
+				slack_relaxed = true;
+			}
+			sys_sleep_interruptible(50);
+		} else {
+			static_idle_iters++;
+			sys_sleep(16);
+		}
+		if (alicehub_sys3_get_rendered_frame_count() != frames_before) {
+			static_idle_iters = 0;
+			if (slack_relaxed) {
+				alicehub_sys3_set_timerslack_mode(0);
+				slack_relaxed = false;
+			}
+		}
 	}
+	if (slack_relaxed)
+		alicehub_sys3_set_timerslack_mode(0);
 #ifdef __ANDROID__
 	sys3_cancel_async_swap();
 #endif
@@ -5314,11 +5876,7 @@ alicehub_patch_replace(patched_nact_cpp
 	mako->play_music(next_music);
 	return true;]=]
   [=[#ifdef __ANDROID__
-	sys3_cancel_async_swap();
-	g_sys3_para_buf = Sys3InjectParaBuf{};
-	g_sys3_last_prefetch_page = -1;
-	g_sys3_last_prefetch_start = -1;
-	ags_android_clear_pending_menu_draws();
+	sys3_reset_inject_state();
 #endif
 	sco.page_jump(next_page, next_addr);
 #ifdef __ANDROID__
@@ -5333,11 +5891,7 @@ alicehub_patch_replace(patched_nact_cpp
 	delete mako;
 	delete msgskip;]=]
   [=[#ifdef __ANDROID__
-	sys3_cancel_async_swap();
-	g_sys3_para_buf = Sys3InjectParaBuf{};
-	g_sys3_last_prefetch_page = -1;
-	g_sys3_last_prefetch_start = -1;
-	ags_android_clear_pending_menu_draws();
+	sys3_reset_inject_state();
 #endif
 	delete ags;
 	delete mako;
@@ -5412,6 +5966,14 @@ alicehub_patch_replace(patched_nact_cpp
 	system3_modifier_tick(this);
 	ags->update_screen();]=]
   "NACT::sys_sleep tick system3 modifier")
+alicehub_patch_replace(patched_nact_cpp
+  [=[	Uint32 dwTime = SDL_GetTicks() + text_wait_time;]=]
+  [=[#ifdef __EMSCRIPTEN__
+	Uint32 dwTime = SDL_GetTicks() + system3_scale_sleep_ms(text_wait_time);
+#else
+	Uint32 dwTime = SDL_GetTicks() + text_wait_time;
+#endif]=]
+  "NACT::text_wait scale duration by game speed on Emscripten")
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/nact.cpp" CONTENT "${patched_nact_cpp}" @ONLY)
 list(APPEND vm_sources "${CMAKE_CURRENT_BINARY_DIR}/nact.cpp")
 
@@ -5964,12 +6526,15 @@ namespace {]=]
 #include <string.h>
 #include <unordered_map>
 #include <vector>
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 #include <cstdlib>
+#include "translated_text.h"
 extern "C" {
 bool alicehub_sys3_is_inject_enabled(void);
 char *alicehub_sys3_translate_for_inject(const char *utf8, bool cache_only);
+#ifdef __ANDROID__
 void alicehub_sys3_prefetch_batch(const char *payload_utf8, size_t len, bool blocking);
+#endif
 }
 bool ags_android_decode_sys3_text(std::string_view raw, bool hankaku, std::string& out_utf8);
 #endif
@@ -5987,7 +6552,7 @@ struct CachedTtfGlyph {
 
 constexpr size_t MAX_TTF_GLYPH_CACHE_ENTRIES = 4096;
 std::unordered_map<uint64_t, CachedTtfGlyph> g_ttf_glyph_cache;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 std::unordered_map<int, TTF_Font*> g_android_cjk_fallback_fonts;
 struct PendingMenuDraw {
 	int pos_x = 0;
@@ -5995,6 +6560,7 @@ struct PendingMenuDraw {
 	int font_size = 16;
 	uint8 font_color = 0;
 	bool draw_hankaku = false;
+	bool continues_line = false;
 	std::string raw_string;
 	std::string decoded_utf8;
 };
@@ -6008,6 +6574,8 @@ TTF_Font* get_android_cjk_fallback_font(int font_size)
 	auto it = g_android_cjk_fallback_fonts.find(font_size);
 	if (it != g_android_cjk_fallback_fonts.end())
 		return it->second;
+	TTF_Font* fb = nullptr;
+#ifdef __ANDROID__
 	static const char* kFallbackPaths[] = {
 		"/system/fonts/NotoSansCJK-Regular.ttc",
 		"/system/fonts/NotoSansSC-Regular.otf",
@@ -6018,12 +6586,23 @@ TTF_Font* get_android_cjk_fallback_font(int font_size)
 		"/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
 		"/system/fonts/DroidSansFallback.ttf",
 	};
-	TTF_Font* fb = nullptr;
 	for (const char* path : kFallbackPaths) {
 		fb = TTF_OpenFont(path, font_size);
 		if (fb)
 			break;
 	}
+#elif defined(ALICEHUB_OHOS)
+	static const char* kOhosFallbackPaths[] = {
+		"/system/fonts/HarmonyOS_Sans_SC.ttf",
+		"/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+		"/system/fonts/NotoSansCJK-Regular.ttc",
+	};
+	for (const char* path : kOhosFallbackPaths) {
+		fb = TTF_OpenFont(path, font_size);
+		if (fb)
+			break;
+	}
+#endif
 	if (!fb) {
 		if (SDL_RWops* rw = open_resource("HanaMinA.ttf", "fonts")) {
 			fb = TTF_OpenFontRW(rw, 1, font_size);
@@ -6131,6 +6710,62 @@ int decode_utf8_next(std::string_view& sv)
 }
 #endif
 
+#ifdef __EMSCRIPTEN__
+std::unordered_map<int, TTF_Font*> g_emscripten_cjk_fallback_fonts;
+long g_emscripten_noto_sc_face_idx = -1;
+
+TTF_Font* get_emscripten_cjk_fallback_font(int font_size)
+{
+	auto it = g_emscripten_cjk_fallback_fonts.find(font_size);
+	if (it != g_emscripten_cjk_fallback_fonts.end())
+		return it->second;
+	TTF_Font* fb = nullptr;
+	const char* noto_path = "/fonts/NotoSansCJK-Regular.ttc";
+	if (g_emscripten_noto_sc_face_idx >= 0) {
+		fb = TTF_OpenFontIndex(noto_path, font_size, g_emscripten_noto_sc_face_idx);
+	} else if (TTF_Font* probe = TTF_OpenFontIndex(noto_path, font_size, 0)) {
+		long best_idx = 0;
+		bool best_is_mono = false;
+		long faces = TTF_FontFaces(probe);
+		for (long i = 0; i < faces; ++i) {
+			TTF_Font* cand = (i == 0) ? probe : TTF_OpenFontIndex(noto_path, font_size, i);
+			if (!cand)
+				continue;
+			const char* fam = TTF_FontFaceFamilyName(cand);
+			bool is_sc = fam && (strstr(fam, " SC") != nullptr || strstr(fam, "CN") != nullptr);
+			bool is_mono = is_sc && strstr(fam, "Mono") != nullptr;
+			if (is_mono) {
+				if (cand != probe) {
+					TTF_CloseFont(probe);
+					probe = cand;
+				}
+				best_idx = i;
+				best_is_mono = true;
+				break;
+			}
+			if (is_sc && best_idx == 0)
+				best_idx = i;
+			if (cand != probe)
+				TTF_CloseFont(cand);
+		}
+		if (!best_is_mono && best_idx > 0) {
+			if (TTF_Font* sc = TTF_OpenFontIndex(noto_path, font_size, best_idx)) {
+				TTF_CloseFont(probe);
+				probe = sc;
+			}
+		}
+		g_emscripten_noto_sc_face_idx = best_idx;
+		fb = probe;
+	}
+	if (!fb) {
+		if (SDL_RWops* rw = open_resource("HanaMinA.ttf", "fonts"))
+			fb = TTF_OpenFontRW(rw, 1, font_size);
+	}
+	g_emscripten_cjk_fallback_fonts.emplace(font_size, fb);
+	return fb;
+}
+#endif
+
 const CachedTtfGlyph& get_cached_ttf_glyph(TTF_Font* font, int font_size, uint32_t code, bool aa, bool prefer_cjk_fallback = false)
 {
 	const uint64_t key = (static_cast<uint64_t>(prefer_cjk_fallback ? 1 : 0) << 41) |
@@ -6146,18 +6781,28 @@ const CachedTtfGlyph& get_cached_ttf_glyph(TTF_Font* font, int font_size, uint32
 
 	CachedTtfGlyph g;
 	TTF_Font* use_font = font;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 	if (code >= 0x80) {
 		if (prefer_cjk_fallback) {
 			if (TTF_Font* fb = get_android_cjk_fallback_font(font_size)) {
 				if (TTF_GlyphIsProvided32(fb, code))
 					use_font = fb;
 			}
-		} else if (use_font && !TTF_GlyphIsProvided32(use_font, code)) {
+		}
+#ifdef __ANDROID__
+		else if (use_font && !TTF_GlyphIsProvided32(use_font, code)) {
 			if (TTF_Font* fb = get_android_cjk_fallback_font(font_size)) {
 				if (TTF_GlyphIsProvided32(fb, code))
 					use_font = fb;
 			}
+		}
+#endif
+	}
+#elif defined(__EMSCRIPTEN__)
+	if (code >= 0x80 && use_font && !TTF_GlyphIsProvided32(use_font, code)) {
+		if (TTF_Font* fb = get_emscripten_cjk_fallback_font(font_size)) {
+			if (TTF_GlyphIsProvided32(fb, code))
+				use_font = fb;
 		}
 	}
 #endif
@@ -6377,7 +7022,7 @@ alicehub_patch_replace(patched_ags_text
 	case 48: font = hFont48; break;
 	case 64: font = hFont64; break;
 	}]=]
-  [=[#ifdef __ANDROID__
+  [=[#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 	std::string injected_utf8_storage;
 	bool draw_utf8 = false;
 	if (g_prebuilt_utf8_mode) {
@@ -6386,28 +7031,36 @@ alicehub_patch_replace(patched_ags_text
 		std::string src_utf;
 		bool translatable = ags_android_decode_sys3_text(string, draw_hankaku, src_utf);
 		if (draw_menu && !g_replay_menu_cache_only) {
-			if (translatable && !src_utf.empty()) {
-				if (!g_pending_menu_draws.empty() && g_pending_menu_draws.back().pos_y == menu.pos.y) {
-					g_pending_menu_draws.back().raw_string.append(string.data(), string.size());
-					g_pending_menu_draws.back().decoded_utf8.append(src_utf);
-				} else {
-					PendingMenuDraw item;
-					item.pos_x = menu.pos.x;
-					item.pos_y = menu.pos.y;
-					item.font_size = menu.font_size;
-					item.font_color = menu.font_color;
-					item.draw_hankaku = draw_hankaku;
-					item.raw_string.assign(string.data(), string.size());
-					item.decoded_utf8 = std::move(src_utf);
-					g_pending_menu_draws.push_back(std::move(item));
-				}
+			// Queue non-translatable fragments too. The width of a translated
+			// label is unknown until replay, so a numeric suffix must follow it.
+			if (string.empty())
 				return;
+			auto *prev = g_pending_menu_draws.empty() ? nullptr : &g_pending_menu_draws.back();
+			bool same_line = prev && prev->pos_y == menu.pos.y && prev->pos_x == menu.pos.x;
+			if (same_line && translatable && !prev->decoded_utf8.empty() &&
+			    prev->font_size == menu.font_size && prev->font_color == menu.font_color &&
+			    prev->draw_hankaku == draw_hankaku) {
+				prev->raw_string.append(string);
+				prev->decoded_utf8.append(src_utf);
+			} else {
+				PendingMenuDraw item;
+				item.pos_x = menu.pos.x;
+				item.pos_y = menu.pos.y;
+				item.font_size = menu.font_size;
+				item.font_color = menu.font_color;
+				item.draw_hankaku = draw_hankaku;
+				item.continues_line = same_line;
+				item.raw_string.assign(string);
+				if (translatable)
+					item.decoded_utf8 = std::move(src_utf);
+				g_pending_menu_draws.push_back(std::move(item));
 			}
+			return;
 		} else if (translatable && !src_utf.empty()) {
 			bool cache_only = g_replay_menu_cache_only || (!draw_menu && g_nact->is_msgskip_active());
 			char *tr_utf = alicehub_sys3_translate_for_inject(src_utf.c_str(), cache_only);
 			if (tr_utf && tr_utf[0] != '\0') {
-				injected_utf8_storage.assign(tr_utf);
+				injected_utf8_storage = sys3_text::restore_spacing(src_utf, tr_utf);
 				string = injected_utf8_storage;
 				draw_utf8 = true;
 			}
@@ -6416,7 +7069,7 @@ alicehub_patch_replace(patched_ags_text
 	}
 #endif
 	if (g_pc98_font.loaded && !is_utf8_encoding_name(g_nact->game_id.encoding)
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 	    && !draw_utf8
 #endif
 	) {
@@ -6523,7 +7176,7 @@ alicehub_patch_replace(patched_ags_text
 		} else {
 			if (!draw_menu)
 				texthook_character(g_nact->get_scenario_page(), code);]=]
-  [=[#ifdef __ANDROID__
+  [=[#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 	if (draw_utf8) {
 		if (TTF_Font* fb = get_android_cjk_fallback_font(effective_font_size)) {
 			ascent = TTF_FontAscent(fb);
@@ -6568,7 +7221,7 @@ alicehub_patch_replace(patched_ags_text
 	};
 #endif
 	while (!string.empty()) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 		int code;
 		if (draw_utf8) {
 			code = decode_utf8_next(string);
@@ -6586,6 +7239,15 @@ alicehub_patch_replace(patched_ags_text
 			if (!draw_menu) {
 				int est_adv = (code < 0x80) ? (effective_font_size / 2) : effective_font_size;
 				if (dest_x > ctx.origin_x && dest_x + est_adv > wrap_right_x) {
+					// Preserve script padding that fits, but never turn a page solely
+					// for spaces. Leave an explicit newline for the normal handler.
+					if (code == ' ' || code == 0x3000) {
+						auto rest = string.substr(0, string.find('\n'));
+						if (sys3_text::trim_spacing(rest).empty()) {
+							string.remove_prefix(rest.size());
+							continue;
+						}
+					}
 					if (!advance_utf8_line(true))
 						break;
 				}
@@ -6609,7 +7271,7 @@ alicehub_patch_replace(patched_ags_text
 
 		// 文字出力
 		if (
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 		    !draw_utf8 &&
 #endif
 		    GAIJI_FIRST <= code && code <= GAIJI_LAST) {
@@ -6618,7 +7280,7 @@ alicehub_patch_replace(patched_ags_text
 			dest_x += ctx.font_size;
 		} else {
 			if (!draw_menu
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 			    && !draw_utf8
 #endif
 			)
@@ -6641,7 +7303,7 @@ alicehub_patch_replace(patched_ags_text
 				effective_font_size,
 				code < 0 ? 0u : static_cast<uint32_t>(code),
 				antialias
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 				, draw_utf8
 #endif
 			);
@@ -6695,17 +7357,23 @@ void EMSCRIPTEN_KEEPALIVE ags_setAntialiasedStringMode(int on) {
   [=[void ags_ttf_glyph_cache_clear()
 {
 	g_ttf_glyph_cache.clear();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 	g_pending_menu_draws.clear();
 	for (auto& kv : g_android_cjk_fallback_fonts) {
 		if (kv.second)
 			TTF_CloseFont(kv.second);
 	}
 	g_android_cjk_fallback_fonts.clear();
+#elif defined(__EMSCRIPTEN__)
+	for (auto& kv : g_emscripten_cjk_fallback_fonts) {
+		if (kv.second)
+			TTF_CloseFont(kv.second);
+	}
+	g_emscripten_cjk_fallback_fonts.clear();
 #endif
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 bool ags_android_decode_sys3_text(std::string_view raw, bool hankaku, std::string& out_utf8)
 {
 	out_utf8.clear();
@@ -6740,12 +7408,13 @@ bool ags_android_decode_sys3_text(std::string_view raw, bool hankaku, std::strin
 	return translatable;
 }
 
-void ags_android_draw_prebuilt_utf8(AGS* ags, std::string_view utf8, bool text_wait)
+void ags_android_draw_prebuilt_utf8(AGS* ags, std::string_view source, std::string_view utf8, bool text_wait)
 {
 	if (!ags || utf8.empty())
 		return;
+	auto positioned = sys3_text::restore_spacing(source, utf8);
 	g_prebuilt_utf8_mode = true;
-	ags->draw_text(utf8, text_wait);
+	ags->draw_text(positioned, text_wait);
 	g_prebuilt_utf8_mode = false;
 }
 
@@ -6771,6 +7440,7 @@ void ags_android_flush_pending_menu_draws(AGS* ags)
 	g_pending_menu_draws.clear();
 
 	if (alicehub_sys3_is_inject_enabled()) {
+#ifdef __ANDROID__
 		std::string payload;
 		for (const auto& item : items) {
 			if (item.decoded_utf8.empty())
@@ -6782,12 +7452,18 @@ void ags_android_flush_pending_menu_draws(AGS* ags)
 		if (!payload.empty()) {
 			// Submit priority menu batch asynchronously (even with lookahead off), then wait while pumping SDL events.
 			alicehub_sys3_prefetch_batch(payload.data(), payload.size(), true);
-			for (const auto& item : items) {
-				if (item.decoded_utf8.empty())
-					continue;
-				char *tr = alicehub_sys3_translate_for_inject(item.decoded_utf8.c_str(), false);
-				std::free(tr);
-			}
+		}
+#endif
+		bool cache_only = false;
+		for (const auto& item : items) {
+			if (item.decoded_utf8.empty())
+				continue;
+			char *tr = alicehub_sys3_translate_for_inject(item.decoded_utf8.c_str(), cache_only);
+#if defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX)
+			if (!tr)
+				cache_only = true;
+#endif
+			std::free(tr);
 		}
 	}
 
@@ -6801,7 +7477,8 @@ void ags_android_flush_pending_menu_draws(AGS* ags)
 	ags->draw_menu = true;
 	g_replay_menu_cache_only = true;
 	for (const auto& item : items) {
-		ags->menu.pos.x = item.pos_x;
+		if (!item.continues_line)
+			ags->menu.pos.x = item.pos_x;
 		ags->menu.pos.y = item.pos_y;
 		ags->menu.font_size = item.font_size;
 		ags->menu.font_color = item.font_color;
@@ -6975,19 +7652,40 @@ file(READ "${orig_ags_cpp}" patched_ags_cpp)
 alicehub_patch_replace(patched_ags_cpp
   [=[#include "fileio.h"]=]
   [=[#include "fileio.h"
+#ifndef __EMSCRIPTEN__
+#include "../sdl_upscaler.h"
+#else
+extern "C" int system3_scale_sleep_ms(int ms);
+#endif
+#include "../sdl_png_save.h"
+#include <atomic>
 #include <vector>
 #ifndef _WIN32
 #include <dirent.h>
 #endif]=]
   "ags.cpp include <vector> and <dirent.h>")
 alicehub_patch_replace(patched_ags_cpp
+  [=[	bool ok = SDL_SaveBMP(sf, path) == 0;]=]
+  [=[	bool ok = alicehub_path_has_bmp_suffix(path)
+		? (SDL_SaveBMP(sf, path) == 0)
+		: alicehub_save_sdl_surface_png(sf, path);]=]
+  "AGS::save_screenshot save PNG by default")
+alicehub_patch_replace(patched_ags_cpp
   [=[	SDL_SetWindowSize(g_window, window_width, window_height);
 	SDL_RenderSetLogicalSize(g_renderer, window_width, window_height);]=]
-  [=[#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && !defined(__SWITCH__)
-	SDL_SetWindowSize(g_window, window_width, window_height);
+  [=[#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && !defined(__SWITCH__) && !defined(ALICEHUB_OHOS) && !defined(ALICEHUB_VITA)
+	if (!(SDL_GetWindowFlags(g_window) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)))
+		SDL_SetWindowSize(g_window, window_width, window_height);
 #endif
 	SDL_RenderSetLogicalSize(g_renderer, window_width, window_height);]=]
   "AGS::AGS skip SDL_SetWindowSize on mobile")
+alicehub_patch_replace(patched_ags_cpp
+  [=[	sdlTexture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, screen_width, screen_height);]=]
+  [=[	sdlTexture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, screen_width, screen_height);
+#ifndef __EMSCRIPTEN__
+	sdl_upscaler_reset(&upscaler, sdlTexture);
+#endif]=]
+  "AGS::AGS initialize the game upscaler")
 alicehub_patch_replace(patched_ags_cpp
   [=[	// フォント
 	TTF_Init();
@@ -7014,9 +7712,11 @@ alicehub_patch_replace(patched_ags_cpp
 	}]=]
   [=[	// フォント: read entire TTF into RAM once so Android AAsset/disk seeks never stall glyph loads
 	ags_ttf_glyph_cache_clear();
-	g_ags_force_present = true;
+	g_ags_force_present.store(true, std::memory_order_release);
 	g_ags_backgrounded = false;
-	g_ags_textures_lost = false;
+	g_ags_textures_lost.store(false, std::memory_order_release);
+	g_ags_native_texture_dirty = false;
+	g_ags_native_dirty_rect = {};
 	g_ags_tex_w = sdlTexture ? screen_width : 0;
 	g_ags_tex_h = sdlTexture ? screen_height : 0;
 	g_ags_last_fade_level = -1;
@@ -7099,15 +7799,36 @@ void ags_ttf_glyph_cache_clear();
 
 namespace {
 std::vector<uint8_t> g_font_data;
-bool g_ags_force_present = true;
+#ifndef __EMSCRIPTEN__
+SdlUpscaler upscaler = {};
+#endif
+std::atomic<bool> g_ags_force_present{true};
 bool g_ags_backgrounded = false;
-bool g_ags_textures_lost = false;
+std::atomic<bool> g_ags_textures_lost{false};
+bool g_ags_native_texture_dirty = false;
+SDL_Rect g_ags_native_dirty_rect = {};
 int g_ags_tex_w = 0;
 int g_ags_tex_h = 0;
 int g_ags_last_fade_level = -1;
 int g_ags_last_fade_color = -1;
 int g_ags_last_scroll = 0;
 SDL_Texture* g_ags_last_scanline = NULL;
+
+bool upload_native_rect(SDL_Texture* tex, SDL_Surface* screen, const SDL_Rect& rect)
+{
+	if (!tex || !screen || SDL_RectEmpty(&rect))
+		return true;
+	SDL_Rect bounds = {0, 0, screen->w, screen->h};
+	SDL_Rect clipped = {};
+	if (!SDL_IntersectRect(&rect, &bounds, &clipped) || SDL_RectEmpty(&clipped))
+		return true;
+	SDL_Surface* sf = NULL;
+	if (SDL_LockTextureToSurface(tex, &clipped, &sf) != 0 || !sf)
+		return false;
+	const int result = SDL_BlitSurface(screen, &clipped, sf, NULL);
+	SDL_UnlockTexture(tex);
+	return result == 0;
+}
 
 bool read_rwops_all(SDL_RWops* rw, std::vector<uint8_t>& out)
 {
@@ -7145,19 +7866,23 @@ bool read_rwops_all(SDL_RWops* rw, std::vector<uint8_t>& out)
 void ags_set_backgrounded(bool backgrounded)
 {
 	g_ags_backgrounded = backgrounded;
+#ifdef __ANDROID__
+	extern void alicehub_sys3_reset_pacing();
+	alicehub_sys3_reset_pacing();
+#endif
 	if (!backgrounded)
-		g_ags_force_present = true;
+		g_ags_force_present.store(true, std::memory_order_release);
 }
 
 void ags_request_present()
 {
-	g_ags_force_present = true;
+	g_ags_force_present.store(true, std::memory_order_release);
 }
 
 void ags_mark_textures_lost()
 {
-	g_ags_textures_lost = true;
-	g_ags_force_present = true;
+	g_ags_textures_lost.store(true, std::memory_order_release);
+	g_ags_force_present.store(true, std::memory_order_release);
 }]=]
   "AGS PC-98 FONT.bmp decls, RAM font buffer, and render lifecycle helpers")
 alicehub_patch_replace(patched_ags_cpp
@@ -7218,14 +7943,19 @@ alicehub_patch_replace(patched_ags_cpp
 		SDL_DestroyTexture(scanline_texture);
 		scanline_texture = NULL;
 	}
+#ifndef __EMSCRIPTEN__
+	sdl_upscaler_reset(&upscaler, NULL);
+#endif
 	if (sdlTexture) {
 		SDL_DestroyTexture(sdlTexture);
 		sdlTexture = NULL;
 	}
 	g_ags_tex_w = 0;
 	g_ags_tex_h = 0;
+	g_ags_native_texture_dirty = false;
+	g_ags_native_dirty_rect = {};
 	g_ags_last_scanline = NULL;
-	g_ags_force_present = true;]=]
+	g_ags_force_present.store(true, std::memory_order_release);]=]
   "AGS::~AGS destroy fonts, RAM buffer, scanline_texture, and TTF_Quit")
 alicehub_patch_replace(patched_ags_cpp
   [=[void AGS::invalidate_screen(int sx, int sy, int width, int height)
@@ -7242,7 +7972,7 @@ alicehub_patch_replace(patched_ags_cpp
 	SDL_IntersectRect(&rect, &screen_rect, &rect);
 	SDL_UnionRect(&dirty_rect, &rect, &dirty_rect);
 	if (!SDL_RectEmpty(&rect))
-		g_ags_force_present = true;
+		g_ags_force_present.store(true, std::memory_order_release);
 }]=]
   "AGS::invalidate_screen marks present needed")
 alicehub_patch_replace(patched_ags_cpp
@@ -7260,7 +7990,8 @@ alicehub_patch_replace(patched_ags_cpp
 	if (g_ags_backgrounded || !g_renderer)
 		return;
 
-	if (g_ags_textures_lost || !sdlTexture ||
+	const bool textures_lost = g_ags_textures_lost.exchange(false, std::memory_order_acq_rel);
+	if (textures_lost || !sdlTexture ||
 	    g_ags_tex_w != screen_width || g_ags_tex_h != screen_height) {
 		const bool had_scanline = (scanline_texture != NULL);
 		if (sdlTexture) {
@@ -7271,23 +8002,29 @@ alicehub_patch_replace(patched_ags_cpp
 			SDL_DestroyTexture(scanline_texture);
 			scanline_texture = NULL;
 		}
-#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && !defined(__SWITCH__)
-		SDL_SetWindowSize(g_window, window_width, window_height);
+#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && !defined(__SWITCH__) && !defined(ALICEHUB_OHOS) && !defined(ALICEHUB_VITA)
+		if (!(SDL_GetWindowFlags(g_window) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)))
+			SDL_SetWindowSize(g_window, window_width, window_height);
 #endif
 		SDL_RenderSetLogicalSize(g_renderer, window_width, window_height);
 		sdlTexture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, screen_width, screen_height);
+#ifndef __EMSCRIPTEN__
+		sdl_upscaler_reset(&upscaler, sdlTexture);
+#endif
 		g_ags_tex_w = sdlTexture ? screen_width : 0;
 		g_ags_tex_h = sdlTexture ? screen_height : 0;
 		if (had_scanline) {
 			scanline_texture = create_scanline_texture(g_renderer, screen_width, screen_height);
 		}
-		g_ags_textures_lost = false;
+		g_ags_native_texture_dirty = false;
+		g_ags_native_dirty_rect = {};
 		dirty_rect = {0, 0, screen_width, screen_height};
-		g_ags_force_present = true;
+		g_ags_force_present.store(true, std::memory_order_release);
 	}
 
+	const bool force_present = g_ags_force_present.exchange(false, std::memory_order_acq_rel);
 	const bool has_dirty = !SDL_RectEmpty(&dirty_rect);
-	const bool state_changed = g_ags_force_present || has_dirty ||
+	const bool state_changed = force_present || has_dirty ||
 	    fade_level != g_ags_last_fade_level ||
 	    fade_color != g_ags_last_fade_color ||
 	    scroll != g_ags_last_scroll ||
@@ -7296,21 +8033,84 @@ alicehub_patch_replace(patched_ags_cpp
 		return;
 
 	if (has_dirty) {
-		if (!sdlTexture)
+		if (!sdlTexture) {
+			if (force_present)
+				g_ags_force_present.store(true, std::memory_order_release);
 			return;
-		SDL_Surface *sf = NULL;
-		if (SDL_LockTextureToSurface(sdlTexture, &dirty_rect, &sf) != 0 || !sf)
+		}
+#ifndef __EMSCRIPTEN__
+		if (sdl_upscaler_is_active(&upscaler)) {
+			sdl_upscaler_dirty(&upscaler, &dirty_rect);
+			if (!g_ags_native_texture_dirty) {
+				g_ags_native_dirty_rect = dirty_rect;
+				g_ags_native_texture_dirty = true;
+			} else {
+				SDL_UnionRect(&g_ags_native_dirty_rect, &dirty_rect, &g_ags_native_dirty_rect);
+			}
+		} else {
+			SDL_Rect upload_rect = dirty_rect;
+			if (g_ags_native_texture_dirty)
+				SDL_UnionRect(&g_ags_native_dirty_rect, &dirty_rect, &upload_rect);
+			if (!upload_native_rect(sdlTexture, hBmpScreen[0], upload_rect)) {
+				if (force_present)
+					g_ags_force_present.store(true, std::memory_order_release);
+				return;
+			}
+			g_ags_native_texture_dirty = false;
+			g_ags_native_dirty_rect = {};
+			sdl_upscaler_dirty(&upscaler, &dirty_rect);
+		}
+#else
+		if (!upload_native_rect(sdlTexture, hBmpScreen[0], dirty_rect)) {
+			if (force_present)
+				g_ags_force_present.store(true, std::memory_order_release);
 			return;
-		SDL_BlitSurface(hBmpScreen[0], &dirty_rect, sf, NULL);
-		SDL_UnlockTexture(sdlTexture);
+		}
+#endif
 		dirty_rect = {};
 	}
-	g_ags_force_present = false;
+#ifndef __EMSCRIPTEN__
+	else if (g_ags_native_texture_dirty && !sdl_upscaler_is_active(&upscaler)) {
+		if (!sdlTexture) {
+			if (force_present)
+				g_ags_force_present.store(true, std::memory_order_release);
+			return;
+		}
+		SDL_Rect flush_rect = SDL_RectEmpty(&g_ags_native_dirty_rect)
+			? SDL_Rect{0, 0, screen_width, screen_height}
+			: g_ags_native_dirty_rect;
+		if (!upload_native_rect(sdlTexture, hBmpScreen[0], flush_rect)) {
+			if (force_present)
+				g_ags_force_present.store(true, std::memory_order_release);
+			return;
+		}
+		g_ags_native_texture_dirty = false;
+		g_ags_native_dirty_rect = {};
+	}
+#endif
 	g_ags_last_fade_level = fade_level;
 	g_ags_last_fade_color = fade_color;
 	g_ags_last_scroll = scroll;
 	g_ags_last_scanline = scanline_texture;]=]
   "AGS::update_screen dirty-gated present, background guard, texture resize/reset recovery")
+alicehub_patch_replace(patched_ags_cpp
+  [=[	SDL_RenderCopy(g_renderer, sdlTexture, &src, &dest);]=]
+  [=[#ifndef __EMSCRIPTEN__
+	SDL_Texture *display = sdl_upscaler_texture(&upscaler, g_renderer, sdlTexture, hBmpScreen[0], &src);
+	if (display == sdlTexture && g_ags_native_texture_dirty) {
+		SDL_Rect flush_rect = SDL_RectEmpty(&g_ags_native_dirty_rect)
+			? SDL_Rect{0, 0, screen_width, screen_height}
+			: g_ags_native_dirty_rect;
+		if (upload_native_rect(sdlTexture, hBmpScreen[0], flush_rect)) {
+			g_ags_native_texture_dirty = false;
+			g_ags_native_dirty_rect = {};
+		}
+	}
+	SDL_RenderCopy(g_renderer, display, &src, &dest);
+#else
+	SDL_RenderCopy(g_renderer, sdlTexture, &src, &dest);
+#endif]=]
+  "AGS::update_screen upscale the scrolled game image before fades, scanlines and controls")
 alicehub_patch_replace(patched_ags_cpp
   [=[void AGS::fade_out(int duration_ms, bool white)
 {
@@ -7346,6 +8146,9 @@ void AGS::fade_in(int duration_ms)
 	if (fade_level)
 		return;
 
+#ifdef __EMSCRIPTEN__
+	duration_ms = system3_scale_sleep_ms(duration_ms);
+#endif
 	fade_color = white ? 255 : 0;
 
 	Uint32 dwStart = SDL_GetTicks();
@@ -7365,6 +8168,9 @@ void AGS::fade_in(int duration_ms)
 	if (fade_level == 0)
 		return;
 
+#ifdef __EMSCRIPTEN__
+	duration_ms = system3_scale_sleep_ms(duration_ms);
+#endif
 	Uint32 dwStart = SDL_GetTicks();
 	while (fade_level > 0) {
 		if (g_nact->is_terminating())
@@ -7377,6 +8183,26 @@ void AGS::fade_in(int duration_ms)
 	update_screen();
 }]=]
   "AGS::fade_out and fade_in terminate and zero-duration guards")
+alicehub_patch_replace(patched_ags_cpp
+  [=[bool EMSCRIPTEN_KEEPALIVE save_screenshot(const char* path) {
+	return g_nact->ags->save_screenshot(path);
+}
+
+void EMSCRIPTEN_KEEPALIVE load_censor_list(const char *path) {
+	return g_nact->ags->load_censor_list(path);
+}]=]
+  [=[bool EMSCRIPTEN_KEEPALIVE save_screenshot(const char* path) {
+	if (!g_nact || !g_nact->ags || !path || !path[0])
+		return false;
+	return g_nact->ags->save_screenshot(path);
+}
+
+void EMSCRIPTEN_KEEPALIVE load_censor_list(const char *path) {
+	if (!g_nact || !g_nact->ags)
+		return;
+	g_nact->ags->load_censor_list(path);
+}]=]
+  "ags.cpp null-guard save_screenshot and load_censor_list")
 
 # --- Patch sys/nact_input.cpp (orphan-safe touch tracking, rapid-tap wait_key_release, lifecycle hooks; Switch/Linux layer on top) ---
 set(orig_nact_input "${src}/sys/nact_input.cpp")
@@ -7397,6 +8223,10 @@ void ags_mark_textures_lost();
 void system3_set_audio_paused(bool paused);
 void system3_handle_audio_device_removed(uint32_t dev);
 void system3_retry_audio_device();
+#ifdef __EMSCRIPTEN__
+void system3_set_ctrl_key_held(bool held);
+#endif
+extern "C" void alicehub_sys3_on_background(bool bg);
 
 struct ActiveTouchFinger {
 	SDL_TouchID touch_id;
@@ -7444,14 +8274,29 @@ static void clear_touch_tracking()
 	ignore_pending_touch_tap = false;
 }
 
-static void reconcile_touch_fingers()
+static void reconcile_touch_fingers(bool before_new_press = false)
 {
 	if (active_touch_fingers.empty())
 		return;
+	// SDL's live snapshot may already exclude fingers whose UP is still queued
+	// after this DOWN. Those fingers overlap the new press and are not orphans.
+	SDL_Event releases[16];
+	int release_count = 0;
+	if (before_new_press) {
+		release_count = SDL_PeepEvents(releases, SDL_arraysize(releases), SDL_PEEKEVENT,
+		                               SDL_FINGERUP, SDL_FINGERUP);
+		if (release_count < 0 || release_count == SDL_arraysize(releases))
+			return; // Incomplete snapshot: defer pruning until after the pump.
+	}
 	const size_t before = active_touch_fingers.size();
 	active_touch_fingers.erase(
 		std::remove_if(active_touch_fingers.begin(), active_touch_fingers.end(),
-			[](const ActiveTouchFinger& f) {
+			[&](const ActiveTouchFinger& f) {
+				for (int i = 0; i < release_count; ++i) {
+					const auto& up = releases[i].tfinger;
+					if (up.touchId == f.touch_id && up.fingerId == f.finger_id)
+						return false;
+				}
 				int n = SDL_GetNumTouchFingers(f.touch_id);
 				if (n <= 0)
 					return true;
@@ -7468,8 +8313,8 @@ static void reconcile_touch_fingers()
 			}),
 		active_touch_fingers.end());
 	if (active_touch_fingers.size() != before) {
-		touch_gesture_max_fingers = static_cast<int>(active_touch_fingers.size());
-		if (touch_gesture_max_fingers == 0) {
+		// A missed UP must preserve the gesture peak until the last finger lifts.
+		if (active_touch_fingers.empty()) {
 			pending_touch_tap = TOUCH_NONE;
 		}
 		recompute_touch_state();
@@ -7486,6 +8331,11 @@ bool system3_last_key_from_pointer()
 	return last_key_from_pointer;
 }
 
+bool system3_has_active_touch()
+{
+	return !active_touch_fingers.empty() || pending_touch_tap != TOUCH_NONE;
+}
+
 void system3_reset_input_state()
 {
 	mousex = 0;
@@ -7493,6 +8343,9 @@ void system3_reset_input_state()
 	wheel = 0;
 	last_key_from_pointer = false;
 	clear_touch_tracking();
+#ifdef __EMSCRIPTEN__
+	system3_set_ctrl_key_held(false);
+#endif
 }
 
 extern "C" void system3_drain_stale_taps_after_wait(void)
@@ -7511,6 +8364,7 @@ extern "C" void alicehub_system3_on_background(bool paused)
 	clear_touch_tracking();
 	ags_set_backgrounded(paused);
 	system3_set_audio_paused(paused);
+	alicehub_sys3_on_background(paused);
 	if (paused) {
 		if (g_renderer)
 			SDL_RenderFlush(g_renderer);
@@ -7535,8 +8389,14 @@ alicehub_patch_replace(patched_nact_input
 	if (e.type == SDL_APP_WILLENTERBACKGROUND ||
 	    e.type == SDL_APP_DIDENTERBACKGROUND) {
 		clear_touch_tracking();
+#ifdef __EMSCRIPTEN__
+		system3_set_ctrl_key_held(false);
+#endif
 		ags_set_backgrounded(true);
 		system3_set_audio_paused(true);
+		if (e.type == SDL_APP_DIDENTERBACKGROUND) {
+			alicehub_sys3_on_background(true);
+		}
 		if (e.type == SDL_APP_WILLENTERBACKGROUND && g_renderer) {
 			SDL_RenderFlush(g_renderer);
 		}
@@ -7545,6 +8405,9 @@ alicehub_patch_replace(patched_nact_input
 		clear_touch_tracking();
 		ags_set_backgrounded(false);
 		system3_set_audio_paused(false);
+		if (e.type == SDL_APP_WILLENTERFOREGROUND) {
+			alicehub_sys3_on_background(false);
+		}
 		system3_retry_audio_device();
 		ags_request_present();
 	} else if (e.type == SDL_AUDIODEVICEREMOVED) {
@@ -7562,6 +8425,11 @@ alicehub_patch_replace(patched_nact_input
 		    e.window.event == SDL_WINDOWEVENT_MINIMIZED ||
 		    e.window.event == SDL_WINDOWEVENT_LEAVE) {
 			clear_touch_tracking();
+#ifdef __EMSCRIPTEN__
+			if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
+			    e.window.event == SDL_WINDOWEVENT_MINIMIZED)
+				system3_set_ctrl_key_held(false);
+#endif
 		}
 		if (e.window.event == SDL_WINDOWEVENT_EXPOSED ||
 		    e.window.event == SDL_WINDOWEVENT_RESIZED ||
@@ -7569,6 +8437,20 @@ alicehub_patch_replace(patched_nact_input
 		    e.window.event == SDL_WINDOWEVENT_RESTORED) {
 			ags_request_present();
 		}
+#ifdef __EMSCRIPTEN__
+	} else if (e.type == SDL_KEYDOWN) {
+		if (e.key.keysym.scancode == SDL_SCANCODE_LCTRL ||
+		    e.key.keysym.scancode == SDL_SCANCODE_RCTRL) {
+			system3_set_ctrl_key_held(true);
+		}
+	} else if (e.type == SDL_KEYUP) {
+		if (e.key.keysym.scancode == SDL_SCANCODE_LCTRL ||
+		    e.key.keysym.scancode == SDL_SCANCODE_RCTRL) {
+			const Uint8* ks = SDL_GetKeyboardState(NULL);
+			bool held = ks && (ks[SDL_SCANCODE_LCTRL] || ks[SDL_SCANCODE_RCTRL]);
+			system3_set_ctrl_key_held(held);
+		}
+#endif
 	}
 	if (handle_platform_event(e))
 		return;]=]
@@ -7602,9 +8484,16 @@ alicehub_patch_replace(patched_nact_input
   [=[	case SDL_FINGERDOWN:
 	case SDL_FINGERUP:
 	case SDL_FINGERMOTION:
-		mousex = e.tfinger.x * ags->screen_width;
-		mousey = e.tfinger.y * ags->screen_height;
 		{
+			auto it = std::find_if(active_touch_fingers.begin(), active_touch_fingers.end(),
+				[&](const ActiveTouchFinger& f) {
+					return f.touch_id == e.tfinger.touchId && f.finger_id == e.tfinger.fingerId;
+				});
+			// After focus loss, stale motion and releases cannot start a new press or move the cursor.
+			if (e.type != SDL_FINGERDOWN && it == active_touch_fingers.end())
+				break;
+			mousex = e.tfinger.x * ags->screen_width;
+			mousey = e.tfinger.y * ags->screen_height;
 			const bool is_edge = e.tfinger.x <= 0.0f || e.tfinger.x >= 1.0f ||
 				e.tfinger.y <= 0.0f || e.tfinger.y >= 1.0f;
 			const TouchState single_touch = is_edge ? TOUCH_RBUTTON : TOUCH_LBUTTON;
@@ -7615,15 +8504,7 @@ alicehub_patch_replace(patched_nact_input
 				tap_tick = now_ticks;
 			}
 
-			auto find_finger = [&]() {
-				return std::find_if(active_touch_fingers.begin(), active_touch_fingers.end(),
-					[&](const ActiveTouchFinger& f) {
-						return f.touch_id == e.tfinger.touchId && f.finger_id == e.tfinger.fingerId;
-					});
-			};
-
 			if (e.type == SDL_FINGERDOWN) {
-				auto it = find_finger();
 				if (it != active_touch_fingers.end()) {
 					it->is_edge = is_edge;
 				} else if (active_touch_fingers.size() < 16) {
@@ -7644,17 +8525,9 @@ alicehub_patch_replace(patched_nact_input
 					pending_touch_tap = TOUCH_NONE;
 				}
 			} else if (e.type == SDL_FINGERMOTION) {
-				auto it = find_finger();
-				if (it != active_touch_fingers.end()) {
-					it->is_edge = is_edge;
-				}
+				it->is_edge = is_edge;
 			} else if (e.type == SDL_FINGERUP) {
-				active_touch_fingers.erase(
-					std::remove_if(active_touch_fingers.begin(), active_touch_fingers.end(),
-						[&](const ActiveTouchFinger& f) {
-							return f.touch_id == e.tfinger.touchId && f.finger_id == e.tfinger.fingerId;
-						}),
-					active_touch_fingers.end());
+				active_touch_fingers.erase(it);
 				if (active_touch_fingers.empty()) {
 					touch_gesture_max_fingers = 0;
 				}
@@ -7673,13 +8546,6 @@ alicehub_patch_replace(patched_nact_input
 				}
 			} else {
 				recompute_touch_state();
-				if (touch_state == TOUCH_NONE && e.type != SDL_FINGERUP && touch_gesture_max_fingers < 3) {
-					if (live_fingers == 2) {
-						touch_state = TOUCH_RBUTTON;
-					} else if (touch_gesture_max_fingers < 2) {
-						touch_state = single_touch;
-					}
-				}
 			}
 		}
 		break;]=]
@@ -7695,7 +8561,14 @@ alicehub_patch_replace(patched_nact_input
   [=[void NACT::pump_events()
 {
 	SDL_Event e;
+	bool check_previous_fingers = !active_touch_fingers.empty();
 	while (SDL_PollEvent(&e)) {
+		// Prune stale IDs before a new press, but keep same-batch DOWNs together
+		// even when SDL already reports zero live fingers for a quick tap.
+		if (check_previous_fingers && e.type == SDL_FINGERDOWN) {
+			reconcile_touch_fingers(true);
+			check_previous_fingers = false;
+		}
 		handle_event(std::move(e));
 	}
 	reconcile_touch_fingers();
@@ -7707,7 +8580,11 @@ alicehub_patch_replace(patched_nact_input
   [=[	TouchState active_touch = touch_state;
 	if (!ignore_pending_touch_tap) {
 		if (active_touch == TOUCH_NONE && pending_touch_tap != TOUCH_NONE &&
+#ifdef ALICEHUB_VITA
+		    static_cast<Uint32>(SDL_GetTicks() - pending_touch_tap_tick) <= 600u) {
+#else
 		    static_cast<Uint32>(SDL_GetTicks() - pending_touch_tap_tick) <= 250u) {
+#endif
 			active_touch = pending_touch_tap;
 		}
 		pending_touch_tap = TOUCH_NONE;
@@ -7778,10 +8655,22 @@ alicehub_patch_replace(patched_sdlmain_cpp
   [=[	g_renderer = SDL_CreateRenderer(g_window, -1, 0);]=]
   [=[#ifdef __ANDROID__
 	g_renderer = alicehub_sys3_create_android_renderer(g_window);
+#elif defined(__EMSCRIPTEN__)
+	g_renderer = SDL_CreateRenderer(g_window, -1, 0);
 #else
-	g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+	extern bool alicehub_sys3_init_pacing();
+	bool sys3_vsync = alicehub_sys3_init_pacing();
+	g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED | (sys3_vsync ? SDL_RENDERER_PRESENTVSYNC : 0));
 	if (!g_renderer)
 		g_renderer = SDL_CreateRenderer(g_window, -1, 0);
+#if defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX)
+	{
+		const char *fs_env = getenv("ALICEHUB_FULLSCREEN");
+		if (fs_env && (!strcmp(fs_env, "1") || !strcmp(fs_env, "true") || !strcmp(fs_env, "on"))) {
+			SDL_SetWindowFullscreen(g_window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+		}
+	}
+#endif
 #endif]=]
   "sdlmain.cpp VSync and Android developer renderer with fallback")
 alicehub_patch_replace(patched_sdlmain_cpp
@@ -7792,6 +8681,23 @@ alicehub_patch_replace(patched_sdlmain_cpp
 		FILEIO::set_savedir(".");
 	}]=]
   "sdlmain.cpp reset FILEIO::savedir when save_dir is empty")
+alicehub_patch_replace(patched_sdlmain_cpp
+  [=[	EM_ASM_ARGS({ xsystem35.shell.setWindowTitle(UTF8ToString($0), UTF8ToString($1)); }, title.c_str(), game_id.name);]=]
+  [=[	EM_ASM({ if (globalThis.xsystem35?.shell?.setWindowTitle) globalThis.xsystem35.shell.setWindowTitle(UTF8ToString($0), UTF8ToString($1)); }, title.c_str(), game_id.name ? game_id.name : "");]=]
+  "sdlmain.cpp modernize EM_ASM_ARGS for Emscripten 7.0.5")
+alicehub_patch_replace(patched_sdlmain_cpp
+  [=[	EM_ASM( xsystem35.shell.windowSizeChanged(); );]=]
+  [=[	EM_ASM({ if (globalThis.xsystem35?.shell?.windowSizeChanged) globalThis.xsystem35.shell.windowSizeChanged(); });]=]
+  "sdlmain.cpp safe windowSizeChanged call on Emscripten")
+
+alicehub_patch_replace(patched_ags_cpp
+  [=[	SDL_RenderPresent(g_renderer);]=]
+  [=[	extern void alicehub_sys3_before_present();
+	alicehub_sys3_before_present();
+	SDL_RenderPresent(g_renderer);
+	extern void alicehub_sys3_frame_presented();
+	alicehub_sys3_frame_presented();]=]
+  "ags.cpp frame pacing and HUD sampling around a dirty present")
 
 if(NOT NINTENDO_SWITCH AND NOT ALICEHUB_LINUX)
   file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ags.cpp" CONTENT "${patched_ags_cpp}" @ONLY)
@@ -7935,7 +8841,7 @@ file(READ "${src}/texthook.cpp" patched_texthook_cpp)
 alicehub_patch_replace(patched_texthook_cpp
   [=[#include "texthook.h"]=]
   [=[#include "texthook.h"
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 extern "C" {
 void alicehub_sys3_texthook_char(int page, int c);
 void alicehub_sys3_texthook_newline(void);
@@ -7972,14 +8878,14 @@ void texthook_keywait(void) {
 		suppression_state = suppression_set.count(page) ? SUPPRESSING : EMITTING;
 	if (suppression_state == SUPPRESSING)
 		return;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 	alicehub_sys3_texthook_char(page, c);
 #endif
 	handler->character(page, c);
 }
 
 void texthook_newline(void) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 	alicehub_sys3_texthook_newline();
 #endif
 	handler->newline();
@@ -7987,7 +8893,7 @@ void texthook_newline(void) {
 }
 
 void texthook_nextpage(void) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 	alicehub_sys3_texthook_nextpage();
 #endif
 	handler->nextpage();
@@ -7995,7 +8901,7 @@ void texthook_nextpage(void) {
 }
 
 void texthook_keywait(void) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
 	alicehub_sys3_texthook_keywait();
 #endif
 	handler->keywait();
@@ -8003,6 +8909,14 @@ void texthook_keywait(void) {
 }]=]
   "texthook.cpp Android AI translation text capture hooks")
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/texthook.cpp" CONTENT "${patched_texthook_cpp}" @ONLY)
+
+if(ALICEHUB_IOS)
+  target_sources(system3 PRIVATE ../windows/game_modifier_system3_bridge.cpp)
+endif()
+
+if(NOT EMSCRIPTEN)
+  target_sources(system3 PRIVATE ../sdl_upscaler.c)
+endif()
 
 target_sources(system3 PRIVATE
   platform.cpp
@@ -8026,10 +8940,35 @@ target_include_directories(system3 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${src}
   "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(system3 PRIVATE cxx_std_17)
 target_link_libraries(system3 PRIVATE SDL2::SDL2 Freetype::Freetype)
-set_target_properties(system3 PROPERTIES C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden
-  VISIBILITY_INLINES_HIDDEN ON)
+if(ALICEHUB_VITA)
+  target_link_libraries(system3 PRIVATE PNG::PNG bz2 ZLIB::ZLIB m)
+endif()
+if(EMSCRIPTEN)
+  target_link_libraries(system3 PRIVATE ZLIB::ZLIB)
+elseif(ANDROID)
+  find_library(system3_ndk_zlib z)
+  target_link_libraries(system3 PRIVATE ${system3_ndk_zlib})
+else()
+  find_package(ZLIB REQUIRED)
+  target_link_libraries(system3 PRIVATE ZLIB::ZLIB)
+endif()
+if(NOT MSVC)
+  set_source_files_properties("${ymfm_SOURCE_DIR}/src/ymfm_opn.cpp" PROPERTIES
+    COMPILE_OPTIONS "-Wno-array-bounds")
+endif()
+if(EMSCRIPTEN)
+  set_target_properties(system3 PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+else()
+  set_target_properties(system3 PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+    C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+endif()
 
-install(TARGETS system3)
+if(ALICEHUB_OHOS)
+  install(TARGETS system3 LIBRARY DESTINATION lib)
+else()
+  install(TARGETS system3)
+endif()
 install(DIRECTORY "${system3_source_SOURCE_DIR}/resources/mda" DESTINATION share/system3)
 install(DIRECTORY "${system3_source_SOURCE_DIR}/resources/fonts" DESTINATION share/system3)
 install(FILES "${system3_source_SOURCE_DIR}/COPYING.txt" DESTINATION share/system3/licenses RENAME system3-sdl2)

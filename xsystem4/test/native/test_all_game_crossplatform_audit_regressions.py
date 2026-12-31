@@ -260,8 +260,7 @@ class CrossPlatformAuditRegressionTest(unittest.TestCase):
 
         for path in (
             ANDROID_SRC / "ArchiveExtractor.kt",
-            IOS_APP / "ArchiveExtractor.swift",
-            IOS_APP / "SaveManager.swift",
+            IOS_APP / "HubLanguage.swift",  # shared by ArchiveExtractor.swift and SaveManager.swift
         ):
             src = path.read_text(encoding="utf-8")
             self.assertIn("0x889F", src, f"Missing JIS-1 range guard in {path}")
@@ -580,16 +579,16 @@ int main(void)
         resolve_fn = sm.split("static func resolveSaveFolder(", 1)[1].split("static func isLooseSaveFileName(", 1)[0]
         self.assertNotIn('if folder?.caseInsensitiveCompare("SaveDataDSR") == .orderedSame { continue }', resolve_fn)
         self.assertIn('let wrapper = pc ? saveFolder : "SaveData"', sm)
-        self.assertIn("GameLibrary.launchInfo(game.url, bootEntry: configured)", smv)
+        self.assertIn("GameLibrary.launchInfo(gameURL, bootEntry: configured)", smv)
         self.assertIn("SaveManager.resolveSaveFolder(", smv)
-        self.assertIn("saveFolder: saveFolderName", smv)
+        self.assertIn("saveFolder: config.saveFolder", smv)
 
     # ------------------------------------------------------------------
     # Item 5: P1 Android SaveImportPaths, SaveManagerActivity, XSystem4Activity
     # ------------------------------------------------------------------
     def test_item5_android_save_import_and_system3_guards(self):
         sip = (ANDROID_SRC / "SaveImportPaths.kt").read_text(encoding="utf-8")
-        self.assertIn('Regex("^ASLEEP(?:_[A-Z])?\\\\.DAT$", RegexOption.IGNORE_CASE)', sip)
+        self.assertIn('Regex("^(?:ASLEEP(?:_[A-Z])?|PSLEEP)\\\\.DAT$", RegexOption.IGNORE_CASE)', sip)
         self.assertIn('Regex("^MSGSKIP\\\\.DAT$", RegexOption.IGNORE_CASE)', sip)
         self.assertIn('name.equals("msgskip.dat", ignoreCase = true)', sip)
 
@@ -598,7 +597,10 @@ int main(void)
 
         act = (ANDROID_SRC / "XSystem4Activity.kt").read_text(encoding="utf-8")
         on_new_intent = act.split("override fun onNewIntent(", 1)[1].split("override fun onPause(", 1)[0]
-        self.assertIn("if (isLegacySystem3Game) return", on_new_intent)
+        # Legacy games sync modifiers, then return before the System 3.x/4 font/config paths.
+        legacy = on_new_intent.split("if (isLegacySystem3Game) {", 1)[1].split("if (intent.hasExtra(EXTRA_GAME_FONT))", 1)[0]
+        self.assertIn("syncAllLocksToNative()", legacy)
+        self.assertRegex(legacy, r"return\s*}\s*$")
         dispatch_key = act.split("override fun dispatchKeyEvent(", 1)[1].split("private fun restoreWindowAndFrameRate(", 1)[0]
         self.assertIn("if (isLegacySystem3Game) return super.dispatchKeyEvent(event)", dispatch_key)
         dispatch_motion = act.split("override fun dispatchGenericMotionEvent(", 1)[1].split("override fun onKeyDown(", 1)[0]
@@ -609,26 +611,27 @@ int main(void)
     # ------------------------------------------------------------------
     def test_item6_switch_launcher_resolves_xsystem35_modifier_game(self):
         launcher = (SWITCH_DIR / "launcher.c").read_text(encoding="utf-8")
-        block = launcher.split("#if defined(ALICEHUB_SWITCH_XSYSTEM35)\nstatic bool contains_icase", 1)[1]
-        block = "static bool contains_icase" + block.split("\n#endif\n", 1)[0]
+        self.assertIn("ah_resolve_xsystem35_modifier_game(game)", launcher)
         self.assertIn('setenv("XSYSTEM35_MODIFIER_GAME", mod_game, 1);', launcher)
         self.assertIn('unsetenv("XSYSTEM35_MODIFIER_GAME");', launcher)
 
+        hub_dir = SWITCH_DIR / "hub"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             exe = root / "test_s35_mod"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [
+                    "cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                    "-I", str(hub_dir),
+                    str(hub_dir / "model.c"),
+                    "-x", "c", "-", "-o", str(exe),
+                ],
                 input=r"""
+#include "model.h"
 #include <assert.h>
-#include <ctype.h>
-#include <dirent.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
-#define HUB_PATH_SIZE 512
-""" + block + r"""
 static void put(const char *path, const char *text)
 {
     FILE *fp = fopen(path, "wb");
@@ -636,21 +639,20 @@ static void put(const char *path, const char *text)
 }
 int main(void)
 {
-    char buf[64];
     assert(!mkdir("CustomDir", 0700));
     put("CustomDir/.alicehub-online-v1", "kichikuou\n");
-    assert(!strcmp(resolve_xsystem35_modifier_game("CustomDir", buf), "kichikuou"));
+    assert(!strcmp(ah_resolve_xsystem35_modifier_game("CustomDir"), "kichikuou"));
 
     assert(!mkdir("Kaerunyo", 0700));
-    assert(!strcmp(resolve_xsystem35_modifier_game("Kaerunyo", buf), "kaerunyo"));
+    assert(!strcmp(ah_resolve_xsystem35_modifier_game("Kaerunyo"), "kaerunyo"));
 
     assert(!mkdir("LocalImport", 0700));
     put("LocalImport/鬼畜王SA.ALD", "");
-    assert(!strcmp(resolve_xsystem35_modifier_game("LocalImport", buf), "kichikuou"));
+    assert(!strcmp(ah_resolve_xsystem35_modifier_game("LocalImport"), "kichikuou"));
 
     assert(!mkdir("UnknownGame", 0700));
     put("UnknownGame/FooSA.ALD", "");
-    assert(resolve_xsystem35_modifier_game("UnknownGame", buf) == NULL);
+    assert(ah_resolve_xsystem35_modifier_game("UnknownGame") == NULL);
     return 0;
 }
 """,
@@ -666,7 +668,7 @@ int main(void)
         self.assertIn('unsetenv("XSYSTEM35_MODIFIER_GAME")', gl)
 
         mv = (IOS_APP / "ModifierView.swift").read_text(encoding="utf-8")
-        self.assertIn("if !system35, let gameID = ModifierBridge.displayScaleGame", mv)
+        self.assertIn("if let gameID = ModifierBridge.displayScaleGame ?? ModifierBridge.activeGameID, !gameID.isEmpty", mv)
 
         gmr = (ANDROID_SRC / "GenericModifierRegistry.kt").read_text(encoding="utf-8")
         ixseal_kt = gmr.split("id = GameCatalog.ID_IXSEAL", 1)[1].split("id = GameCatalog.ID_PASCHA3", 1)[0]
@@ -705,7 +707,8 @@ int main(void)
 
         oc = (IOS_APP / "OnlineGameCatalog.swift").read_text(encoding="utf-8")
         ios_games = re.findall(r'Self\(id:\s*"([^"]+)",\s*title:\s*"([^"]+)",\s*directory:\s*"([^"]+)"', oc)
-        self.assertEqual(len(ios_games), 170)
+        self.assertGreaterEqual(len(ios_games), 170)
+        self.assertEqual(len({gid for gid, _, _ in ios_games}), len(ios_games))
 
         missing_en = [gid for gid, title, _ in ios_games if title not in en_map]
         missing_ja = [gid for gid, title, _ in ios_games if title not in ja_map]

@@ -35,6 +35,8 @@ void test_activity_scale(struct parts *p, bool lr, bool tb, float sx, float sy)
     for (int i = 0; i < 3; i++) free(leaves[i].name);
 }
 
+struct parts_state *parts_display_state(struct parts *parts) { return &parts->states[parts->state]; }
+
 void parts_widget_get_size(struct parts *p, int *w, int *h)
 {
     (void)p; (void)w; (void)h;

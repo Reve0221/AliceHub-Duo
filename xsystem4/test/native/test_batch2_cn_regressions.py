@@ -436,18 +436,29 @@ struct ain *ain = NULL;
 struct vm_pointer *heap = NULL;
 size_t heap_size = 0;
 bool parts_v2 = true;
+bool game_evenicle = false;
+bool game_evenicle_rance = false;
+bool game_evenicle_gaiden = false;
+struct config config;
+struct parts_context *parts_current = NULL;
+bool page_index_valid(int i) {{ return false; }}
+bool string_index_valid(int i) {{ return false; }}
 
 _Noreturn void _vm_error(const char *fmt, ...) {{ abort(); }}
 
-const char *parts_utf8_to_cjk_literal(const char *literal) {{
+const char *parts_utf8_to_cjk_literal_enc(const char *literal, bool gbk) {{
     if (!literal || !literal[0]) return "";
     static char bufs[64][256];
     static int next = 0;
-    char *enc = utf2sjis(literal, strlen(literal));
+    char *enc = utf2cjk(literal, strlen(literal), gbk);
     char *slot = bufs[next++ % 64];
     snprintf(slot, 256, "%s", enc);
     free(enc);
     return slot;
+}}
+
+const char *parts_utf8_to_cjk_literal(const char *literal) {{
+    return parts_utf8_to_cjk_literal_enc(literal, sys4_text_is_gbk);
 }}
 
 static const char *g_pact_paths[2];
@@ -588,6 +599,7 @@ void PE_SetMessageWindowTextArea(int a, int b, int c, int d, int e) {{}}
 void PE_SetMessageWindowTextFont(int a, int b, int c, int d, int e, int f, float g, int h, int i, int j, float k) {{}}
 void PE_SetMessageWindowTextOriginPosMode(int a, int b) {{}}
 void PE_SetMessageWindowTextSpace(int a, int b, int c) {{}}
+void PE_SetEnableMessageWindowTextWrapping(int a, bool b) {{}}
 void PE_SetMessageWindowTextSpeed(int a, int b) {{}}
 void PE_SetMultiplyColor(int a, int b, int c, int d) {{}}
 bool PE_SetNumeralCG(int a, struct string *b, int c) {{ return true; }}
@@ -723,6 +735,7 @@ int main(int argc, char **argv) {{
             self.assertEqual(out.strip(), "OK")
 
     def test_widgets_and_scrollbar_sjis_suffix_fallback_under_gbk(self):
+        fn_w_cjk_enc = extract_function("src/parts/widgets.c", "parts_utf8_to_cjk_literal_enc")
         fn_w_cjk = extract_function("src/parts/widgets.c", "parts_utf8_to_cjk_literal")
         fn_w_enc = extract_function("src/parts/widgets.c", "load_skin_with_encoded_suffix")
         fn_w_load = extract_function("src/parts/widgets.c", "load_skin")
@@ -756,6 +769,7 @@ bool parts_cg_set(struct parts *p, struct parts_cg *cg, struct string *name) {{
     return !strcmp(name->text, "{sjis_normal}") || !strcmp(name->text, "{sjis_bar_on}");
 }}
 
+{fn_w_cjk_enc}
 {fn_w_cjk}
 {fn_w_enc}
 {fn_w_load}

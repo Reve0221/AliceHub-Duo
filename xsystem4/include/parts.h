@@ -48,6 +48,9 @@ void PE_GetPartsTextFontProperty(int no, int *face, int *size, int *r, int *g, i
 void PE_enable_multi_controller(void);
 bool PE_Init(void);
 void PE_Reset(void);
+bool parts_is_initialized(void);
+bool parts_has_back_scene(void);
+void parts_engine_dirty(void);
 void PE_Update(int passed_time, bool message_window_show);
 void PE_UpdateWithTimeScale(int passed_time, int scaled_time, bool message_window_show);
 void PE_UpdateComponent(int passed_time);
@@ -223,6 +226,9 @@ float PE_parts_get_absolute_y(int parts_no);
 int PE_parts_get_absolute_z(int parts_no);
 void PE_parts_set_lock_input_state(int parts_no, bool lock);
 void parts_configure_switch_memory_budgets(bool applet_mode);
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
+void parts_evict_idle_caches(void);
+#endif
 
 // construction.c
 bool PE_AddCreateToPartsConstructionProcess(int parts_no, int w, int h, int state);
@@ -273,6 +279,16 @@ bool PE_AddDrawTextToPartsConstructionProcess(int parts_no, int x, int y, struct
 		int type, int size, int r, int g, int b, float bold_weight,
 		int edge_r, int edge_g, int edge_b, float edge_weight,
 		int char_space, int line_space, int state);
+bool PE_Parts_AddDrawTextToPartsConstructionProcess2(int parts_no, int x, int y,
+		struct string *text, int type, int size, int r, int g, int b,
+		float bold_weight, int edge_r, int edge_g, int edge_b, float edge_weight,
+		float char_space, float x_offset, float scale_x, float space_scale_x,
+		int line_space, int state);
+bool PE_Parts_AddCopyTextToPartsConstructionProcess2(int parts_no, int x, int y,
+		struct string *text, int type, int size, int r, int g, int b,
+		float bold_weight, int edge_r, int edge_g, int edge_b, float edge_weight,
+		float char_space, float x_offset, float scale_x, float space_scale_x,
+		int line_space, int state);
 bool PE_AddAlphaBlendTextToPartsConstructionProcess(int parts_no, int x, int y, struct string *text,
 		int type, int size, int r, int g, int b, float bold_weight,
 		int edge_r, int edge_g, int edge_b, float edge_weight,
@@ -405,6 +421,11 @@ bool PE_SetPartsFontBoldWeight(int parts_no, float bold_weight, int state);
 bool PE_SetPartsFontEdgeColor(int parts_no, int r, int g, int b, int state);
 bool PE_SetPartsFontEdgeWeight(int parts_no, float edge_weight, int state);
 bool PE_SetTextCharSpace(int parts_no, int char_space, int state);
+void PE_SetTextCharSpaceFloat(int parts_no, float char_space, int state);
+void PE_SetTextXOffset(int parts_no, float x_offset, int state);
+void PE_SetTextScaleX(int parts_no, float scale_x, int state);
+void PE_SetTextSpaceScaleX(int parts_no, float space_scale_x, int state);
+void PE_SetTextUseFloatCoordinates(int parts_no, bool use_float_coordinates, int state);
 bool PE_SetTextLineSpace(int parts_no, int line_space, int state);
 
 // flash.c

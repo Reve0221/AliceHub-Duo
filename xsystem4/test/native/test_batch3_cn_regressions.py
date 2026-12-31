@@ -494,6 +494,7 @@ int main(int argc, char **argv) {{
 #include "xsystem4.h"
 #include "input.h"
 #include "parts_internal.h"
+#include "system4/ain.h"
 
 static struct parts_context ctx_storage = {{0}};
 struct parts_context *parts_current = &ctx_storage;
@@ -516,6 +517,7 @@ static Point drag_start_cursor = {{0, 0}};
 static int msg_click_count = 0;
 static int msg_click_last_parts = 0;
 static int focused_parts = 0;
+struct ain *ain = NULL;
 
 void parts_set_state(struct parts *p, enum parts_state_type s) {{ p->state = s; }}
 static void parts_play_sound(struct parts *p, enum parts_state_type s) {{ (void)p; (void)s; }}
@@ -713,6 +715,10 @@ int main(int argc, char **argv) {{
         fn_cfg_init_code = extract_def("src/system4.c", "config_init_with_utf8_codename")
         fn_cfg_init = extract_def("src/system4.c", "config_init")
         fn_resolve = extract_def("src/system4.c", "resolve_configured_ain_path")
+        fn_clear_preloaded = extract_def("src/system4.c", "clear_preloaded_ain")
+        fn_content_utf8 = extract_def("src/system4.c", "ain_content_is_utf8")
+        fn_preload_utf8 = extract_def("src/system4.c", "ain_preload_text_is_utf8")
+        fn_enable_utf8 = extract_def("src/system4.c", "should_enable_utf8_for_ain")
         fn_init_ini = extract_def("src/system4.c", "config_init_with_ini")
         fn_init_dir = extract_def("src/system4.c", "config_init_with_dir")
 
@@ -779,6 +785,9 @@ int main(int argc, char **argv) {{
 
 struct config config;
 static char *resolved_ain_path = NULL;
+static struct ain *preloaded_ain = NULL;
+static char *preloaded_ain_path = NULL;
+static bool preloaded_ain_checked_utf8 = false;
 static const char *test_home_dir = NULL;
 
 static struct string *ini_string(struct ini_entry *e) {{ return e->value.s; }}
@@ -811,6 +820,7 @@ char *gamedir_path_icase(const char *path) {{
 static bool read_config_entries(const char *path);
 
 {fn_file_utf8}
+{fn_content_utf8}
 {fn_ain_utf8}
 {fn_set_utf8}
 {fn_read_cfg}
@@ -818,6 +828,9 @@ static bool read_config_entries(const char *path);
 {fn_save_path}
 {fn_cfg_init_code}
 {fn_cfg_init}
+{fn_clear_preloaded}
+{fn_preload_utf8}
+{fn_enable_utf8}
 {fn_resolve}
 {fn_init_ini}
 {fn_init_dir}

@@ -68,7 +68,7 @@ class GamepadEditorActivity : Activity() {
         private const val COL_PRIMARY = 0xFFA9B6FF.toInt()
         private const val COL_TEXT_MAIN = 0xFFECEEF4.toInt()
         private const val COL_TEXT_SUB = 0xFFA4AAB8.toInt()
-        private const val COL_TEXT_DIM = 0xFF737988.toInt()
+        private const val COL_TEXT_DIM = 0xFF8E95A6.toInt()
         private const val COL_SUCCESS = 0xFF7FD79A.toInt()
         private const val COL_DANGER = 0xFFFF9C92.toInt()
 
@@ -238,9 +238,12 @@ class GamepadEditorActivity : Activity() {
         super.attachBaseContext(localeWrapped.createConfigurationContext(cfg))
     }
 
+    private val highRefreshRate by lazy { HighRefreshRate.WindowController(this) }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         super.onCreate(savedInstanceState)
+        highRefreshRate.apply()
         actionBar?.hide()
         applyImmersiveDarkWindow()
 
@@ -249,7 +252,7 @@ class GamepadEditorActivity : Activity() {
             ?: profileKey?.let { key -> GameCatalog.classifyDirectory(null, key, null, key) }
         if (explicitGameId != null) {
             val rawAcc = GameCatalog.descriptorFor(this, explicitGameId).accentColor
-            themePrimary = UiKit.accentOnSurface(this, rawAcc)
+            themePrimary = UiKit.accentOnDarkSurface(rawAcc, COL_SURFACE)
             themeOnPrimary = UiKit.contrastOn(themePrimary)
             themeTileActive = UiKit.withAlpha(themePrimary, 0x3D)
         }
@@ -281,10 +284,36 @@ class GamepadEditorActivity : Activity() {
         traceEditor("finish.end")
     }
 
+    override fun onStart() {
+        super.onStart()
+        highRefreshRate.startListening()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        highRefreshRate.apply()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            highRefreshRate.apply()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        highRefreshRate.apply()
+    }
+
     override fun onResume() {
         traceEditor("onResume")
         super.onResume()
+        highRefreshRate.apply()
         applyImmersiveDarkWindow()
+        if (::virtualLayer.isInitialized) {
+            virtualLayer.reloadAbxyLayout()
+        }
         registerInputDeviceListener()
         refreshConnectedControllersFromSystem()
     }
@@ -294,6 +323,11 @@ class GamepadEditorActivity : Activity() {
         super.onPause()
         unregisterInputDeviceListener()
         uiHandler.removeCallbacks(livePollRunnable)
+    }
+
+    override fun onStop() {
+        highRefreshRate.stopListening()
+        super.onStop()
     }
 
     private fun applyImmersiveDarkWindow() {
@@ -1360,6 +1394,7 @@ class GamepadEditorActivity : Activity() {
     private val trackedDialogs = mutableListOf<android.app.Dialog>()
 
     private fun trackDialog(dlg: android.app.Dialog) {
+        HighRefreshRate.apply(dlg)
         trackedDialogs.removeAll { !it.isShowing }
         if (!trackedDialogs.contains(dlg)) {
             trackedDialogs.add(dlg)
@@ -1391,12 +1426,15 @@ class GamepadEditorActivity : Activity() {
         val input = EditText(this).apply {
             setText(GamepadBridge.displayLabel(this@GamepadEditorActivity, spec))
             inputType = InputType.TYPE_CLASS_TEXT
-            setTextColor(COL_TEXT_MAIN)
+            setSingleLine(true)
+            textSize = 15f
+            setTextColor(getColor(R.color.ui_text_primary))
+            setHintTextColor(getColor(R.color.ui_text_tertiary))
             setSelection(text.length)
         }
         AlertDialog.Builder(this)
             .setTitle(tr("按键标签", "ラベル", "Label"))
-            .setView(input)
+            .setView(UiKit.dialogContent(this, input))
             .setPositiveButton(R.string.ok) { _, _ ->
                 val text = input.text?.toString()?.trim()?.take(8).orEmpty()
                 if (text.isNotEmpty()) {
@@ -1710,9 +1748,11 @@ class GamepadEditorActivity : Activity() {
             val isUp = event.action == KeyEvent.ACTION_UP
             val code = if (event.keyCode == KeyEvent.KEYCODE_BACK) KeyEvent.KEYCODE_BUTTON_B else event.keyCode
             if ((isDown && event.repeatCount == 0) || isUp) {
-                try {
-                    GamepadBridge.nativeSetAndroidControllerKey(event.deviceId, code, isDown)
-                } catch (_: Throwable) {
+                if (GameModifierBridge.isLoaded()) {
+                    try {
+                        GamepadBridge.nativeSetAndroidControllerKey(event.deviceId, code, isDown)
+                    } catch (_: Throwable) {
+                    }
                 }
                 GamepadBridge.androidKeyCodeToPadSlot(code)?.let { slot ->
                     pressedMask = if (isDown) pressedMask or (1 shl slot) else pressedMask and (1 shl slot).inv()
@@ -1737,13 +1777,15 @@ class GamepadEditorActivity : Activity() {
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         val axes = motionAxesScratch
         if (GamepadBridge.extractMotionAxesInto(ev, axes)) {
-            try {
-                GamepadBridge.nativeSetAndroidControllerMotion(
-                    ev.deviceId,
-                    axes[0], axes[1], axes[2], axes[3],
-                    axes[4], axes[5], axes[6], axes[7]
-                )
-            } catch (_: Throwable) {
+            if (GameModifierBridge.isLoaded()) {
+                try {
+                    GamepadBridge.nativeSetAndroidControllerMotion(
+                        ev.deviceId,
+                        axes[0], axes[1], axes[2], axes[3],
+                        axes[4], axes[5], axes[6], axes[7]
+                    )
+                } catch (_: Throwable) {
+                }
             }
             System.arraycopy(axes, 0, stickScopeView.axes, 0, 6)
             stickScopeView.invalidate()
@@ -1753,7 +1795,7 @@ class GamepadEditorActivity : Activity() {
 
     private fun pollNativeControllerTelemetry() {
         if (activeTab != TAB_PHYSICAL) return
-        if (!GameModifierBridge.ensureLoaded()) return
+        if (!GameModifierBridge.isLoaded()) return
         try {
             val raw = GamepadBridge.nativeGetControllerStatusJson()
             if (raw.isNotBlank()) {
@@ -2097,7 +2139,7 @@ class GamepadEditorActivity : Activity() {
             val mag = hypot(ax.toDouble(), ay.toDouble()).toFloat()
             val px = cx + ax.coerceIn(-1f, 1f) * r * 0.84f
             val py = cy + ay.coerceIn(-1f, 1f) * r * 0.84f
-            dotPaint.color = if (mag > deadzone) accentColor else 0xFF6B7385.toInt()
+            dotPaint.color = if (mag > deadzone) accentColor else 0xFF8E95A6.toInt()
             canvas.drawCircle(px, py, UiKit.dp(context, 4.5f), dotPaint)
         }
     }

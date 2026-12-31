@@ -28,10 +28,14 @@
 void PE_SetComponentMargin(int parts_no, int top, int bottom, int left, int right)
 {
 	struct parts *parts = parts_get(parts_no);
+	if (parts->margin_top == top && parts->margin_bottom == bottom &&
+			parts->margin_left == left && parts->margin_right == right)
+		return;
 	parts->margin_top = top;
 	parts->margin_bottom = bottom;
 	parts->margin_left = left;
 	parts->margin_right = right;
+	parts_component_dirty(parts);
 }
 
 int PE_GetComponentMarginTop(int parts_no)
@@ -377,6 +381,16 @@ static void parts_do_layout_impl(struct parts *parts, bool cached)
 	}
 
 	int align = lb->align;
+	if (parts_v2) {
+		// Centering an advancing axis belongs to the whole box (origin_mode).
+		// Start its children at the leading edge, including on the second axis
+		// when wrapping. Keep the center anchor on a stationary cross axis.
+		bool horizontal = lb->layout_type == PARTS_LAYOUT_HORIZONTAL;
+		if ((horizontal || lb->wrap) && (align == 2 || align == 5 || align == 8))
+			align--; // center -> left
+		if ((!horizontal || lb->wrap) && (align == 4 || align == 5 || align == 6))
+			align -= 3; // middle -> top
+	}
 	bool is_left   = (align == 1 || align == 4 || align == 7);
 	bool is_right  = (align == 3 || align == 6 || align == 9);
 	bool is_top    = (align == 1 || align == 2 || align == 3);
@@ -460,10 +474,15 @@ void parts_do_layout(struct parts *parts)
 	parts_do_layout_impl(parts, false);
 }
 
-void parts_update_layout_tree(struct parts *parts)
+static void parts_update_layout_tree_impl(struct parts *parts, bool force)
 {
+	if (!force && !parts->subtree_dirty && !parts->transform_dirty)
+		return;
 	struct parts *child;
-	PARTS_FOREACH_CHILD(child, parts) parts_update_layout_tree(child);
+	PARTS_FOREACH_CHILD(child, parts) {
+		if (force || child->subtree_dirty || child->transform_dirty)
+			parts_update_layout_tree_impl(child, force);
+	}
 	parts_do_layout_impl(parts, true);
 	if (ain->version >= 11 && parts->component_type == 15) {
 		int w, h;
@@ -473,4 +492,9 @@ void parts_update_layout_tree(struct parts *parts)
 				parts_set_dims(parts, &parts->states[i].common, w, h);
 		}
 	}
+}
+
+void parts_update_layout_tree(struct parts *parts)
+{
+	parts_update_layout_tree_impl(parts, parts_current && parts_current->full_tree_dirty);
 }

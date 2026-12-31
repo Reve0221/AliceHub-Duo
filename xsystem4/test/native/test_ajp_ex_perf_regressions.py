@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host C regression tests for AJP decode, EX hash lookup, and MainEXFile_v12 name_list optimizations."""
 
+import os
 import shutil
 import struct
 import subprocess
@@ -15,6 +16,7 @@ NATIVE_TEST_DIR = Path(__file__).resolve().parent
 if str(NATIVE_TEST_DIR) not in sys.path:
     sys.path.insert(0, str(NATIVE_TEST_DIR))
 
+from native_harness import DEV_ROOT
 from test_evenicle2_regressions import (
     LIBSYS4_CORE,
     _ex_block,
@@ -26,10 +28,10 @@ from test_evenicle2_regressions import (
     compile_and_run,
 )
 
-DOHNA_DIR = Path("/root/Rance10_CN/DohnaDohna/多娜多娜 一起干坏事吧")
+DOHNA_DIR = DEV_ROOT / "DohnaDohna/多娜多娜 一起干坏事吧"
 DOHNA_CG_AFA = DOHNA_DIR / "dohnadohnaCG.afa"
 DOHNA_EX = DOHNA_DIR / "dohnadohnaEx.ex"
-RANCE10_EX = Path("/root/Rance10_CN/Rance10EX.ex")
+RANCE10_EX = DEV_ROOT / "Rance10EX.ex"
 
 
 def pkg_libs(*pkgs: str) -> list[str]:
@@ -966,7 +968,7 @@ int main(int argc, char **argv) {
             )
             self.assertEqual(out.strip(), "OK_V12")
 
-    @unittest.skipUnless(DOHNA_CG_AFA.exists() and DOHNA_EX.exists(), "Host Dohna Dohna assets not present")
+    @unittest.skipUnless(os.access(DOHNA_CG_AFA, os.R_OK) and os.access(DOHNA_EX, os.R_OK), "Host Dohna Dohna assets not present")
     def test_host_dohnadohna_ajp_and_ex_parity(self):
         harness = r"""
 #define _POSIX_C_SOURCE 200809L

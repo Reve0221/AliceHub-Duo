@@ -19,15 +19,45 @@
 
 #include <limits.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 #ifndef __EMSCRIPTEN__
 #include <pthread.h>
 #endif
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 #include <fcntl.h>
 #include <unistd.h>
+#endif
+#ifdef ALICEHUB_OHOS
+#include <hilog/log.h>
+#define OHOS_SYS35_LOG_DOMAIN 0x4148
+#define OHOS_SYS35_LOG_TAG "AliceHubSys35"
+static pthread_mutex_t ohos_sys35_error_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char ohos_sys35_last_error[512];
+
+void xsystem35_clear_last_error(void) {
+	pthread_mutex_lock(&ohos_sys35_error_mutex);
+	ohos_sys35_last_error[0] = '\0';
+	pthread_mutex_unlock(&ohos_sys35_error_mutex);
+}
+
+bool xsystem35_has_last_error(void) {
+	pthread_mutex_lock(&ohos_sys35_error_mutex);
+	bool has = ohos_sys35_last_error[0] != '\0';
+	pthread_mutex_unlock(&ohos_sys35_error_mutex);
+	return has;
+}
+
+__attribute__((visibility("default")))
+const char *xsystem35_get_last_error(void) {
+	static _Thread_local char tls_copy[512];
+	pthread_mutex_lock(&ohos_sys35_error_mutex);
+	snprintf(tls_copy, sizeof(tls_copy), "%s", ohos_sys35_last_error);
+	pthread_mutex_unlock(&ohos_sys35_error_mutex);
+	return tls_copy;
+}
 #endif
 #include "system.h"
 #include "sdl_compat.h"
@@ -158,6 +188,19 @@ void sys_message(int lv, char *format, ...) {
 	}
 	int prio = prio_table[idx];
 	__android_log_vprint(prio, "xsystem35", format, args);
+#elif defined(ALICEHUB_OHOS)
+	static const LogLevel ohos_lvl_table[] = {
+		LOG_FATAL,
+		LOG_ERROR,
+		LOG_WARN,
+		LOG_INFO,
+		LOG_DEBUG,
+		LOG_DEBUG,
+	};
+	int idx = lv < 0 ? 0 : (lv > 5 ? 5 : lv);
+	char ohos_buf[1024];
+	vsnprintf(ohos_buf, sizeof(ohos_buf), format, args);
+	OH_LOG_Print(LOG_APP, ohos_lvl_table[idx], OHOS_SYS35_LOG_DOMAIN, OHOS_SYS35_LOG_TAG, "%{public}s", ohos_buf);
 #else
 	if (!dbg_console_vprintf(lv, format, args))
 		vfprintf(stderr, format, args);
@@ -166,7 +209,7 @@ void sys_message(int lv, char *format, ...) {
 }
 
 void sys_write_crash_log(const char *reason) {
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	const char *path = getenv("XSYSTEM4_CRASH_LOG_PATH");
 	if (!path || !*path) return;
 	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -230,9 +273,15 @@ void sys_error(char *format, ...) {
 	vsnprintf(buf, sizeof buf, format, args);
 	va_end(args);
 	sys_write_crash_log(buf);
-#if defined(__SWITCH__) || defined(ALICEHUB_LINUX)
+#ifdef ALICEHUB_OHOS
+	pthread_mutex_lock(&ohos_sys35_error_mutex);
+	if (ohos_sys35_last_error[0] == '\0')
+		snprintf(ohos_sys35_last_error, sizeof(ohos_sys35_last_error), "%s", buf);
+	pthread_mutex_unlock(&ohos_sys35_error_mutex);
+	OH_LOG_Print(LOG_APP, LOG_FATAL, OHOS_SYS35_LOG_DOMAIN, OHOS_SYS35_LOG_TAG, "%{public}s", buf);
+#elif defined(__SWITCH__) || defined(ALICEHUB_LINUX)
 	alicehub_switch_set_launch_error(buf);
-#ifdef ALICEHUB_LINUX
+#if defined(ALICEHUB_LINUX) && !defined(ALICEHUB_VITA)
 	const char *err_file = getenv("ALICEHUB_ERROR_FILE");
 	if (!err_file || !*err_file)
 		sys_show_message_box(MESSAGEBOX_ERROR, "xsystem35", buf);
@@ -245,7 +294,7 @@ void sys_error(char *format, ...) {
 }
 
 void sys_exit(int code) {
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	extern void xsystem35_ios_exit(int code);
 	xsystem35_ios_exit(code);
 #endif
@@ -266,6 +315,9 @@ static bool sys_clock_initialized = false;
 static uint32_t sys_clock_last_real_ms = 0;
 static uint64_t sys_clock_virtual_100 = 0;
 static int sys_game_speed_pct = SYS_GAME_SPEED_DEFAULT_PCT;
+#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+static Uint32 s_last_vsync_tick = 0;
+#endif
 
 static int clamp_sys_game_speed_pct(int pct) {
 	if (pct < SYS_GAME_SPEED_MIN_PCT)
@@ -283,6 +335,12 @@ static void sys_clock_advance_locked(uint32_t real_now) {
 		return;
 	}
 	uint32_t delta = (uint32_t)(real_now - sys_clock_last_real_ms);
+	if (delta > 0x80000000u) {
+		/* SDL_GetTicks() stepped backwards (e.g. after SDL_Quit()/SDL_Init()
+		 * in a resident shared library): re-anchor instead of wrapping 49.7 days. */
+		sys_clock_last_real_ms = real_now;
+		return;
+	}
 	if (delta > 0) {
 		sys_clock_virtual_100 += (uint64_t)delta * (uint64_t)sys_game_speed_pct;
 		sys_clock_last_real_ms = real_now;
@@ -291,9 +349,11 @@ static void sys_clock_advance_locked(uint32_t real_now) {
 
 int sys_set_game_speed_percent(int pct) {
 	int clamped = clamp_sys_game_speed_pct(pct);
-	uint32_t real_now = SDL_GetTicks();
 	SYS_CLOCK_LOCK();
-	sys_clock_advance_locked(real_now);
+	if (sys_clock_initialized) {
+		uint32_t real_now = SDL_GetTicks();
+		sys_clock_advance_locked(real_now);
+	}
 	sys_game_speed_pct = clamped;
 	SYS_CLOCK_UNLOCK();
 	return clamped;
@@ -320,12 +380,26 @@ int sys_scale_sleep_ms(int msec) {
 	return (int)scaled;
 }
 
+void sys_clock_reset_origin(void) {
+	SYS_CLOCK_LOCK();
+	sys_clock_initialized = false;
+	sys_clock_last_real_ms = 0;
+	sys_clock_virtual_100 = 0;
+#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+	s_last_vsync_tick = 0;
+#endif
+	SYS_CLOCK_UNLOCK();
+}
+
 void sys_clock_reset(void) {
 	SYS_CLOCK_LOCK();
 	sys_clock_initialized = false;
 	sys_clock_last_real_ms = 0;
 	sys_clock_virtual_100 = 0;
 	sys_game_speed_pct = SYS_GAME_SPEED_DEFAULT_PCT;
+#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+	s_last_vsync_tick = 0;
+#endif
 	SYS_CLOCK_UNLOCK();
 }
 
@@ -344,12 +418,21 @@ void sys_sleep(int msec) {
 		return;
 	}
 	msec = sys_scale_sleep_ms(msec);
+#if defined(__ANDROID__) || defined(__EMSCRIPTEN__)
+	Uint32 start = SDL_GetTicks();
+#endif
 	gfx_updateScreen();
 	dbg_onsleep();
 #ifdef __EMSCRIPTEN__
-	emscripten_sleep(msec);
+	Uint32 elapsed = SDL_GetTicks() - start;
+	if (msec > 0 && elapsed < (Uint32)msec)
+		emscripten_sleep((Uint32)msec - elapsed);
+	else
+		emscripten_sleep(0);
 #elif defined(__ANDROID__)
-	gfx_android_delay(msec);
+	// Drawing may have already consumed the requested sleep budget.
+	Uint32 elapsed = SDL_GetTicks() - start;
+	gfx_android_delay(elapsed < (Uint32)msec ? (Uint32)msec - elapsed : 0);
 #else
 	while (msec > 0 && !sys_is_quit_requested()) {
 		int chunk = msec > 50 ? 50 : msec;
@@ -366,9 +449,24 @@ void sys_sleep(int msec) {
 EM_JS(void, wait_vsync, (void), {
 	// We need a `return` here for JSPI support (ASYNCIFY=2).
 	return Asyncify.handleSleep(function(wakeUp) {
-		window.requestAnimationFrame(function() {
-			wakeUp();
-		});
+		if (typeof document !== 'undefined' && document.hidden) {
+			setTimeout(wakeUp, 50);
+			return;
+		}
+		if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+			var done = false;
+			var timerId = 0;
+			var finish = function() {
+				if (done) return;
+				done = true;
+				if (timerId) clearTimeout(timerId);
+				wakeUp();
+			};
+			timerId = setTimeout(finish, 100);
+			window.requestAnimationFrame(finish);
+		} else {
+			setTimeout(wakeUp, 16);
+		}
 	});
 });
 #endif
@@ -379,12 +477,12 @@ void sys_wait_vsync(void) {
 		return;
 	}
 #ifdef __ANDROID__
-	gfx_android_pre_present();
+	uint64_t before = gfx_android_get_rendered_frame_count();
 	gfx_updateScreen();
 	dbg_onsleep();
-	gfx_android_post_present_wait();
+	if (gfx_android_get_rendered_frame_count() == before)
+		gfx_android_wait_idle();
 #else
-	static Uint32 s_last_vsync_tick = 0;
 	gfx_updateScreen();
 	dbg_onsleep();
 #ifdef __EMSCRIPTEN__

@@ -32,17 +32,27 @@
 #include "system4/string.h"
 #include "system4/utfsjis.h"
 
+#define GFX_FT_FONT_IMPL
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "xsystem4.h"
 
 #define MAX_FONT_SIZES 512
 
+#if defined(ALICEHUB_VITA) || defined(__vita__)
+#define FT_GLYPH_TABLE_INIT_BUCKETS 128
+#else
+#define FT_GLYPH_TABLE_INIT_BUCKETS 256
+#endif
+
 struct font_ft {
 	struct font super;
 	FT_Face font;
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__)
 	struct font_ft *fallback;
+	bool owns_fallback;
+	bool proportional;
+#ifdef ALICEHUB_OHOS
+	uint8_t *mem_buf;
 #endif
 	unsigned current_size;
 	unsigned nr_sizes;
@@ -108,7 +118,7 @@ static struct font_size *ft_font_get_size(struct font *_font, float size)
 	}
 	fs->y_offset = -roundf(size * desc_ratio);
 	fs->font = _font;
-	fs->glyph_table = ht_create(4096);
+	fs->glyph_table = ht_create(FT_GLYPH_TABLE_INIT_BUCKETS);
 	return fs;
 }
 
@@ -123,11 +133,11 @@ static float ft_font_get_actual_size(struct font *_, float size)
 #define GLYPH_BORDER_SIZE 4
 
 // Convert a glyph rendered by FreeType to a block-sized texture.
-// Block size is size x 1.5*size (full-width) or size/2 x 1.5*size (half-width)
-static Rectangle init_glyph_texture(Texture *dst, FT_Bitmap *glyph, int bitmap_left, int bitmap_top, int size, bool half_width)
+// Block size is at least min_block_width x 1.5*size (full-width: size, half-width: size/2, proportional: ceil(advance))
+static Rectangle init_glyph_texture(Texture *dst, FT_Bitmap *glyph, int bitmap_left, int bitmap_top, int size, int min_block_width)
 {
 	// calculate block size and offsets
-	int block_width = max(half_width ? size/2 : size, max(0, bitmap_left) + (int)glyph->width);
+	int block_width = max(min_block_width, max(0, bitmap_left) + (int)glyph->width);
 	int block_height = max(1, size + size/2);
 	block_width = max(1, block_width);
 	int width = block_width + GLYPH_BORDER_SIZE*2;
@@ -149,8 +159,11 @@ static Rectangle init_glyph_texture(Texture *dst, FT_Bitmap *glyph, int bitmap_l
 		}
 	}
 
-	// create texture from block-size bitmap
-	gfx_init_texture_rmap(dst, width, height, bitmap);
+	// pack into shared GL_R8 shelf atlas when draw backend is linked; otherwise standalone rmap
+	if (!GFX_HAS_OPTIONAL_FN(gfx_glyph_atlas_upload)
+			|| !gfx_glyph_atlas_upload(dst, width, height, bitmap)) {
+		gfx_init_texture_rmap(dst, width, height, bitmap);
+	}
 	free(bitmap);
 
 	return (Rectangle) {
@@ -171,11 +184,13 @@ static void ft_font_set_size(struct font_ft *font, unsigned size)
 
 static struct font_ft *ft_font_for_char(struct font_ft *font, uint32_t code)
 {
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__)
-	if (font->fallback && !FT_Get_Char_Index(font->font, code)
-			&& FT_Get_Char_Index(font->fallback->font, code))
-		return font->fallback;
-#endif
+	if (!font->fallback || FT_Get_Char_Index(font->font, code))
+		return font;
+	int depth = 0;
+	for (struct font_ft *fb = font->fallback; fb && depth < 8; fb = fb->fallback, depth++) {
+		if (FT_Get_Char_Index(fb->font, code))
+			return fb;
+	}
 	return font;
 }
 
@@ -189,21 +204,25 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 	struct font_ft *font = ft_font_for_char(primary, code);
 	ft_font_set_size(font, size->size);
 	FT_Error err = FT_Load_Char(font->font, code, FT_LOAD_RENDER);
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__)
-	if (err && primary->fallback && font != primary->fallback
-			&& FT_Get_Char_Index(primary->fallback->font, code)) {
-		font = primary->fallback;
-		ft_font_set_size(font, size->size);
-		err = FT_Load_Char(font->font, code, FT_LOAD_RENDER);
+	if (err) {
+		int depth = 0;
+		for (struct font_ft *fb = primary->fallback; fb && depth < 8; fb = fb->fallback, depth++) {
+			if (fb == font || !FT_Get_Char_Index(fb->font, code))
+				continue;
+			font = fb;
+			ft_font_set_size(font, size->size);
+			err = FT_Load_Char(font->font, code, FT_LOAD_RENDER);
+			if (!err)
+				break;
+		}
 	}
-#endif
 	if (err) {
 		WARNING("Failed to load glyph for codepoint 0x%x", code);
 		return false;
 	}
-	if (half_width && size->size >= 4) {
+	float adv_px = font->font->glyph->advance.x / 64.0f;
+	if (!primary->proportional && half_width && size->size >= 4) {
 		int cell_w = size->size / 2;
-		float adv_px = font->font->glyph->advance.x / 64.0f;
 		if (cell_w > 0 && adv_px > (float)cell_w + 0.5f) {
 			unsigned x_ppem = (unsigned)floorf((float)size->size * (float)cell_w / adv_px);
 			if (x_ppem < 1)
@@ -226,11 +245,15 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 		FT_Bitmap_Embolden(ft_lib, &font->font->glyph->bitmap, bold_weight, 0);
 	}
 
+	int min_block_w = primary->proportional
+		? (int)ceilf(adv_px)
+		: (half_width ? size->size / 2 : size->size);
+
 	// create texture from bitmap
 	FT_Bitmap *bitmap = &font->font->glyph->bitmap;
 	if (bitmap->pixel_mode == FT_PIXEL_MODE_GRAY) {
-		glyph->rect = init_glyph_texture(t, bitmap, font->font->glyph->bitmap_left,
-				font->font->glyph->bitmap_top, size->size, half_width);
+		glyph->rect[weight] = init_glyph_texture(t, bitmap, font->font->glyph->bitmap_left,
+				font->font->glyph->bitmap_top, size->size, min_block_w);
 	} else if (bitmap->pixel_mode == FT_PIXEL_MODE_MONO) {
 		FT_Bitmap tmp;
 		FT_Bitmap_New(&tmp);
@@ -252,21 +275,16 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 				}
 			}
 		}
-		glyph->rect = init_glyph_texture(t, &tmp, font->font->glyph->bitmap_left,
-				font->font->glyph->bitmap_top, size->size, half_width);
+		glyph->rect[weight] = init_glyph_texture(t, &tmp, font->font->glyph->bitmap_left,
+				font->font->glyph->bitmap_top, size->size, min_block_w);
 		FT_Bitmap_Done(ft_lib, &tmp);
 	} else {
 		WARNING("Font returned glyph with unsupported pixel mode");
 		return false;
 	}
 
-	glyph->advance = half_width ? size->size / 2 : size->size;
+	glyph->advance = primary->proportional ? adv_px : (half_width ? size->size / 2 : size->size);
 	return true;
-}
-
-static float ft_font_size_char(struct font_size *size, uint32_t code)
-{
-	return is_half_width(code) ? size->size / 2 : size->size;
 }
 
 static float ft_font_size_char_kerning(struct font_size *size, uint32_t code,
@@ -280,21 +298,26 @@ static float ft_font_size_char_kerning(struct font_size *size, uint32_t code,
 
 	FT_Fixed advance = 0;
 	FT_Error err = FT_Get_Advance(font->font, index, FT_LOAD_DEFAULT, &advance);
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__)
-	if (err && primary->fallback && font != primary->fallback) {
-		FT_UInt fb_index = FT_Get_Char_Index(primary->fallback->font, code);
-		if (fb_index) {
-			font = primary->fallback;
+	if (err) {
+		int depth = 0;
+		for (struct font_ft *fb = primary->fallback; fb && depth < 8; fb = fb->fallback, depth++) {
+			if (fb == font)
+				continue;
+			FT_UInt fb_index = FT_Get_Char_Index(fb->font, code);
+			if (!fb_index)
+				continue;
+			font = fb;
 			index = fb_index;
 			ft_font_set_size(font, size->size);
 			err = FT_Get_Advance(font->font, index, FT_LOAD_DEFAULT, &advance);
+			if (!err)
+				break;
 		}
 	}
-#endif
 	if (err)
 		return 0.f;
 
-	if (!FT_HAS_KERNING(font->font) || ft_font_for_char(primary, code_next) != font) {
+	if (!code_next || !FT_HAS_KERNING(font->font) || ft_font_for_char(primary, code_next) != font) {
 		return advance / 65536.f;
 	}
 
@@ -305,7 +328,14 @@ static float ft_font_size_char_kerning(struct font_size *size, uint32_t code,
 	return (advance / 65536.f) + (delta.x / 64.f);
 }
 
-#ifdef __ANDROID__
+static float ft_font_size_char(struct font_size *size, uint32_t code)
+{
+	if (((struct font_ft*)size->font)->proportional)
+		return ft_font_size_char_kerning(size, code, 0);
+	return is_half_width(code) ? size->size / 2 : size->size;
+}
+
+#if defined(__ANDROID__) || defined(ALICEHUB_OHOS)
 static uint8_t *load_asset_chunked(const char *path, size_t *size_out)
 {
 	SDL_RWops *rw = SDL_RWFromFile(path, "rb");
@@ -349,13 +379,29 @@ static bool is_sc_face_name(const char *family)
 	return strstr(family, " SC") != NULL || strstr(family, "CN") != NULL;
 }
 
+static bool is_jp_face_name(const char *family)
+{
+	if (!family)
+		return false;
+	return strstr(family, " JP") != NULL;
+}
+
 static void select_gbk_ttc_face(const char *path, const FT_Byte *mem, FT_Long mem_size, FT_Face *face_io)
 {
 	FT_Face cur = *face_io;
-	if ((!sys4_text_is_gbk && !sys4_has_mai_word_table()) || !cur || cur->num_faces <= 1)
+	if (!cur || cur->num_faces <= 1)
 		return;
-	if (is_sc_face_name(cur->family_name) && strstr(cur->family_name, "Mono") != NULL)
-		return;
+	bool want_sc = sys4_text_is_gbk || sys4_has_mai_word_table();
+	if (want_sc) {
+		if (is_sc_face_name(cur->family_name) && strstr(cur->family_name, "Mono") != NULL)
+			return;
+	} else {
+		// For Japanese multi-face CJK collections (e.g. NotoSansCJK-Regular.ttc),
+		// prefer the Mono JP face (0.5em half-width ASCII + full-width JP CJK)
+		// matching MS Gothic fixed-cell metrics.
+		if (!is_jp_face_name(cur->family_name) || strstr(cur->family_name, "Mono") != NULL)
+			return;
+	}
 
 	FT_Long num_faces = cur->num_faces;
 	FT_Face fallback_sc = NULL;
@@ -366,8 +412,9 @@ static void select_gbk_ttc_face(const char *path, const FT_Byte *mem, FT_Long me
 			: FT_New_Face(ft_lib, path, i, &cand);
 		if (err || !cand)
 			continue;
-		if (cand->charmap && is_sc_face_name(cand->family_name)) {
-			// Prefer the Mono SC face (0.5em half-width ASCII + full-width SC CJK,
+		bool lang_match = cand->charmap && (want_sc ? is_sc_face_name(cand->family_name) : is_jp_face_name(cand->family_name));
+		if (lang_match) {
+			// Prefer the Mono face (0.5em half-width ASCII + full-width CJK,
 			// matching Windows SimHei / MS Gothic fixed-cell metrics).
 			if (strstr(cand->family_name, "Mono") != NULL) {
 				if (fallback_sc)
@@ -376,7 +423,7 @@ static void select_gbk_ttc_face(const char *path, const FT_Byte *mem, FT_Long me
 				*face_io = cand;
 				return;
 			}
-			if (!fallback_sc) {
+			if (want_sc && !fallback_sc) {
 				fallback_sc = cand;
 				continue;
 			}
@@ -389,10 +436,11 @@ static void select_gbk_ttc_face(const char *path, const FT_Byte *mem, FT_Long me
 	}
 }
 
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX)
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(ALICEHUB_OHOS)
 // Replaces *face_io with the face in a font collection whose PostScript name
 // is ps_name. Returns false if the collection has no such face.
-static bool select_named_ttc_face(const char *path, const char *ps_name, FT_Face *face_io)
+static bool select_named_ttc_face_ex(const char *path, const FT_Byte *mem, FT_Long mem_size,
+		const char *ps_name, FT_Face *face_io)
 {
 	const char *cur_name = FT_Get_Postscript_Name(*face_io);
 	if (cur_name && !strcmp(cur_name, ps_name))
@@ -400,7 +448,10 @@ static bool select_named_ttc_face(const char *path, const char *ps_name, FT_Face
 	FT_Long num_faces = (*face_io)->num_faces;
 	for (FT_Long i = 1; i < num_faces; i++) {
 		FT_Face cand = NULL;
-		if (FT_New_Face(ft_lib, path, i, &cand) || !cand)
+		FT_Error err = mem
+			? FT_New_Memory_Face(ft_lib, mem, mem_size, i, &cand)
+			: FT_New_Face(ft_lib, path, i, &cand);
+		if (err || !cand)
 			continue;
 		const char *name = FT_Get_Postscript_Name(cand);
 		if (name && !strcmp(name, ps_name)) {
@@ -412,14 +463,33 @@ static bool select_named_ttc_face(const char *path, const char *ps_name, FT_Face
 	}
 	return false;
 }
-#endif
 
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__)
-void ft_font_set_fallback(struct font *font, struct font *fallback)
+static bool select_named_ttc_face(const char *path, const char *ps_name, FT_Face *face_io)
 {
-	((struct font_ft*)font)->fallback = (struct font_ft*)fallback;
+	return select_named_ttc_face_ex(path, NULL, 0, ps_name, face_io);
 }
 #endif
+
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__SWITCH__) || defined(__ANDROID__) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
+void ft_font_set_fallback(struct font *font, struct font *fallback)
+{
+	struct font_ft *ft = (struct font_ft*)font;
+	ft->fallback = (struct font_ft*)fallback;
+	ft->owns_fallback = fallback != NULL;
+}
+#endif
+
+void ft_font_set_shared_fallback(struct font *font, struct font *fallback)
+{
+	struct font_ft *ft = (struct font_ft*)font;
+	ft->fallback = (struct font_ft*)fallback;
+	ft->owns_fallback = false;
+}
+
+void ft_font_set_proportional(struct font *font, bool proportional)
+{
+	((struct font_ft*)font)->proportional = proportional;
+}
 
 #ifdef __SWITCH__
 static struct font *load_switch_shared_face(PlSharedFontType type)
@@ -496,16 +566,20 @@ struct font *ft_font_load_switch_shared(bool prefer_sc)
 }
 #endif
 
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 void ft_font_free(struct font *base)
 {
 	if (!base)
 		return;
 	struct font_ft *font = (struct font_ft*)base;
-	ft_font_free(font->fallback ? &font->fallback->super : NULL);
+	if (font->fallback && font->owns_fallback)
+		ft_font_free(&font->fallback->super);
 	for (unsigned i = 0; i < font->nr_sizes; i++)
 		gfx_font_size_fini(&font->sizes[i]);
 	FT_Done_Face(font->font);
+#ifdef ALICEHUB_OHOS
+	free(font->mem_buf);
+#endif
 	free(font);
 }
 
@@ -519,19 +593,28 @@ void ft_font_fini(void)
 
 static struct font *load_font_file(const char *path, const char *ps_name)
 {
-#if !defined(ALICEHUB_IOS) && !defined(ALICEHUB_LINUX)
+#if !defined(ALICEHUB_IOS) && !defined(ALICEHUB_LINUX) && !defined(ALICEHUB_OHOS)
 	(void)ps_name;
 #endif
 	if (path[0] == '/' && !file_exists(path))
 		return NULL;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_OHOS)
 	if (path[0] == '/') {
 		struct font_ft *font = xcalloc(1, sizeof(struct font_ft));
 		if (FT_New_Face(ft_lib, path, 0, &font->font)) {
 			free(font);
 			return NULL;
 		}
-		select_gbk_ttc_face(path, NULL, 0, &font->font);
+#ifdef ALICEHUB_OHOS
+		if (ps_name) {
+			if (!select_named_ttc_face(path, ps_name, &font->font)) {
+				FT_Done_Face(font->font);
+				free(font);
+				return NULL;
+			}
+		} else
+#endif
+			select_gbk_ttc_face(path, NULL, 0, &font->font);
 		if (!font->font->charmap) {
 			FT_Done_Face(font->font);
 			free(font);
@@ -549,21 +632,32 @@ static struct font *load_font_file(const char *path, const char *ps_name)
 
 	struct font_ft *font = xcalloc(1, sizeof(struct font_ft));
 
-#ifdef __ANDROID__
-	// On Android, path may be an asset name which FT_New_Face cannot read
-	// directly, so read it into memory in 64 KB chunks.
+#if defined(__ANDROID__) || defined(ALICEHUB_OHOS)
+	// On Android/HarmonyOS, relative paths refer to APK/HAP rawfile assets which
+	// FT_New_Face cannot read directly, so read via SDL_RWFromFile in 64 KB chunks.
 	size_t size = 0;
-	void *buf = load_asset_chunked(path, &size);
+	uint8_t *buf = load_asset_chunked(path, &size);
 	if (!buf) {
 		free(font);
 		return NULL;
 	}
-	if (FT_New_Memory_Face(ft_lib, buf, size, 0, &font->font)) {
+	if (FT_New_Memory_Face(ft_lib, buf, (FT_Long)size, 0, &font->font)) {
 		free(buf);
 		free(font);
 		return NULL;
 	}
-	select_gbk_ttc_face(path, buf, (FT_Long)size, &font->font);
+#ifdef ALICEHUB_OHOS
+	font->mem_buf = buf;
+	if (ps_name) {
+		if (!select_named_ttc_face_ex(path, buf, (FT_Long)size, ps_name, &font->font)) {
+			FT_Done_Face(font->font);
+			free(buf);
+			free(font);
+			return NULL;
+		}
+	} else
+#endif
+		select_gbk_ttc_face(path, buf, (FT_Long)size, &font->font);
 #else
 	if (!file_exists(path)) {
 		free(font);
@@ -588,7 +682,7 @@ static struct font *load_font_file(const char *path, const char *ps_name)
 	if (!font->font->charmap) {
 		WARNING("Font '%s' doesn't contain unicode charmap", path);
 		FT_Done_Face(font->font);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_OHOS)
 		free(buf);
 #endif
 		free(font);
@@ -609,7 +703,7 @@ struct font *ft_font_load(const char *path)
 {
 	if (!path || !path[0])
 		return NULL;
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX)
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(ALICEHUB_OHOS)
 	const char *sep = strrchr(path, '#');
 	if (!sep || sep == path || !sep[1] || file_exists(path))
 		return load_font_file(path, NULL);

@@ -27,11 +27,16 @@
 #include "system4/file.h"
 #include "system4/instructions.h"
 #include "system4/little_endian.h"
+#include "system4/mt19937int.h"
 #include "system4/savefile.h"
 #include "system4/string.h"
 #include "system4/utfsjis.h"
 
 #include "modifier.h"
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
+#include "parts.h"
+#include "sprite.h"
+#endif
 #include "savedata.h"
 #include "vm.h"
 #include "vm/heap.h"
@@ -304,6 +309,21 @@ static bool decode_x4_type(const char *s, struct ain_type *out)
 		return false;
 	*out = *t;
 	return true;
+}
+
+void resume_end_session(void)
+{
+	while (interned_x4_types) {
+		struct interned_x4_type *next = interned_x4_types->next;
+		free(interned_x4_types->spec);
+		free(interned_x4_types);
+		interned_x4_types = next;
+	}
+	while (interned_types) {
+		struct interned_ain_type *next = interned_types->next;
+		free(interned_types);
+		interned_types = next;
+	}
 }
 
 static int resolve_array_leaf_symbol(enum ain_data_type leaf_data, struct rsave_symbol *sym)
@@ -1073,14 +1093,19 @@ static struct rsave *vm_image_to_rsave(const char *key)
 	save_heap_to_rsave(save);
 	save_call_stack_to_rsave(save);
 	save_stack_to_rsave(save);
-	save_func_names_to_rsave(save);
-	if (save->version < 14)
+	if (save->version < 14) {
+		save_func_names_to_rsave(save);
 		rsm_repair_empty_arrays_and_delegates(save, ain, false);
+	}
 	return save;
 }
 
 static int save_rsave_image(const char *key, const char *path)
 {
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
+	parts_evict_idle_caches();
+	sprite_cg_cache_clear();
+#endif
 	struct rsave *save = vm_image_to_rsave(key);
 	if (!save)
 		return 0;
@@ -1096,8 +1121,7 @@ static int save_rsave_image(const char *key, const char *path)
 
 	bool encrypt = !AIN_VERSION_GTE(ain, 6, 0);
 	int compression_level = 1;
-	enum savefile_error error = rsave_write(save, fp, encrypt, compression_level);
-	rsave_free(save);
+	enum savefile_error error = rsave_write_and_free(save, fp, encrypt, compression_level);
 	if (error != SAVEFILE_SUCCESS) {
 		WARNING("Failed to write save file: %s", savefile_strerror(error));
 		atomic_save_abort(fp, tmp_path);
@@ -2239,6 +2263,63 @@ static void repair_evenicle_rance_resume_skills(void)
 	}
 }
 
+// Evenicle 2 saves the seven random values per stage object in the VM heap.
+// Restoring bypasses CGroupTool::UpdateRandTable, so saves from before the
+// Math.MTSetSeed fix keep placing trees away from their baked shadows.
+static void repair_evenicle2_resume_groups(void)
+{
+	if (!game_evenicle2)
+		return;
+	int group = ain_get_struct(ain, "stageeditor::detail::CGroupGame");
+	if (group < 0)
+		return;
+	const struct ain_struct *type = &ain->structures[group];
+	int table = -1, count = -1, seed = -1;
+	for (int i = 0; i < type->nr_members; i++) {
+		const struct ain_variable *m = &type->members[i];
+		if (!m->name)
+			continue;
+		if (m->type.data == AIN_ARRAY && !strcmp(m->name, "<m_randTable>"))
+			table = i;
+		else if (m->type.data == AIN_INT && !strcmp(m->name, "<CreateNum>"))
+			count = i;
+		else if (m->type.data == AIN_INT && !strcmp(m->name, "<RandomSeed>"))
+			seed = i;
+	}
+	if (table < 0 || count < 0 || seed < 0)
+		return;
+
+	for (size_t i = 0; i < heap_size; i++) {
+		if (!page_index_valid(i))
+			continue;
+		struct page *p = heap[i].page;
+		if (!p || p->type != STRUCT_PAGE || p->index != group || p->nr_vars != type->nr_members)
+			continue;
+		int slot = p->values[table].i;
+		if (!page_index_valid(slot))
+			continue;
+		struct page *a = heap[slot].page;
+		if (!a || a->type != ARRAY_PAGE || a->array.rank != 1 || a->array.element_type.data != AIN_FLOAT
+		    || a->nr_vars <= 0 || a->nr_vars != 7LL * p->values[count].i)
+			continue;
+
+		// Only replace an exact legacy sequence. Keep PC, current and edited
+		// tables intact, and never advance either live Math generator.
+		uint32_t key = p->values[seed].i;
+		struct mt19937 mt;
+		mt19937_init(&mt, key | 1u);
+		mt19937_genrand(&mt);
+		int j = 0;
+		while (j < a->nr_vars && a->values[j].f == (float)(mt19937_genrand(&mt) * (1.0 / 4294967295.0)))
+			j++;
+		if (j != a->nr_vars)
+			continue;
+		mt19937_init_2002(&mt, key);
+		for (j = 0; j < a->nr_vars; j++)
+			a->values[j].f = (float)(mt19937_genrand(&mt) * (1.0 / 4294967296.0));
+	}
+}
+
 void vm_load_image(const char *key, const char *path)
 {
 	dg_callbegin_pending = false;
@@ -2256,6 +2337,7 @@ void vm_load_image(const char *key, const char *path)
 		VM_ERROR("Failed to read VM image '%s': %s", display_sjis0(path), savefile_strerror(error));
 	}
 	repair_evenicle_rance_resume_skills();
+	repair_evenicle2_resume_groups();
 	modifier_on_config_loaded();
 	modifier_on_globals_loaded();
 }
@@ -2400,8 +2482,7 @@ static int write_rsave_image_comments(const char *key, const char *path, struct 
 
 	bool encrypt = !AIN_VERSION_GTE(ain, 6, 0);
 	int compression_level = 1;
-	error = rsave_write(save, fp, encrypt, compression_level);
-	rsave_free(save);
+	error = rsave_write_and_free(save, fp, encrypt, compression_level);
 	if (error != SAVEFILE_SUCCESS) {
 		WARNING("Failed to write save file: %s", savefile_strerror(error));
 		atomic_save_abort(fp, tmp_path);
@@ -2447,4 +2528,155 @@ int vm_write_image_comments(const char *key, const char *path, struct page *comm
 		return write_json_image_comments(key, path, comments);
 	}
 	return 0;
+}
+
+static const char QUICKSAVE_RSAVE_KEY[] = "__alicehub_quicksave__";
+
+uint8_t *vm_quicksave_serialize(size_t *len_out)
+{
+	if (!len_out)
+		return NULL;
+	*len_out = 0;
+	if (!ain)
+		return NULL;
+
+	struct rsave *save = vm_image_to_rsave(QUICKSAVE_RSAVE_KEY);
+	if (!save)
+		return NULL;
+
+	// Instant savestate captures VM state between instructions at the top of
+	// vm_execute() (vm_execute_depth == 1), BEFORE executing get_opcode(instr_ptr).
+	// Record the exact instr_ptr rather than instr_ptr + instruction_width.
+	const struct ain_function *top_func = NULL;
+	if (call_stack_ptr > 0) {
+		int top_fno = call_stack[call_stack_ptr - 1].fno;
+		if (top_fno >= 0 && top_fno < ain->nr_functions)
+			top_func = &ain->functions[top_fno];
+	}
+	save->ip.return_addr = (int32_t)instr_ptr;
+	save->ip.local_addr = top_func ? (int32_t)(instr_ptr - top_func->address) : -1;
+
+	size_t len = 0;
+	uint8_t *buf = rsave_serialize(save, &len);
+	rsave_free(save);
+	if (!buf || len == 0) {
+		free(buf);
+		return NULL;
+	}
+	*len_out = len;
+	return buf;
+}
+
+bool vm_quicksave_validate(const uint8_t *buf, size_t len, struct rsave **out_rsave)
+{
+	if (!buf || len == 0 || !out_rsave || !ain)
+		return false;
+	*out_rsave = NULL;
+
+	struct rsave *save = xcalloc(1, sizeof(struct rsave));
+	enum savefile_error err = rsave_parse((uint8_t *)buf, len, RSAVE_READ_ALL, save);
+	if (err != SAVEFILE_SUCCESS) {
+		rsave_free(save);
+		return false;
+	}
+	if (!save->key || strcmp(save->key, QUICKSAVE_RSAVE_KEY) != 0) {
+		rsave_free(save);
+		return false;
+	}
+	if (save->nr_heap_objs <= 0 || !save->heap || !save->heap[0] ||
+	    *(enum rsave_heap_tag *)save->heap[0] != RSAVE_GLOBALS) {
+		rsave_free(save);
+		return false;
+	}
+	if (save->stack_size < 0 || save->stack_size > MAX_RESUME_VM_STACK_SIZE ||
+	    (save->stack_size > 0 && !save->stack)) {
+		rsave_free(save);
+		return false;
+	}
+	if (save->nr_return_records <= 0 || save->nr_call_frames <= 0 ||
+	    save->nr_call_frames > (int32_t)(sizeof(call_stack) / sizeof(call_stack[0])) ||
+	    !save->return_records || !save->call_frames ||
+	    save->return_records[0].return_addr != -1 ||
+	    (save->nr_return_records != save->nr_call_frames &&
+	     save->nr_return_records != save->nr_call_frames - 1)) {
+		rsave_free(save);
+		return false;
+	}
+
+	// Pre-validate every call frame function lookup, CRC, and final resume IP
+	// so vm_quicksave_restore() cannot abort via VM_ERROR on corrupt/mismatched data.
+	struct rsave_return_record *rr = save->return_records;
+	if (save->nr_return_records == save->nr_call_frames)
+		rr++;
+	int32_t return_address = -1;
+	int active_frames = 0;
+	for (int i = 0; i < save->nr_call_frames; i++) {
+		if (save->call_frames[i].type != RSAVE_CALL_STACK_BOTTOM) {
+			if (active_frames >= (int)(sizeof(call_stack) / sizeof(call_stack[0]))) {
+				rsave_free(save);
+				return false;
+			}
+			const char *cfunc = rr->caller_func ? rr->caller_func : "";
+			int fno = resolve_rsave_function_ex(cfunc, -1, rr->crc, true, -1, false);
+			if (fno < 0) {
+				int32_t lslot = save->call_frames[i].local_ptr;
+				if (lslot >= 0 && lslot < save->nr_heap_objs && save->heap[lslot] &&
+				    *(enum rsave_heap_tag *)save->heap[lslot] == RSAVE_LOCALS) {
+					const struct rsave_heap_frame *lf = (const struct rsave_heap_frame *)save->heap[lslot];
+					const char *lname = lf->func.name ? lf->func.name : "";
+					int cand = resolve_rsave_function_ex(lname, lf->func.id, rr->crc, true, -1, false);
+					if (cand >= 0 && ain->functions[cand].crc == rr->crc)
+						fno = cand;
+				}
+			}
+			if (fno < 0)
+				fno = resolve_rsave_function(cfunc, rr->crc, true, -1);
+			if (fno < 0)
+				fno = resolve_rsave_function(cfunc, rr->crc, false, -1);
+			if (fno < 0 || ain->functions[fno].crc != rr->crc) {
+				rsave_free(save);
+				return false;
+			}
+			int64_t next_addr = (int64_t)ain->functions[fno].address + (int64_t)rr->local_addr;
+			if (next_addr < 0 || (size_t)next_addr > ain->code_size) {
+				rsave_free(save);
+				return false;
+			}
+			return_address = (int32_t)next_addr;
+			active_frames++;
+		}
+		if (++rr == save->return_records + save->nr_return_records)
+			rr = &save->ip;
+	}
+	if (active_frames <= 0 || return_address < 0 || (size_t)return_address > ain->code_size) {
+		rsave_free(save);
+		return false;
+	}
+
+	*out_rsave = save;
+	return true;
+}
+
+bool vm_quicksave_restore(struct rsave *save)
+{
+	if (!save || !ain) {
+		if (save)
+			rsave_free(save);
+		return false;
+	}
+	dg_callbegin_pending = false;
+	vm_delegate_reset_call_stack();
+	load_rsave_heap(save, QUICKSAVE_RSAVE_KEY);
+	// Point instr_ptr at code_size so load_rsave_call_stack() computes ip_inc == 0
+	// and restores the exact saved instruction pointer without subtracting an opcode width.
+	instr_ptr = ain->code_size;
+	load_rsave_call_stack(save);
+	load_rsave_stack(save);
+	record_resumed_dg_call_frames(save);
+	rsave_free(save);
+	repair_evenicle_rance_resume_skills();
+	repair_evenicle2_resume_groups();
+	modifier_on_config_loaded();
+	modifier_on_globals_loaded();
+	return true;
 }

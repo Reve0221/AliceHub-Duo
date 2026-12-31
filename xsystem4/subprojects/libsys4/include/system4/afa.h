@@ -38,22 +38,26 @@ struct afa_entry {
 struct afa_archive {
 	struct archive ar;
 	char *filename;
-	size_t file_size;
+	uint64_t file_size;
 	uint32_t version;
 	uint32_t unknown;
 	uint32_t data_start;
 	uint32_t compressed_size;
 	uint32_t uncompressed_size;
 	bool has_number;
+	bool sequential_numbers; // Explicit IDs match the entry positions.
 	uint32_t nr_files;
 	struct afa_entry *files;
 	uint32_t data_size;
 	void *mmap_ptr;
 	FILE *f;
+#ifdef __vita__
+	int vita_fd; // Native handle for archives beyond newlib's signed off_t range.
+#endif
 	uint8_t *data;
 	struct hash_table *name_index;
 	struct hash_table *basename_index;
-	struct hash_table *number_index; // afa v1 only
+	struct hash_table *number_index; // Non-sequential IDs only
 };
 
 struct afa_archive *afa_open(const char *file, int flags, int *error);

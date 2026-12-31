@@ -36,6 +36,12 @@
 
 #include "hll/hll.h"
 
+/* SDL_main.h (pulled in via SDL.h on Android/Windows/iOS) redefines `main` to
+ * `SDL_main`, which would break `ain->main` member access. */
+#ifdef main
+#undef main
+#endif
+
 bool game_daibanchou = false;
 bool game_daibanchou_en = false;
 bool game_daiteikoku = false;
@@ -53,6 +59,7 @@ bool game_rance9 = false;
 bool game_rance10 = false;
 bool game_dohnadohna = false;
 bool game_evenicle = false;
+bool game_evenicle_mg = false;
 bool game_evenicle_rance = false;
 bool game_evenicle_rance_cn = false;
 bool game_has_mixed_gbk_sjis_text = false;
@@ -62,11 +69,14 @@ bool game_evenicle2 = false;
 bool game_evenicle2_rance = false;
 bool game_haharanman = false;
 bool game_okusama = false;
+bool game_okusama_en = false;
 bool game_okusama_ntr = false;
+char game_version_text_override[256] = {0};
 bool game_night_remaster = false;
 bool game_oyakorankan = false;
 bool game_toushin3 = false;
 bool game_rance03 = false;
+bool game_rance03_mg = false;
 bool game_dungeons_and_dolls = false;
 bool game_escalayer_reboot = false;
 bool game_galzoo = false;
@@ -939,6 +949,36 @@ static enum ain_text_encoding ain_detect_text_encoding(struct ain *ain, bool *mi
 	return AIN_ENC_UNKNOWN;
 }
 
+static bool ain_messages_look_english(const struct ain *ain)
+{
+	if (!ain || !ain->messages || ain->nr_messages <= 0)
+		return false;
+	unsigned long gbk_score = 0, sjis_score = 0, gbk_low = 0, gbk_invalid = 0;
+	scan_string_array_encoding(ain->messages, ain->nr_messages,
+			&gbk_score, &sjis_score, &gbk_low, &gbk_invalid, NULL);
+	unsigned long ascii_letters = 0;
+	int step = ain->nr_messages > 8192 ? ain->nr_messages / 8192 : 1;
+	for (int i = 0; i < ain->nr_messages; i += step) {
+		if (!ain->messages[i])
+			continue;
+		const unsigned char *s = (const unsigned char *)ain->messages[i]->text;
+		for (size_t j = 0; s[j]; ) {
+			unsigned char c = s[j];
+			if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+				ascii_letters++;
+				j++;
+			} else if (c >= 0x81 && c <= 0xfe && s[j + 1] >= 0x40) {
+				// Skip 2-byte Shift-JIS/GBK pairs so trail bytes in 0x41-0x7A
+				// are never miscounted as English ASCII letters.
+				j += 2;
+			} else {
+				j++;
+			}
+		}
+	}
+	return ascii_letters >= 64 && ascii_letters > (gbk_score + sjis_score) * 8;
+}
+
 static bool config_game_name_has_gbk_marker(const char *name)
 {
 	if (!name)
@@ -997,11 +1037,36 @@ static void apply_rance03_message_layout(struct ain *ain)
 	free(out.buf);
 }
 
+static uint32_t hack_instruction_width(const struct ain *ain, enum opcode op)
+{
+	switch (op) {
+	case NEW:
+		return ain->version >= 11 ? 2u + 2u * 4u : 2u;
+	case CALLHLL:
+		return ain->version >= 11 ? 2u + 3u * 4u : 2u + 2u * 4u;
+	case S_MOD:
+	case OBJSWAP:
+	case DG_STR_TO_METHOD:
+		return ain->version >= 11 ? 2u + 1u * 4u : 2u;
+	default:
+		return 2u + (uint32_t)instructions[op].nr_args * 4u;
+	}
+}
+
+static bool is_rance03_parts_set_pos_func(const struct ain *ain, uint32_t fn_idx)
+{
+	if (!ain || !ain->functions || fn_idx >= (uint32_t)ain->nr_functions)
+		return false;
+	const char *name = ain->functions[fn_idx].name;
+	if (!name)
+		return false;
+	return !strcmp(name, "Parts@setPos") || !strncmp(name, "Parts@setPos#", 13);
+}
+
 static void apply_rance03_card_caption_layout(struct ain *ain)
 {
 	int fno = ain_get_function(ain, "AdvSelectionButton@setPartsPos");
-	int set_pos = ain_get_function(ain, "Parts@setPos");
-	if (fno < 0 || set_pos < 0)
+	if (fno < 0)
 		return;
 	uint32_t end = find_func_end_addr(ain, fno);
 	uint32_t found = 0;
@@ -1010,12 +1075,12 @@ static void apply_rance03_card_caption_layout(struct ain *ain)
 		enum opcode op = LittleEndian_getW(ain->code, address);
 		if (op >= NR_OPCODES)
 			return;
-		int size = instruction_width(op);
-		if (size <= 0 || address + size > end)
+		uint32_t size = hack_instruction_width(ain, op);
+		if (size == 0 || address + size > end)
 			return;
 		if (op == F_PUSH && LittleEndian_getDW(ain->code, address + 2) == old.i
 				&& address + size + 6 <= end && LittleEndian_getW(ain->code, address + size) == CALLMETHOD
-				&& LittleEndian_getDW(ain->code, address + size + 2) == (uint32_t)set_pos) {
+				&& is_rance03_parts_set_pos_func(ain, LittleEndian_getDW(ain->code, address + size + 2))) {
 			if (found)
 				return;
 			found = address + 2;
@@ -1055,8 +1120,8 @@ static void fix_rance03_effect_sound_prefix(struct ain *ain, const char *method,
 		enum opcode op = LittleEndian_getW(ain->code, p);
 		if (op >= NR_OPCODES)
 			return;
-		int size = instruction_width(op);
-		if (size <= 0 || p + size > end)
+		uint32_t size = hack_instruction_width(ain, op);
+		if (size == 0 || p + size > end)
 			return;
 		if (op == PUSH && LittleEndian_getDW(ain->code, p + 2) == (uint32_t)old_skip) {
 			if (count == 2)
@@ -1088,60 +1153,105 @@ static void apply_rance03_effect_sound_paths(struct ain *ain)
 	fix_rance03_effect_sound_prefix(ain, "SceneDungeon@openDungeonEffectFlat", "迷宫", 6, 1);
 }
 
-static void apply_rance03_skill_cooldown_layout(struct ain *ain)
+static bool match_rance03_const_coord(const struct ain *ain, uint32_t addr, uint32_t end,
+		int32_t expected_int, uint32_t *val_off_out, bool *is_float_out, uint32_t *next_out)
 {
-	int fno = ain_get_function(ain, "SkillSelector@setPartsPos");
-	int set_pos = ain_get_function(ain, "Parts@setPos");
-	if (fno < 0 || set_pos < 0 || ain->functions[fno].nr_args)
-		return;
+	if (addr + 6 > end)
+		return false;
+	enum opcode op = LittleEndian_getW(ain->code, addr);
+	if (op == F_PUSH) {
+		union { float f; uint32_t i; } exp = { .f = (float)expected_int };
+		if (LittleEndian_getDW(ain->code, addr + 2) != exp.i)
+			return false;
+		*val_off_out = addr + 2;
+		*is_float_out = true;
+		*next_out = addr + 6;
+		return true;
+	}
+	if (op == PUSH) {
+		if ((int32_t)LittleEndian_getDW(ain->code, addr + 2) != expected_int)
+			return false;
+		*val_off_out = addr + 2;
+		*is_float_out = false;
+		uint32_t next = addr + 6;
+		if (next + 2 <= end && LittleEndian_getW(ain->code, next) == ITOF)
+			next += 2;
+		*next_out = next;
+		return true;
+	}
+	return false;
+}
+
+struct rance03_cooldown_patch_site {
+	uint32_t x_off;
+	uint32_t y_off;
+	bool x_is_float;
+	bool y_is_float;
+};
+
+static bool scan_rance03_skill_cooldown_func(struct ain *ain, int fno,
+		struct rance03_cooldown_patch_site *site_out, int *match_count)
+{
+	if (fno < 0 || fno >= ain->nr_functions)
+		return true;
 	uint32_t begin = ain->functions[fno].address;
 	uint32_t end = find_func_end_addr(ain, fno);
-	uint32_t found = 0;
-	union { float f; uint32_t i; } old_x = { .f = -30.f }, old_y = { .f = 18.f };
 	for (uint32_t p = begin; p + 2 <= end;) {
 		enum opcode op = LittleEndian_getW(ain->code, p);
 		if (op >= NR_OPCODES)
-			return;
-		int size = instruction_width(op);
-		if (size <= 0 || p + size > end)
-			return;
-		if (op == F_PUSH && p >= begin + 8 && p + 18 <= end
-				&& LittleEndian_getW(ain->code, p - 8) == PUSH
-				&& LittleEndian_getDW(ain->code, p - 6) == 8
-				&& LittleEndian_getW(ain->code, p - 2) == REF
-				&& LittleEndian_getDW(ain->code, p + 2) == old_x.i
-				&& LittleEndian_getW(ain->code, p + 6) == F_PUSH
-				&& LittleEndian_getDW(ain->code, p + 8) == old_y.i
-				&& LittleEndian_getW(ain->code, p + 12) == CALLMETHOD
-				&& LittleEndian_getDW(ain->code, p + 14) == (uint32_t)set_pos) {
-			if (found)
-				return;
-			found = p;
+			return false;
+		uint32_t size = hack_instruction_width(ain, op);
+		if (size == 0 || p + size > end)
+			return false;
+		uint32_t x_off = 0, y_off = 0, after_x = 0, after_y = 0;
+		bool x_is_float = false, y_is_float = false;
+		if ((op == F_PUSH || op == PUSH)
+				&& match_rance03_const_coord(ain, p, end, -30, &x_off, &x_is_float, &after_x)
+				&& match_rance03_const_coord(ain, after_x, end, 18, &y_off, &y_is_float, &after_y)
+				&& after_y + 6 <= end
+				&& LittleEndian_getW(ain->code, after_y) == CALLMETHOD
+				&& is_rance03_parts_set_pos_func(ain, LittleEndian_getDW(ain->code, after_y + 2))) {
+			(*match_count)++;
+			if (*match_count > 1)
+				return false;
+			*site_out = (struct rance03_cooldown_patch_site){
+				.x_off = x_off,
+				.y_off = y_off,
+				.x_is_float = x_is_float,
+				.y_is_float = y_is_float,
+			};
 		}
 		p += size;
 	}
-	if (found) {
-		// parts[8] uses origin_mode=2 (top-center, origin_offset.x=-45, y=0) after R03 remapping;
-		// pos=(59, 16) places the 90x90 cooldown overlay at (14, 16), centered on (59, 61).
-		union { float f; uint32_t i; } x = { .f = 59.f }, y = { .f = 16.f };
-		LittleEndian_putDW(ain->code, found + 2, x.i);
-		LittleEndian_putDW(ain->code, found + 8, y.i);
-	}
+	return true;
 }
 
-static uint32_t hack_instruction_width(const struct ain *ain, enum opcode op)
+static void apply_rance03_skill_cooldown_layout(struct ain *ain)
 {
-	switch (op) {
-	case NEW:
-		return ain->version >= 11 ? 2u + 2u * 4u : 2u;
-	case CALLHLL:
-		return ain->version >= 11 ? 2u + 3u * 4u : 2u + 2u * 4u;
-	case S_MOD:
-	case OBJSWAP:
-	case DG_STR_TO_METHOD:
-		return ain->version >= 11 ? 2u + 1u * 4u : 2u;
-	default:
-		return 2u + (uint32_t)instructions[op].nr_args * 4u;
+	struct rance03_cooldown_patch_site site = {0};
+	int match_count = 0;
+	int fno = ain_get_function(ain, "SkillSelector@setPartsPos");
+	if (fno >= 0) {
+		if (!scan_rance03_skill_cooldown_func(ain, fno, &site, &match_count))
+			return;
+	}
+	if (match_count == 0) {
+		for (int i = 0; i < ain->nr_functions; i++) {
+			if (i == fno || !ain->functions[i].name)
+				continue;
+			if (strncmp(ain->functions[i].name, "SkillSelector@", 14) != 0)
+				continue;
+			if (!scan_rance03_skill_cooldown_func(ain, i, &site, &match_count) && match_count > 1)
+				return;
+		}
+	}
+	if (match_count == 1) {
+		// The cooldown prohibited-circle overlay uses origin_mode=2 (top-center,
+		// origin_offset.x=-45, y=0) after R03 remapping; pos=(59, 16) places the
+		// 90x90 overlay at (14, 16), centered on (59, 61) over the card cooldown digit.
+		union { float f; uint32_t i; } x_f = { .f = 59.f }, y_f = { .f = 16.f };
+		LittleEndian_putDW(ain->code, site.x_off, site.x_is_float ? x_f.i : 59u);
+		LittleEndian_putDW(ain->code, site.y_off, site.y_is_float ? y_f.i : 16u);
 	}
 }
 
@@ -1666,6 +1776,293 @@ static void apply_daisengoku_skip_hcg_default_hack(struct ain *ain)
 	NOTICE("Wrapped tagGlobalData@load to migrate untouched Dai Sengoku Rance skip-HCG default");
 }
 
+struct main_ver_slice {
+	int pos;
+	int len;
+};
+
+struct main_ver_pair {
+	int pos_a;
+	int pos_b;
+};
+
+struct main_ver_check {
+	struct main_ver_slice slices[16];
+	int nr_slices;
+	struct main_ver_pair pairs[8];
+	int nr_pairs;
+	const char *expected;
+	int expected_len;
+};
+
+static int single_char_to_int(char c)
+{
+	return (c >= '0' && c <= '9') ? (c - '0') : 0;
+}
+
+static bool version_text_satisfies_check(const char *candidate, const struct main_ver_check *chk)
+{
+	if (!candidate || !chk || chk->nr_slices <= 0 || !chk->expected || chk->expected_len <= 0)
+		return false;
+	size_t clen = strlen(candidate);
+	for (int i = 0; i < chk->nr_pairs; i++) {
+		int pa = chk->pairs[i].pos_a;
+		int pb = chk->pairs[i].pos_b;
+		if (pa < 0 || pb < 0 || (size_t)pa >= clen || (size_t)pb >= clen)
+			return false;
+		if (single_char_to_int(candidate[pa]) != single_char_to_int(candidate[pb]))
+			return false;
+	}
+	int off = 0;
+	for (int i = 0; i < chk->nr_slices; i++) {
+		int pos = chk->slices[i].pos;
+		int len = chk->slices[i].len;
+		if (pos < 0 || len <= 0 || len > chk->expected_len - off)
+			return false;
+		if ((size_t)pos > clen || (size_t)len > clen - (size_t)pos)
+			return false;
+		if (memcmp(candidate + pos, chk->expected + off, (size_t)len) != 0)
+			return false;
+		off += len;
+	}
+	return off == chk->expected_len;
+}
+
+static bool extract_main_version_check(struct ain *ain, struct main_ver_check *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (!ain || !ain->code || ain->code_size < 2)
+		return false;
+	int main_fno = ain->main;
+	if (main_fno < 0 || main_fno >= ain->nr_functions)
+		main_fno = ain_get_function(ain, "main");
+	if (main_fno < 0 || main_fno >= ain->nr_functions)
+		return false;
+	int sys_lib = ain_get_library(ain, "SystemService");
+	int str_lib = ain_get_library(ain, "String");
+	if (sys_lib < 0 || str_lib < 0)
+		return false;
+
+	uint32_t addr = (uint32_t)ain->functions[main_fno].address;
+	uint32_t end = find_func_end_addr(ain, main_fno);
+	if (end > ain->code_size)
+		end = (uint32_t)ain->code_size;
+	if (addr >= end)
+		return false;
+
+	bool saw_get_ver = false;
+	int32_t prev2 = 0, prev1 = 0;
+	int push_run = 0;
+	bool has_last_part = false;
+	int last_part_pos = 0, last_part_len = 0;
+	int digit_pos[2] = { 0, 0 };
+	int nr_digit_pos = 0;
+	bool has_last_spush = false;
+	int32_t last_spush = -1;
+
+	for (int steps = 0; steps < 1024 && addr + 2 <= end; steps++) {
+		uint16_t raw_op = LittleEndian_getW(ain->code, addr);
+		if (raw_op >= NR_OPCODES)
+			break;
+		enum opcode op = (enum opcode)raw_op;
+		uint32_t width = hack_instruction_width(ain, op);
+		if (width < 2 || addr + width > end)
+			break;
+
+		if (op == PUSH && width >= 6) {
+			prev2 = prev1;
+			prev1 = (int32_t)LittleEndian_getDW(ain->code, addr + 2);
+			push_run++;
+			has_last_spush = false;
+			addr += width;
+			continue;
+		}
+
+		if (op == CALLHLL && width >= 10) {
+			int32_t lib = (int32_t)LittleEndian_getDW(ain->code, addr + 2);
+			int32_t fn = (int32_t)LittleEndian_getDW(ain->code, addr + 6);
+			const char *fn_name = (lib >= 0 && lib < ain->nr_libraries
+					&& fn >= 0 && fn < ain->libraries[lib].nr_functions)
+				? ain->libraries[lib].functions[fn].name : NULL;
+			if (lib == sys_lib && fn_name && !strcmp(fn_name, "GetGameVersionByText")) {
+				saw_get_ver = true;
+				out->nr_slices = 0;
+				out->nr_pairs = 0;
+				nr_digit_pos = 0;
+				has_last_part = false;
+			} else if (saw_get_ver && lib == str_lib && fn_name && !strcmp(fn_name, "GetPart") && push_run >= 2) {
+				last_part_pos = prev2;
+				last_part_len = prev1;
+				has_last_part = true;
+				if (out->nr_slices < 16) {
+					out->slices[out->nr_slices].pos = prev2;
+					out->slices[out->nr_slices].len = prev1;
+					out->nr_slices++;
+				}
+			} else if (saw_get_ver && lib == str_lib && fn_name
+					&& (!strcmp(fn_name, "ToInt") || !strcmp(fn_name, "Int")) && has_last_part) {
+				if (out->nr_slices > 0
+						&& out->slices[out->nr_slices - 1].pos == last_part_pos
+						&& out->slices[out->nr_slices - 1].len == last_part_len) {
+					out->nr_slices--;
+				}
+				if (last_part_len == 1 && nr_digit_pos < 2)
+					digit_pos[nr_digit_pos++] = last_part_pos;
+				has_last_part = false;
+			}
+		} else if (saw_get_ver && (op == NOTE || op == EQUALE)) {
+			if (nr_digit_pos == 2 && out->nr_pairs < 8) {
+				out->pairs[out->nr_pairs].pos_a = digit_pos[0];
+				out->pairs[out->nr_pairs].pos_b = digit_pos[1];
+				out->nr_pairs++;
+			}
+			nr_digit_pos = 0;
+			out->nr_slices = 0;
+			has_last_part = false;
+		} else if (saw_get_ver && op == S_PUSH && width >= 6) {
+			last_spush = (int32_t)LittleEndian_getDW(ain->code, addr + 2);
+			has_last_spush = true;
+			push_run = 0;
+			addr += width;
+			continue;
+		} else if (saw_get_ver && (op == S_NOTE || op == S_EQUALE) && has_last_spush && out->nr_slices > 0) {
+			if (last_spush >= 0 && last_spush < ain->nr_strings && ain->strings[last_spush]) {
+				struct string *exp = ain->strings[last_spush];
+				int total = 0;
+				bool valid = exp->size > 0;
+				for (int i = 0; i < out->nr_slices; i++) {
+					if (out->slices[i].pos < 0 || out->slices[i].len <= 0 || out->slices[i].len > 255) {
+						valid = false;
+						break;
+					}
+					total += out->slices[i].len;
+				}
+				if (valid && total == exp->size) {
+					out->expected = exp->text;
+					out->expected_len = exp->size;
+					return true;
+				}
+			}
+			out->nr_slices = 0;
+			has_last_part = false;
+		} else if (op == CALLFUNC) {
+			if (saw_get_ver) {
+				out->nr_slices = 0;
+				nr_digit_pos = 0;
+				has_last_part = false;
+			}
+		} else if (op == ENDFUNC) {
+			break;
+		}
+
+		push_run = 0;
+		has_last_spush = false;
+		addr += width;
+	}
+	return false;
+}
+
+static const char *known_hardcoded_game_version_text(void)
+{
+	if (game_rance10)
+		return "lasdf62uihf29fosif83oisdhf15j2l87asdf";
+	if (game_dohnadohna)
+		return "sd40006sd00000008f6300004";
+	if (game_evenicle2_rance)
+		return "7f4ssdth7855sbk65asde4fdsrfg4rvn4aq";
+	if (game_evenicle2)
+		return "8938gohds983ogh1223fg086qirkcvn36";
+	if (game_haharanman)
+		return "bmjr78365hd5ghd2337fh2jf";
+	if (game_okusama_en)
+		return "fea00b54000004io0";
+	if (game_okusama)
+		return "0000004fn0000d6e000097tn9000";
+	if (game_night_remaster)
+		return "00000045q0000sdb0500dsfq5";
+	if (game_ixseal)
+		return "a8k345es394fx4mg3q2p8ts68nk5zwr7";
+	if (game_tsumamigui3)
+		return "786u87]:78[]87d68sd86sadcfgsdfh87ni";
+	if (game_tsumamigui3_jun)
+		return "2[0-as:;lclat;o34;asdf,zxcv@-123";
+	if (game_tsumamigui3_ntr)
+		return "kljasd890f734kjhasd98jklhasd86f";
+	return NULL;
+}
+
+static void detect_main_game_version_text(struct ain *ain)
+{
+	game_version_text_override[0] = '\0';
+	struct main_ver_check chk;
+	if (!extract_main_version_check(ain, &chk))
+		return;
+
+	const char *known = known_hardcoded_game_version_text();
+	if (known && version_text_satisfies_check(known, &chk))
+		return;
+
+	int total_len = 0;
+	for (int i = 0; i < chk.nr_slices; i++) {
+		if (chk.slices[i].pos < 0 || chk.slices[i].len <= 0
+				|| chk.slices[i].pos >= (int)sizeof(game_version_text_override)
+				|| chk.slices[i].len >= (int)sizeof(game_version_text_override))
+			return;
+		int slice_end = chk.slices[i].pos + chk.slices[i].len;
+		if (slice_end > total_len)
+			total_len = slice_end;
+	}
+	for (int i = 0; i < chk.nr_pairs; i++) {
+		if (chk.pairs[i].pos_a < 0 || chk.pairs[i].pos_b < 0
+				|| chk.pairs[i].pos_a >= (int)sizeof(game_version_text_override) - 1
+				|| chk.pairs[i].pos_b >= (int)sizeof(game_version_text_override) - 1)
+			return;
+		int max_p = chk.pairs[i].pos_a > chk.pairs[i].pos_b ? chk.pairs[i].pos_a : chk.pairs[i].pos_b;
+		if (max_p + 1 > total_len)
+			total_len = max_p + 1;
+	}
+	if (total_len <= 0 || (size_t)total_len >= sizeof(game_version_text_override))
+		return;
+
+	char buf[sizeof(game_version_text_override)];
+	bool fixed[sizeof(game_version_text_override)] = { false };
+	memset(buf, '0', (size_t)total_len);
+	buf[total_len] = '\0';
+
+	int off = 0;
+	for (int i = 0; i < chk.nr_slices; i++) {
+		for (int k = 0; k < chk.slices[i].len; k++) {
+			int idx = chk.slices[i].pos + k;
+			char ch = chk.expected[off + k];
+			if (ch == '\0')
+				return;
+			if (fixed[idx] && buf[idx] != ch)
+				return;
+			buf[idx] = ch;
+			fixed[idx] = true;
+		}
+		off += chk.slices[i].len;
+	}
+
+	for (int iter = 0; iter < chk.nr_pairs; iter++) {
+		for (int i = 0; i < chk.nr_pairs; i++) {
+			int pa = chk.pairs[i].pos_a;
+			int pb = chk.pairs[i].pos_b;
+			if (fixed[pa] && !fixed[pb]) {
+				buf[pb] = buf[pa];
+				fixed[pb] = true;
+			} else if (fixed[pb] && !fixed[pa]) {
+				buf[pa] = buf[pb];
+				fixed[pa] = true;
+			}
+		}
+	}
+
+	if (!version_text_satisfies_check(buf, &chk))
+		return;
+	memcpy(game_version_text_override, buf, (size_t)total_len + 1);
+}
+
 void apply_game_specific_hacks(struct ain *ain)
 {
 	game_daibanchou = false;
@@ -1685,19 +2082,24 @@ void apply_game_specific_hacks(struct ain *ain)
 	game_rance10 = false;
 	game_dohnadohna = false;
 	game_evenicle = false;
+	game_evenicle_mg = false;
 	game_evenicle_rance = false;
 	game_evenicle_rance_cn = false;
+	game_has_mixed_gbk_sjis_text = false;
 	game_evenicle_gaiden = false;
 	game_bladebriders = false;
 	game_evenicle2 = false;
 	game_evenicle2_rance = false;
 	game_haharanman = false;
 	game_okusama = false;
+	game_okusama_en = false;
 	game_okusama_ntr = false;
+	game_version_text_override[0] = '\0';
 	game_night_remaster = false;
 	game_oyakorankan = false;
 	game_toushin3 = false;
 	game_rance03 = false;
+	game_rance03_mg = false;
 	game_dungeons_and_dolls = false;
 	game_escalayer_reboot = false;
 	game_galzoo = false;
@@ -1738,6 +2140,7 @@ void apply_game_specific_hacks(struct ain *ain)
 		&& !game_evenicle_gaiden
 		&& ain_get_struct(ain, "CBigMap") >= 0
 		&& ain_get_function(ain, "CMapPlayer@RunPathFindMove") >= 0;
+	game_evenicle_mg = ain_get_library(ain, "ReplaceText") >= 0;
 	game_evenicle2 = ain->version == 14
 		&& ain_get_function(ain, "C_MedicaMenu@0") >= 0;
 	game_evenicle2_rance = game_evenicle2
@@ -1750,8 +2153,11 @@ void apply_game_specific_hacks(struct ain *ain)
 	game_okusama = ain->version == 14
 		&& ain_get_function(ain, "AdvGauge@UpdatePregnancy") >= 0
 		&& (ain_has_gbk_string(ain, "4fnd6e97tn9")
+			|| ain_has_gbk_string(ain, "b544iofea")
 			|| (ain_get_struct(ain, "CharaStatusList") >= 0
 				&& ain_get_global(ain, "g_resources") >= 0));
+	game_okusama_en = game_okusama
+		&& ain_has_gbk_string(ain, "b544iofea");
 	game_okusama_ntr = game_okusama && (
 		ain_get_function(ain, "\xa3\xc5\xa3\xd6\xa3\xaf\xa3\xce\xa3\xd4\xa3\xd2\xa3\xaf\xcd\xd1\xb4\xa6\xa3\xaf\xa3\xb1") >= 0
 		|| ain_get_function(ain, "\x82\x64\x82\x75\x81\x5e\x82\x6d\x82\x73\x82\x71\x81\x5e\x92\x45\x8f\x88\x81\x5e\x82\x50") >= 0
@@ -1777,10 +2183,12 @@ void apply_game_specific_hacks(struct ain *ain)
 			|| ain_get_global(ain, "\xca\xc0\xc9\xab\xb0\xa9") >= 0)
 		&& (ain_get_global(ain, "\xb6\xd9\xcf") >= 0
 			|| ain_get_global(ain, "\xa5\xab\xa5\xeb\xa5\xde") >= 0);
-	game_rance03 = ain->version == 6
+	game_rance03 = ain->version >= 6 && ain->version <= 11
 		&& ain_get_struct(ain, "CMessageTextView") >= 0
 		&& ain_get_global(ain, "g_playerCommonParam") >= 0
-		&& ain_get_function(ain, "SceneCamp@onClickSaveLion") >= 0;
+		&& (ain_get_function(ain, "SceneCamp@onClickSaveLion") >= 0
+			|| (ain_get_function(ain, "SceneDungeon@run") >= 0
+				&& ain_get_function(ain, "FullScreenFlat@init") >= 0));
 	game_escalayer_reboot = ain->version == 6
 		&& ain_get_function(ain, "C_BATTLE_PLAYER_RESULT_COMMAND@SetEscalayerPunch") >= 0;
 	game_ixseal = ain->version == 11
@@ -1941,6 +2349,7 @@ void apply_game_specific_hacks(struct ain *ain)
 	if (game_evenicle2)
 		fix_evenicle_reverse_erase_loop(ain, "CReservePolyMotion@EraseUnnecessaryInList");
 	if (game_rance03) {
+		game_rance03_mg = !sys4_text_is_gbk && ain_messages_look_english(ain);
 		apply_rance03_message_layout(ain);
 		apply_rance03_card_caption_layout(ain);
 		apply_rance03_effect_sound_paths(ain);
@@ -2061,6 +2470,8 @@ void apply_game_specific_hacks(struct ain *ain)
 		apply_daisengoku_system_menu_hack(ain);
 		apply_daisengoku_skip_hcg_default_hack(ain);
 	}
+
+	detect_main_game_version_text(ain);
 
 	// Confirm3 DVD authentication in Shaman's Sanctuary computes expected protect-file
 	// bytes using real Math.SetSeed/Math.Rand rather than stubbed Confirm3.GetRandom,

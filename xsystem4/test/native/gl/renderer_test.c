@@ -27,6 +27,8 @@ extern void test_height_detector_gles3(void);
 extern void test_skinned_shader_normals_and_unweighted(void);
 extern void test_reign_disabled_vertex_color_and_billboard_gles3(void);
 extern void test_skinned_identity_bone_texture_reset(void (*)(void));
+extern void test_particle_batching_gles3(void (*)(void));
+extern void test_3d_frustum_culling_gles3(void);
 extern void *test_re_renderer_create_with_billboard(int);
 extern GLuint test_re_renderer_get_billboard_tex(void *, int);
 extern void test_re_renderer_assert_valid(void *, int);
@@ -205,8 +207,11 @@ void modifier_on_frame(void) {}
 static bool expect_resumed_frame;
 static int resumed_frames;
 static unsigned char expected_resumed_rgba[4]={37,91,173,255};
+static unsigned char *upscale_capture;
 void __real_SDL_GL_SwapWindow(SDL_Window *window);
 void __wrap_SDL_GL_SwapWindow(SDL_Window *window) {
+    if (upscale_capture)
+        glReadPixels(0, 0, 128, 128, GL_RGBA, GL_UNSIGNED_BYTE, upscale_capture);
     if (expect_resumed_frame) {
         unsigned char pixels[128*128*4];
         glReadPixels(0,0,128,128,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
@@ -218,6 +223,100 @@ void __wrap_SDL_GL_SwapWindow(SDL_Window *window) {
         expect_resumed_frame=false;
     }
     __real_SDL_GL_SwapWindow(window);
+}
+static void upscaling_test(void) {
+    unsigned char pixels[8 * 8 * 4];
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+            unsigned char *pixel = pixels + (y * 8 + x) * 4;
+            pixel[0] = x > y ? 212 : 53;
+            pixel[1] = 20 + 25 * y;
+            pixel[2] = 60 + 12 * x;
+            pixel[3] = 255;
+        }
+    }
+    Texture source = {0};
+    gfx_init_texture_with_pixels(&source, 8, 8, pixels);
+    gfx_set_view(&source);
+    gfx_initialized = true;
+
+    const char *modes[] = {
+        "default", "nearest", "sharp_bilinear", "xbrz",
+        "catmull_rom", "lanczos", "cas", "fsr", "anime4k"
+    };
+    unsigned char captures[9][128 * 128 * 4];
+    for (int mode = 0; mode < 9; mode++) {
+        release_upscaler();
+        assert(SDL_setenv("ALICEHUB_UPSCALER", modes[mode], 1) == 0);
+        assert(SDL_setenv("ALICEHUB_UPSCALER_STRENGTH", "", 1) == 0);
+        assert(SDL_setenv("ALICEHUB_UPSCALER_DEBLUR", "", 1) == 0);
+        assert(SDL_setenv("ALICEHUB_UPSCALER_EDGE_THRESHOLD", "", 1) == 0);
+        assert(SDL_setenv("ALICEHUB_UPSCALER_SOFTNESS", "", 1) == 0);
+        assert(SDL_setenv("ALICEHUB_UPSCALER_ANTI_RING", "", 1) == 0);
+        assert(SDL_setenv("ALICEHUB_UPSCALER_VIBRANCE", "", 1) == 0);
+        assert(SDL_setenv("ALICEHUB_UPSCALER_GAMMA", "", 1) == 0);
+        assert(SDL_setenv("ALICEHUB_UPSCALER_MIN_SCALE", "", 1) == 0);
+        init_upscaler();
+        assert((upscaler.output.program != 0) == (mode != 0));
+        upscale_capture = captures[mode];
+        int draws_before = draws;
+        gfx_swap();
+        assert(draws - draws_before == (mode == 8 ? 3 : 1));
+        for (int previous = 0; previous < mode; previous++)
+            assert(memcmp(captures[mode], captures[previous], sizeof(captures[mode])) != 0);
+        no_error();
+    }
+    upscale_capture = NULL;
+    // Nearest preserves each texel and the presenter's orientation.
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+            int out = ((127 - (y * 16 + 8)) * 128 + x * 16 + 8) * 4;
+            check_pixels(captures[1] + out, pixels + (y * 8 + x) * 4, 4, 0);
+        }
+    }
+
+    GLuint target = upscaler.framebuffers[0];
+    gfx_swap();
+    assert(upscaler.framebuffers[0] == target);
+
+    // The scene can be restored on a replacement context. The intermediate
+    // textures are disposable, but must produce the same result after rebuild.
+    SDL_GLContext old = sdl.gl.context;
+    gfx_prepare_context_backup();
+    assert(SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0) == 0);
+    SDL_GLContext replacement = SDL_GL_CreateContext(sdl.window);
+    assert(replacement && old != replacement);
+    upscale_capture = captures[0];
+    gfx_restore_window();
+    assert(sdl.gl.context == replacement && glIsFramebuffer(upscaler.framebuffers[0]));
+    check_pixels(captures[0], captures[8], sizeof(captures[0]), 1);
+    SDL_GL_DeleteContext(old);
+
+    // A 2:1 game inside a square viewport has unfiltered black bars.
+    gfx_reset_view();
+    gfx_set_window_logical_size(64, 32);
+    glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    gfx_swap();
+    assert(upscaler.width == 64 && upscaler.height == 32);
+    assert(sdl.viewport.y == 32 && sdl.viewport.h == 64);
+    const unsigned char black[] = {0, 0, 0, 255}, scene[] = {64, 128, 191, 255};
+    for (int y = 0; y < 128; y++)
+        check_pixels(captures[0] + (128 * y + 64) * 4, y < 32 || y >= 96 ? black : scene, 4, 1);
+
+    upscale_capture = NULL;
+    target = upscaler.framebuffers[0];
+    gfx_set_window_logical_size(128, 128);
+    int draws_before = draws;
+    gfx_swap();
+    assert(draws - draws_before == 1); // Anime4K is bypassed at native size.
+    release_upscaler();
+    assert(!glIsFramebuffer(target));
+    assert(SDL_setenv("ALICEHUB_UPSCALER", "default", 1) == 0);
+    gfx_delete_texture(&source);
+    gfx_initialized = false;
+    no_error();
+    puts("PASS: four upscalers, Anime4K context recovery, letterbox resize and native-size bypass");
 }
 static void resume_surface_tests(void) {
     // Keep the production context and its scene texture, but replace the real
@@ -463,6 +562,16 @@ static void skinned_identity_bone_reset_test(void) {
     no_error();
     puts("PASS: identity RGBA32F bone texture upload and context reset retain valid non-zero skinned output");
 }
+static void particle_batching_gles3_test(void) {
+    test_particle_batching_gles3(trigger_unshared_context_reset);
+    no_error();
+    puts("PASS: GLES3 3D particle batching (100 .3de -> 1 draw + HDR, mixed .pae order, 5000-quad ring wrap, context reset)");
+}
+static void frustum_culling_gles3_test(void) {
+    test_3d_frustum_culling_gles3();
+    no_error();
+    puts("PASS: GLES3 3D frustum culling (static/neg-scale/multi-mesh/skinned+reentry/shadow/outline/degenerate/particles/billboard)");
+}
 static void blur_tests(void) {
     enum { W=15,H=11,N=W*H*4 };
     unsigned char input[N], expected[N], next[N];
@@ -600,6 +709,176 @@ static void gray_v14_and_fill_shader_tests(void) {
     }
     puts("PASS: GLES gray filter, v14 color reverse, and fill_amap shaders (0 feedback loops)");
 }
+
+static void self_copy_feedback_loop_tests(void) {
+    int fb_before = feedbacks;
+    // 1. Exact Rance 6 CSpriteMenu@SetShow pattern: tile middle strip onto same texture
+    //    using gfx_copy (RGB) + gfx_copy_amap (alpha) with src == dst.
+    {
+        enum { W = 64, H = 80, N = W * H * 4 };
+        unsigned char init[N], expected[N];
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                int i = (y * W + x) * 4;
+                if (y >= 8 && y < 24) {
+                    // Populated first middle strip (gold border on left/right, translucent green inside)
+                    bool border = (x < 6 || x >= W - 6);
+                    init[i + 0] = border ? 220 : (unsigned char)(10 + (x & 31));
+                    init[i + 1] = border ? 185 : (unsigned char)(140 + ((y - 8) * 5));
+                    init[i + 2] = border ? 60  : (unsigned char)(40 + ((x + y) & 31));
+                    init[i + 3] = border ? 255 : 180;
+                } else if (y < 8 || y >= 72) {
+                    // Top & bottom ornate borders
+                    init[i + 0] = 200; init[i + 1] = 170; init[i + 2] = 50; init[i + 3] = 255;
+                } else {
+                    // Uninitialized middle rows (black, alpha 127)
+                    init[i + 0] = 0; init[i + 1] = 0; init[i + 2] = 0; init[i + 3] = 127;
+                }
+            }
+        }
+        memcpy(expected, init, N);
+        for (int s = 1; s <= 3; s++) {
+            int dy = 8 + s * 16;
+            for (int row = 0; row < 16; row++) {
+                memcpy(expected + (dy + row) * W * 4, init + (8 + row) * W * 4, W * 4);
+            }
+        }
+
+        Texture sp = {0};
+        gfx_init_texture_with_pixels(&sp, W, H, init);
+        for (int s = 1; s <= 3; s++) {
+            int dy = 8 + s * 16;
+            gfx_copy(&sp, 0, dy, &sp, 0, 8, W, 16);
+            gfx_copy_amap(&sp, 0, dy, &sp, 0, 8, W, 16);
+        }
+        unsigned char *got = gfx_get_pixels(&sp);
+        check_pixels(got, expected, N, 0);
+        free(got);
+        gfx_delete_texture(&sp);
+        no_error();
+    }
+
+    // 2. Overlapping self-copy scroll + gfx_blend (preserves glBlendColor) + reverse LR + rot_zoom_amap + quad
+    {
+        enum { W = 32, H = 32, N = W * H * 4 };
+        unsigned char init[N], expected[N];
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                int i = (y * W + x) * 4;
+                init[i + 0] = (unsigned char)(x * 7 + 10);
+                init[i + 1] = (unsigned char)(y * 7 + 12);
+                init[i + 2] = (unsigned char)((x + y) * 3 + 20);
+                init[i + 3] = (unsigned char)(64 + ((x * 3 + y * 5) & 127));
+            }
+        }
+        // 2a. Overlapping downward shift by 4 rows (must read pre-shift pixels)
+        Texture t = {0};
+        gfx_init_texture_with_pixels(&t, W, H, init);
+        memcpy(expected, init, N);
+        memmove(expected + 4 * W * 4, init, (H - 4) * W * 4);
+        gfx_copy_with_alpha_map(&t, 0, 4, &t, 0, 0, W, H - 4);
+        unsigned char *got = gfx_get_pixels(&t);
+        check_pixels(got, expected, N, 0);
+        free(got);
+
+        // 2b. gfx_blend self-copy preserves caller glBlendColor / GL_CONSTANT_ALPHA
+        gfx_delete_texture(&t);
+        gfx_init_texture_with_pixels(&t, W, H, init);
+        memcpy(expected, init, N);
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                int di = (y * W + x) * 4;
+                int si = (y * W + (x + 16)) * 4;
+                for (int c = 0; c < 3; c++) {
+                    double v = init[si + c] * (128.0 / 255.0) + init[di + c] * (1.0 - 128.0 / 255.0);
+                    expected[di + c] = (unsigned char)round(v);
+                }
+            }
+        }
+        gfx_blend(&t, 0, 0, &t, 16, 0, 16, 16, 128);
+        got = gfx_get_pixels(&t);
+        check_pixels(got, expected, N, 2);
+        free(got);
+
+        // 2c. In-place horizontal mirror (gfx_copy_reverse_LR)
+        gfx_delete_texture(&t);
+        gfx_init_texture_with_pixels(&t, W, H, init);
+        memcpy(expected, init, N);
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                int di = (y * W + x) * 4;
+                int si = (y * W + (W - 1 - x)) * 4;
+                expected[di + 0] = init[si + 0];
+                expected[di + 1] = init[si + 1];
+                expected[di + 2] = init[si + 2];
+                // RGB-only reverse preserves dst alpha
+            }
+        }
+        gfx_copy_reverse_LR(&t, 0, 0, &t, 0, 0, W, H);
+        got = gfx_get_pixels(&t);
+        check_pixels(got, expected, N, 0);
+        free(got);
+
+        // 2d. gfx_copy_rot_zoom_amap with dst == src preserves source alpha before clearing dst
+        gfx_delete_texture(&t);
+        gfx_init_texture_with_pixels(&t, W, H, init);
+        gfx_copy_rot_zoom_amap(&t, &t, 0, 0, W, H, 0.0f, 1.0f);
+        got = gfx_get_pixels(&t);
+        // Center pixel must keep its original non-zero alpha (not wiped to 0 by pre-clear)
+        assert(abs((int)got[(16 * W + 16) * 4 + 3] - (int)init[(16 * W + 16) * 4 + 3]) <= 1);
+        free(got);
+
+        // 2e. Self-copy quadrilateral draw with 0 feedback loops
+        struct gfx_vertex verts[4] = {
+            { 0, 0, 0, 0 }, { W, 0, W, 0 }, { W, H, W, H }, { 0, H, 0, H }
+        };
+        gfx_draw_quadrilateral(&t, &t, verts);
+        gfx_delete_texture(&t);
+        no_error();
+    }
+
+    // 3. Self-copy while draw_clip_active excludes source region AND draw target is pinned
+    {
+        enum { W = 32, H = 32, N = W * H * 4 };
+        unsigned char init[N], expected[N];
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                int i = (y * W + x) * 4;
+                if (y < 16) {
+                    init[i + 0] = (unsigned char)(50 + x * 4);
+                    init[i + 1] = (unsigned char)(100 + y * 6);
+                    init[i + 2] = 210;
+                    init[i + 3] = 230;
+                } else {
+                    init[i + 0] = 5; init[i + 1] = 6; init[i + 2] = 7; init[i + 3] = 8;
+                }
+            }
+        }
+        memcpy(expected, init, N);
+        // Clip only allows destination x in [8, 24), y in [16, 32)
+        for (int y = 16; y < 32; y++) {
+            for (int x = 8; x < 24; x++) {
+                memcpy(expected + (y * W + x) * 4, init + ((y - 16) * W + x) * 4, 4);
+            }
+        }
+        Texture t = {0};
+        gfx_init_texture_with_pixels(&t, W, H, init);
+        gfx_begin_draw_target(&t);
+        Rectangle clip = { .x = 8, .y = 16, .w = 16, .h = 16 };
+        gfx_set_draw_clip(&clip);
+        gfx_copy_with_alpha_map(&t, 0, 16, &t, 0, 0, W, 16);
+        gfx_set_draw_clip(NULL);
+        gfx_end_draw_target();
+        unsigned char *got = gfx_get_pixels(&t);
+        check_pixels(got, expected, N, 0);
+        free(got);
+        gfx_delete_texture(&t);
+        no_error();
+    }
+
+    assert(feedbacks == fb_before);
+    puts("PASS: GLES self-copy (Rance 6 menu tiling, overlap, blend, reverse, rot_zoom, quad, clipped/pinned) with 0 feedback loops");
+}
 static void sprite_tests(bool activity, bool v2) {
     enum { W=32,H=24,N=W*H*4,S=128 };
     unsigned char input[N];
@@ -618,8 +897,10 @@ static void sprite_tests(bool activity, bool v2) {
     gfx_init_texture_with_pixels(&c.texture,W,H,input);
     // Use an RGBA offscreen target so clear/output has exact known channels.
     Texture target={0}; gfx_init_texture_blank(&target,S,S);
+    const struct parts initial = p;
     for(int mags=0;mags<(activity?4:1);mags++)for(int flags=0;flags<4;flags++) {
         if (activity) {
+            p = initial; // Each activity loads a fresh part. HLL setters reuse the live part.
             test_activity_scale(&p, flags&1, flags&2, mags&1?-1:1, mags&2?-1:1);
             assert(p.reverse_lr == !!(flags&1) && p.reverse_tb == !!(flags&2));
             assert(p.local.scale.x == (((!v2 && (flags&1)) ^ !!(mags&1)) ? -1 : 1));
@@ -672,44 +953,46 @@ static void parts_color_order_test(void) {
     c.w = 4; c.h = 4;
     gfx_init_texture_with_pixels(&c.texture, 4, 4, white);
     Texture target = {0};
-    gfx_init_texture_blank(&target, 16, 16);
+    // The Parts projection uses the configured game size.
+    const int w = config.view_width, h = config.view_height;
+    gfx_init_texture_blank(&target, w, h);
 
     /* Case 1: Dohna Dohna EXP gauge solid recolor: mul=(0,0,0), add=(71,141,235) -> (71,141,235) */
     p.global.multiply_color = (SDL_Color){0, 0, 0, 255};
-    p.global.add_color = (SDL_Color){71, 141, 235, 0};
+    p.local.add_color = (SDL_Color){71, 141, 235, 0};
     p.sub_color_mode = false;
-    GLuint fb = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, &target, 0, 0, 16, 16);
+    GLuint fb = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, &target, 0, 0, w, h);
     glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
     test_render_cg(&p, &c);
     gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fb);
     unsigned char *got = gfx_get_pixels(&target);
     const unsigned char exp1[4] = {71, 141, 235, 255};
-    check_pixels(got + (9 * 16 + 9) * 4, exp1, 4, 1);
+    check_pixels(got + (9 * w + 9) * 4, exp1, 4, 1);
     free(got);
 
     /* Case 2: Dohna Dohna unreached raid route: white * (100,40,60) + (130,130,130) -> (230,170,190) */
     p.global.multiply_color = (SDL_Color){100, 40, 60, 255};
-    p.global.add_color = (SDL_Color){130, 130, 130, 0};
-    fb = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, &target, 0, 0, 16, 16);
+    p.local.add_color = (SDL_Color){130, 130, 130, 0};
+    fb = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, &target, 0, 0, w, h);
     glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
     test_render_cg(&p, &c);
     gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fb);
     got = gfx_get_pixels(&target);
     const unsigned char exp2[4] = {230, 170, 190, 255};
-    check_pixels(got + (9 * 16 + 9) * 4, exp2, 4, 1);
+    check_pixels(got + (9 * w + 9) * 4, exp2, 4, 1);
     free(got);
 
     /* Case 3: Subtractive tint: white * (255,0,186) - (0,0,128) -> (255,0,58) */
     p.global.multiply_color = (SDL_Color){255, 0, 186, 255};
-    p.global.add_color = (SDL_Color){0, 0, 128, 0};
+    p.local.add_color = (SDL_Color){0, 0, 128, 0};
     p.sub_color_mode = true;
-    fb = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, &target, 0, 0, 16, 16);
+    fb = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, &target, 0, 0, w, h);
     glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
     test_render_cg(&p, &c);
     gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fb);
     got = gfx_get_pixels(&target);
     const unsigned char exp3[4] = {255, 0, 58, 255};
-    check_pixels(got + (9 * 16 + 9) * 4, exp3, 4, 1);
+    check_pixels(got + (9 * w + 9) * 4, exp3, 4, 1);
     free(got);
 
     gfx_delete_texture(&target);
@@ -806,14 +1089,18 @@ int main(void) {
     printf("GL_VERSION=%s\nGL_RENDERER=%s\n",glGetString(GL_VERSION),glGetString(GL_RENDERER));
     gles_diagnostic_test();
     sdl.format=SDL_AllocFormat(SDL_PIXELFORMAT_RGBA32); sdl.w=sdl.h=128;
-    gl_initialize(); main_surface_init(128,128); gfx_draw_init(); parts_render_init(); no_error();
+    gl_initialize(); main_surface_init(128,128); no_error();
+    upscaling_test();
+    gfx_draw_init(); parts_render_init(); no_error();
     job_attribute_test();
     parts_color_order_test();
-    flat_emitter_origin_tests(); shader3d_tests(); height_detector_gles3_test(); skinned_shader_gles3_test(); disabled_vertex_color_gles3_test(); blur_tests(); straight_alpha_cut_test(); gray_v14_and_fill_shader_tests(); sprite_tests(false,true);
+    flat_emitter_origin_tests(); shader3d_tests(); height_detector_gles3_test(); skinned_shader_gles3_test(); disabled_vertex_color_gles3_test(); blur_tests(); straight_alpha_cut_test(); gray_v14_and_fill_shader_tests(); self_copy_feedback_loop_tests(); sprite_tests(false,true);
     sprite_tests(true,false); sprite_tests(true,true);
     resume_surface_tests(); replacement_context_negative_control();
     replacement_context_recovery_with_backup(); replacement_context_deferred_until_surface_ready(); replacement_context_recovery_without_backup();
     skinned_identity_bone_reset_test();
+    particle_batching_gles3_test();
+    frustum_culling_gles3_test();
     blur_tests(); sprite_tests(false,true); no_error();
     puts("PASS: 2D copy shaders and Parts CG shader render cleanly on recovered replacement context");
     printf("PASS: %d actual GL draws; %d feedback loops\n",draws,feedbacks);

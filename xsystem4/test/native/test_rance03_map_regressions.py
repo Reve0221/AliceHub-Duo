@@ -138,6 +138,7 @@ struct parts_widget {
 
 struct parts {
 	struct parts *parent;
+	struct { struct parts *tqh_first; } children;
 	int state;
 	struct parts_state states[PARTS_NR_STATES];
 	struct parts_params local;
@@ -165,8 +166,10 @@ static int dirty_calls = 0;
 static int warning_calls = 0;
 
 static bool parts_flat_is_origin_centered(const struct parts_flat *f) { (void)f; return false; }
+static struct parts_state *parts_display_state(struct parts *p) { return &p->states[p->state]; }
 
 #define WARNING(...) do { warning_calls++; } while (0)
+#define TAILQ_FIRST(head) ((head)->tqh_first)
 
 static bool SDL_PointInRect(const Point *p, const Rectangle *r) {
 	return p->x >= r->x && p->x < r->x + r->w && p->y >= r->y && p->y < r->y + r->h;
@@ -222,6 +225,9 @@ static void glm_rotate_y(mat4 m, float a, mat4 out) { mat4_rot(m, a, out, 2, 0);
 
 static struct parts *parts_try_get(int no) { (void)no; return NULL; }
 static void parts_dirty(struct parts *p) { (void)p; dirty_calls++; }
+static bool parts_subtree_has_text(struct parts *p) { (void)p; return false; }
+static void parts_text_layout_dirty(void) {}
+static void parts_mark_transform_dirty(struct parts *p) { (void)p; }
 static void parts_widget_get_size(struct parts *p, int *w, int *h) { (void)p; *w = *h = 0; }
 static void parts_scrollbar_hitbox(struct parts *p, int s, Rectangle *r) { (void)p; (void)s; (void)r; }
 static bool parts_flat_hittest(struct parts_flat *f, float x, float y) { (void)f; (void)x; (void)y; return false; }

@@ -20,9 +20,15 @@
 */
 /* $Id: gfx_draw.c,v 1.13 2003/01/25 01:34:50 chikama Exp $ */
 
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE) && !defined(_DEFAULT_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "config.h"
 
 #include <assert.h>
+#include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,11 +49,202 @@
 #include "nact.h"
 #include "modal.h"
 #include "debugger.h"
+#include "xsystem35_main.h"
+#ifdef ALICEHUB_VITA
+#include "event.h"
+#endif
+#ifdef ALICEHUB_SDL_UPSCALER
+#include "../../cmake/sdl_upscaler.h"
+static SdlUpscaler upscaler;
+static bool upscaler_reload_requested;
+static bool native_texture_dirty;
+static SDL_Rect native_dirty_rect;
+static unsigned char upscaler_cfg_lock;
+static bool upscaler_cfg_pending;
+static bool upscaler_cfg_clear_override;
+static struct xsystem35_upscaler_config upscaler_cfg_staged;
+static bool upscaler_cfg_override_active;
+static struct xsystem35_upscaler_config upscaler_cfg_active;
+
+/* Matches enum order in cmake/sdl_upscaler.c without mutating process environ. */
+enum {
+	GFX_UPSCALE_OFF = 0,
+	GFX_UPSCALE_ANIME4K = 1,
+	GFX_UPSCALE_FSR = 2,
+	GFX_UPSCALE_CAS = 3,
+	GFX_UPSCALE_LANCZOS = 4,
+	GFX_UPSCALE_CATMULL_ROM = 5,
+	GFX_UPSCALE_XBRZ = 6,
+	GFX_UPSCALE_SHARP_BILINEAR = 7,
+	GFX_UPSCALE_NEAREST_TONE = 8,
+};
+
+static int gfx_clamp_int(int v, int lo, int hi) {
+	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static bool gfx_query_texture_size(SDL_Texture *tex, int *w, int *h) {
+#if XSYSTEM35_SDL_VERSION == 3
+	float fw = 0.0f, fh = 0.0f;
+	if (!SDL_GetTextureSize(tex, &fw, &fh))
+		return false;
+	*w = (int)fw;
+	*h = (int)fh;
+	return true;
+#else
+	return SDL_QueryTexture(tex, NULL, NULL, w, h) == 0;
+#endif
+}
+
+static void gfx_init_upscaler_gamma_lut(SdlUpscaler *state) {
+	int g = gfx_clamp_int(state->gamma_pct, 70, 130);
+	float inv_gamma = 100.0f / (float)g;
+	for (int i = 0; i < 256; i++) {
+		if (g == 100) {
+			state->gamma_lut[i] = (Uint8)i;
+		} else {
+			float v = powf((float)i / 255.0f, inv_gamma) * 255.0f;
+			state->gamma_lut[i] = (Uint8)gfx_clamp_int((int)(v + 0.5f), 0, 255);
+		}
+	}
+}
+
+static void gfx_apply_upscaler_override(SdlUpscaler *state, SDL_Texture *native,
+		const struct xsystem35_upscaler_config *cfg) {
+	if (!native) {
+		sdl_upscaler_reset(state, NULL);
+		return;
+	}
+	/* Reset output/staging and restore native texture's original scale mode. */
+	sdl_upscaler_reset(state, native);
+
+	const char *mode = (cfg && cfg->mode[0]) ? cfg->mode : "default";
+	if (strcmp(mode, "default") == 0) {
+		bool had_saved = state->has_saved_scale_mode;
+		SDL_ScaleMode saved_mode = state->saved_scale_mode;
+		sdl_upscaler_reset(state, NULL);
+		state->has_saved_scale_mode = had_saved;
+		state->saved_scale_mode = saved_mode;
+		return;
+	}
+
+	int vibrance = cfg->has_vibrance ? gfx_clamp_int(cfg->vibrance, -50, 50) : 0;
+	int gamma_pct = cfg->has_gamma ? gfx_clamp_int(cfg->gamma_pct, 70, 130) : 100;
+
+	if (strcmp(mode, "nearest") == 0 && vibrance == 0 && gamma_pct == 100) {
+		bool had_saved = state->has_saved_scale_mode;
+		SDL_ScaleMode saved_mode = state->saved_scale_mode;
+		sdl_upscaler_reset(state, NULL);
+		state->has_saved_scale_mode = had_saved;
+		state->saved_scale_mode = saved_mode;
+		SDL_SetTextureScaleMode(native, SDL_SCALEMODE_NEAREST);
+		return;
+	}
+
+	int mode_id = GFX_UPSCALE_OFF;
+	int strength = 0;
+	int deblur = 0;
+	int edge_threshold = 0;
+	int softness = 0;
+	bool anti_ring = false;
+	int min_scale_pct = 100;
+
+	if (strcmp(mode, "nearest") == 0) {
+		mode_id = GFX_UPSCALE_NEAREST_TONE;
+		min_scale_pct = cfg->has_min_scale ? gfx_clamp_int(cfg->min_scale_pct, 100, 200) : 100;
+	} else if (strcmp(mode, "anime4k") == 0) {
+		mode_id = GFX_UPSCALE_ANIME4K;
+		strength = cfg->has_strength ? gfx_clamp_int(cfg->strength, 0, 200) : 80;
+		deblur = cfg->has_deblur ? gfx_clamp_int(cfg->deblur, 0, 100) : 0;
+		edge_threshold = cfg->has_edge_threshold ? gfx_clamp_int(cfg->edge_threshold, 0, 100) : 15;
+		softness = cfg->has_softness ? gfx_clamp_int(cfg->softness, 0, 100) : 0;
+		anti_ring = cfg->has_anti_ring ? (cfg->anti_ring != 0) : true;
+		min_scale_pct = cfg->has_min_scale ? gfx_clamp_int(cfg->min_scale_pct, 100, 200) : 120;
+	} else if (strcmp(mode, "fsr") == 0) {
+		mode_id = GFX_UPSCALE_FSR;
+		strength = cfg->has_strength ? gfx_clamp_int(cfg->strength, 0, 200) : 85;
+		edge_threshold = cfg->has_edge_threshold ? gfx_clamp_int(cfg->edge_threshold, 0, 100) : 15;
+		softness = cfg->has_softness ? gfx_clamp_int(cfg->softness, 0, 100) : 0;
+		anti_ring = cfg->has_anti_ring ? (cfg->anti_ring != 0) : true;
+		min_scale_pct = cfg->has_min_scale ? gfx_clamp_int(cfg->min_scale_pct, 100, 200) : 100;
+	} else if (strcmp(mode, "cas") == 0) {
+		mode_id = GFX_UPSCALE_CAS;
+		strength = cfg->has_strength ? gfx_clamp_int(cfg->strength, 0, 200) : 75;
+		edge_threshold = cfg->has_edge_threshold ? gfx_clamp_int(cfg->edge_threshold, 0, 100) : 10;
+		softness = cfg->has_softness ? gfx_clamp_int(cfg->softness, 0, 100) : 0;
+		anti_ring = true;
+		min_scale_pct = cfg->has_min_scale ? gfx_clamp_int(cfg->min_scale_pct, 100, 200) : 100;
+	} else if (strcmp(mode, "lanczos") == 0) {
+		mode_id = GFX_UPSCALE_LANCZOS;
+		strength = cfg->has_strength ? gfx_clamp_int(cfg->strength, 0, 200) : 0;
+		softness = cfg->has_softness ? gfx_clamp_int(cfg->softness, 0, 100) : 0;
+		anti_ring = cfg->has_anti_ring ? (cfg->anti_ring != 0) : true;
+		min_scale_pct = cfg->has_min_scale ? gfx_clamp_int(cfg->min_scale_pct, 100, 200) : 100;
+	} else if (strcmp(mode, "catmull_rom") == 0) {
+		mode_id = GFX_UPSCALE_CATMULL_ROM;
+		strength = cfg->has_strength ? gfx_clamp_int(cfg->strength, 0, 200) : 0;
+		softness = cfg->has_softness ? gfx_clamp_int(cfg->softness, 0, 100) : 0;
+		anti_ring = cfg->has_anti_ring ? (cfg->anti_ring != 0) : true;
+		min_scale_pct = cfg->has_min_scale ? gfx_clamp_int(cfg->min_scale_pct, 100, 200) : 100;
+	} else if (strcmp(mode, "xbrz") == 0) {
+		mode_id = GFX_UPSCALE_XBRZ;
+		strength = cfg->has_strength ? gfx_clamp_int(cfg->strength, 0, 200) : 100;
+		edge_threshold = cfg->has_edge_threshold ? gfx_clamp_int(cfg->edge_threshold, 0, 100) : 20;
+		softness = cfg->has_softness ? gfx_clamp_int(cfg->softness, 0, 100) : 0;
+		min_scale_pct = cfg->has_min_scale ? gfx_clamp_int(cfg->min_scale_pct, 100, 200) : 100;
+	} else if (strcmp(mode, "sharp_bilinear") == 0) {
+		mode_id = GFX_UPSCALE_SHARP_BILINEAR;
+		softness = cfg->has_softness ? gfx_clamp_int(cfg->softness, 0, 100) : 25;
+		min_scale_pct = cfg->has_min_scale ? gfx_clamp_int(cfg->min_scale_pct, 100, 200) : 100;
+	} else {
+		bool had_saved = state->has_saved_scale_mode;
+		SDL_ScaleMode saved_mode = state->saved_scale_mode;
+		sdl_upscaler_reset(state, NULL);
+		state->has_saved_scale_mode = had_saved;
+		state->saved_scale_mode = saved_mode;
+		return;
+	}
+
+	int w = 0, h = 0;
+	if (!gfx_query_texture_size(native, &w, &h) || w <= 0 || h <= 0) {
+		bool had_saved = state->has_saved_scale_mode;
+		SDL_ScaleMode saved_mode = state->saved_scale_mode;
+		sdl_upscaler_reset(state, NULL);
+		state->has_saved_scale_mode = had_saved;
+		state->saved_scale_mode = saved_mode;
+		return;
+	}
+
+	state->mode = mode_id;
+	state->strength = strength;
+	state->deblur = deblur;
+	state->edge_threshold = edge_threshold;
+	state->softness = softness;
+	state->vibrance = vibrance;
+	state->gamma_pct = gamma_pct;
+	state->min_scale_pct = min_scale_pct;
+	state->anti_ring = anti_ring;
+	state->width = w;
+	state->height = h;
+	state->dirty = (SDL_Rect){0, 0, w, h};
+	gfx_init_upscaler_gamma_lut(state);
+}
+
+static void gfx_resetUpscalerForNative(SDL_Texture *native) {
+	if (upscaler_cfg_override_active)
+		gfx_apply_upscaler_override(&upscaler, native, &upscaler_cfg_active);
+	else
+		sdl_upscaler_reset(&upscaler, native);
+}
+#endif
+#if defined(ALICEHUB_LINUX) || (defined(_WIN32) && defined(ALICEHUB_CONTROLS))
+#include "perf_telemetry.h"
+#endif
 #if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 #include "hub/controller_runtime.h"
 #endif
 
-static bool gfx_dirty;
+static _Atomic bool gfx_dirty;
 static gfx_RedrawFunc redraw_handler;
 static void *redraw_handler_arg;
 static SDL_Surface *staging_surface;
@@ -58,22 +255,16 @@ static SDL_Rect staging_dirty_rect;
 void gfx_invalidateStaging(void) {
 	staging_texture = NULL;
 	staging_dirty = true;
+#ifdef ALICEHUB_SDL_UPSCALER
+	native_texture_dirty = false;
+	native_dirty_rect = (SDL_Rect){0, 0, 0, 0};
+	gfx_resetUpscalerForNative(gfx_texture);
+#endif
 }
 
-static void gfx_flushStaging(void) {
-	if (!gfx_texture || !staging_surface)
-		return;
-	if (staging_texture != gfx_texture) {
-		if (staging_surface->w == view_w && staging_surface->h == view_h) {
-			SDL_UpdateTexture(gfx_texture, NULL, staging_surface->pixels, staging_surface->pitch);
-			staging_texture = gfx_texture;
-			staging_dirty = false;
-		}
-		return;
-	}
-	if (!staging_dirty)
-		return;
-	SDL_Rect r = staging_dirty_rect;
+static SDL_Rect gfx_clipStagingRect(SDL_Rect r) {
+	if (!staging_surface)
+		return (SDL_Rect){0, 0, 0, 0};
 	if (r.x < 0) {
 		r.w += r.x;
 		r.x = 0;
@@ -86,10 +277,84 @@ static void gfx_flushStaging(void) {
 		r.w = staging_surface->w - r.x;
 	if (r.y + r.h > staging_surface->h)
 		r.h = staging_surface->h - r.y;
+	if (r.w <= 0 || r.h <= 0)
+		return (SDL_Rect){0, 0, 0, 0};
+	return r;
+}
+
+static void gfx_uploadStagingRect(SDL_Rect r) {
+	r = gfx_clipStagingRect(r);
 	if (r.w > 0 && r.h > 0) {
 		const uint8_t *src = (const uint8_t *)staging_surface->pixels +
 			(size_t)r.y * (size_t)staging_surface->pitch + (size_t)r.x * 4u;
 		SDL_UpdateTexture(gfx_texture, &r, src, staging_surface->pitch);
+	}
+}
+
+#ifdef ALICEHUB_SDL_UPSCALER
+static void gfx_markNativeDirty(SDL_Rect r) {
+	if (r.w <= 0 || r.h <= 0)
+		return;
+	if (!native_texture_dirty) {
+		native_dirty_rect = r;
+		native_texture_dirty = true;
+	} else {
+		int x0 = min(native_dirty_rect.x, r.x);
+		int y0 = min(native_dirty_rect.y, r.y);
+		int x1 = max(native_dirty_rect.x + native_dirty_rect.w, r.x + r.w);
+		int y1 = max(native_dirty_rect.y + native_dirty_rect.h, r.y + r.h);
+		native_dirty_rect = (SDL_Rect){x0, y0, x1 - x0, y1 - y0};
+	}
+}
+
+static void gfx_flushNativeTexture(void) {
+	if (!native_texture_dirty || !gfx_texture || !staging_surface)
+		return;
+	gfx_uploadStagingRect(native_dirty_rect);
+	native_texture_dirty = false;
+	native_dirty_rect = (SDL_Rect){0, 0, 0, 0};
+}
+#endif
+
+static void gfx_flushStaging(void) {
+	if (!gfx_texture || !staging_surface)
+		return;
+	if (staging_texture != gfx_texture) {
+		if (staging_surface->w == view_w && staging_surface->h == view_h) {
+			SDL_UpdateTexture(gfx_texture, NULL, staging_surface->pixels, staging_surface->pitch);
+			staging_texture = gfx_texture;
+			staging_dirty = false;
+#ifdef ALICEHUB_SDL_UPSCALER
+			native_texture_dirty = false;
+			native_dirty_rect = (SDL_Rect){0, 0, 0, 0};
+			SDL_Rect full = {0, 0, view_w, view_h};
+			sdl_upscaler_dirty(&upscaler, &full);
+#endif
+		}
+		return;
+	}
+#ifdef ALICEHUB_SDL_UPSCALER
+	if (native_texture_dirty) {
+		if (staging_dirty) {
+			SDL_Rect r = gfx_clipStagingRect(staging_dirty_rect);
+			if (r.w > 0 && r.h > 0) {
+				gfx_markNativeDirty(r);
+				sdl_upscaler_dirty(&upscaler, &r);
+			}
+			staging_dirty = false;
+		}
+		gfx_flushNativeTexture();
+		return;
+	}
+#endif
+	if (!staging_dirty)
+		return;
+	SDL_Rect r = gfx_clipStagingRect(staging_dirty_rect);
+	if (r.w > 0 && r.h > 0) {
+		gfx_uploadStagingRect(r);
+#ifdef ALICEHUB_SDL_UPSCALER
+		sdl_upscaler_dirty(&upscaler, &r);
+#endif
 	}
 	staging_dirty = false;
 }
@@ -123,27 +388,163 @@ uint64_t gfx_android_get_rendered_frame_count(void) {
 }
 #endif
 
-void gfx_updateScreen(void) {
-	if (!gfx_dirty)
+#ifdef ALICEHUB_VITA
+static SDL_Texture *vita_cursor_tex[2] = { NULL, NULL };
+static SDL_Renderer *vita_cursor_renderer = NULL;
+
+void gfx_vita_invalidateCursor(void) {
+	for (int i = 0; i < 2; i++) {
+		if (vita_cursor_tex[i]) {
+			SDL_DestroyTexture(vita_cursor_tex[i]);
+			vita_cursor_tex[i] = NULL;
+		}
+	}
+	vita_cursor_renderer = NULL;
+}
+
+static void draw_vita_cursor(void) {
+	int cx = 0, cy = 0;
+	bool clicking = false;
+	if (!gfx_renderer || !event_get_vita_cursor(&cx, &cy, &clicking))
 		return;
-	gfx_flushStaging();
-	SDL_RenderClear(gfx_renderer);
-	if (redraw_handler)
-		redraw_handler(redraw_handler_arg);
-	else
-		sdl_RenderTexture(gfx_renderer, gfx_texture, NULL, NULL);
-	modal_render_overlay();
-#ifdef __ANDROID__
-	gfx_android_on_pre_swap();
+	if (vita_cursor_renderer != gfx_renderer)
+		gfx_vita_invalidateCursor();
+	int slot = clicking ? 1 : 0;
+	if (!vita_cursor_tex[slot]) {
+		static const uint16_t outline[16] = {
+			0x0001, 0x0003, 0x0007, 0x000f,
+			0x001f, 0x003f, 0x007f, 0x00ff,
+			0x01ff, 0x03ff, 0x07ff, 0x007f,
+			0x00f7, 0x00f3, 0x01e0, 0x00c0,
+		};
+		static const uint16_t fill[16] = {
+			0x0000, 0x0000, 0x0002, 0x0006,
+			0x000e, 0x001e, 0x003e, 0x007e,
+			0x00fe, 0x01fe, 0x003e, 0x0036,
+			0x0062, 0x0060, 0x00c0, 0x0000,
+		};
+		uint8_t rgba[16 * 16 * 4];
+		memset(rgba, 0, sizeof(rgba));
+		SDL_Color border = { 20, 24, 34, 255 };
+		SDL_Color inner = clicking ? (SDL_Color){ 127, 206, 255, 255 } : (SDL_Color){ 248, 250, 255, 255 };
+		for (int row = 0; row < 16; row++) {
+			for (int col = 0; col < 16; col++) {
+				uint8_t *px = &rgba[(row * 16 + col) * 4];
+				if (fill[row] & (1u << col)) {
+					px[0] = inner.r; px[1] = inner.g; px[2] = inner.b; px[3] = 255;
+				} else if (outline[row] & (1u << col)) {
+					px[0] = border.r; px[1] = border.g; px[2] = border.b; px[3] = 255;
+				}
+			}
+		}
+		SDL_Texture *t = SDL_CreateTexture(gfx_renderer, SDL_PIXELFORMAT_RGBA32,
+		                                   SDL_TEXTUREACCESS_STATIC, 16, 16);
+		if (!t)
+			return;
+		SDL_UpdateTexture(t, NULL, rgba, 16 * 4);
+		SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+		SDL_SetTextureScaleMode(t, SDL_ScaleModeNearest);
 #endif
+		vita_cursor_tex[slot] = t;
+		vita_cursor_renderer = gfx_renderer;
+	}
+	int vw = 640, vh = 480;
+	gfx_getViewSize(&vw, &vh);
+	int sz = (vh >= 360) ? (vh / 18) : 20;
+	if (sz < 16) sz = 16;
+	SDL_Rect dst = { cx, cy, sz, sz };
+	SDL_RenderCopy(gfx_renderer, vita_cursor_tex[slot], NULL, &dst);
+}
+#endif
+
+void gfx_updateScreen(void) {
+	gfx_servicePendingScreenshot();
+#ifdef ALICEHUB_SDL_UPSCALER
+	if (__atomic_exchange_n(&upscaler_reload_requested, false, __ATOMIC_ACQ_REL)) {
+		bool has_cfg = false;
+		bool clear_ov = false;
+		struct xsystem35_upscaler_config cfg;
+		while (__atomic_test_and_set(&upscaler_cfg_lock, __ATOMIC_ACQUIRE)) {}
+		if (upscaler_cfg_pending) {
+			cfg = upscaler_cfg_staged;
+			upscaler_cfg_pending = false;
+			upscaler_cfg_clear_override = false;
+			has_cfg = true;
+		} else if (upscaler_cfg_clear_override) {
+			upscaler_cfg_clear_override = false;
+			clear_ov = true;
+		}
+		__atomic_clear(&upscaler_cfg_lock, __ATOMIC_RELEASE);
+		if (has_cfg) {
+			upscaler_cfg_active = cfg;
+			upscaler_cfg_override_active = true;
+		} else if (clear_ov) {
+			upscaler_cfg_override_active = false;
+		}
+		if (gfx_texture)
+			gfx_resetUpscalerForNative(gfx_texture);
+		atomic_store_explicit(&gfx_dirty, true, memory_order_release);
+	}
+#endif
+	if (!atomic_load_explicit(&gfx_dirty, memory_order_acquire))
+		return;
+#ifdef ALICEHUB_SDL_UPSCALER
+	bool upscaler_owns_present = !redraw_handler && gfx_texture &&
+		staging_surface && staging_texture == gfx_texture &&
+		sdl_upscaler_is_active(&upscaler);
+	if (upscaler_owns_present) {
+		if (staging_dirty) {
+			SDL_Rect r = gfx_clipStagingRect(staging_dirty_rect);
+			if (r.w > 0 && r.h > 0) {
+				sdl_upscaler_dirty(&upscaler, &r);
+				gfx_markNativeDirty(r);
+			}
+			staging_dirty = false;
+		}
+	} else {
+		gfx_flushStaging();
+	}
+#else
+	gfx_flushStaging();
+#endif
+	SDL_RenderClear(gfx_renderer);
+	if (redraw_handler) {
+		redraw_handler(redraw_handler_arg);
+	} else {
+		SDL_Texture *display = gfx_texture;
+#ifdef ALICEHUB_SDL_UPSCALER
+		if (gfx_texture && staging_texture == gfx_texture) {
+			display = sdl_upscaler_texture(&upscaler, gfx_renderer, gfx_texture, staging_surface, NULL);
+			if (display == gfx_texture && native_texture_dirty)
+				gfx_flushNativeTexture();
+		}
+#endif
+		sdl_RenderTexture(gfx_renderer, display, NULL, NULL);
+	}
+	modal_render_overlay();
 #if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 	switch_controls_draw_sdl(gfx_renderer);
 #endif
+#ifdef ALICEHUB_VITA
+	draw_vita_cursor();
+#endif
+#ifdef __ANDROID__
+	gfx_android_on_pre_swap();
+#else
+	gfx_desktop_on_pre_swap();
+#endif
 	SDL_RenderPresent(gfx_renderer);
+#if defined(ALICEHUB_LINUX) || (defined(_WIN32) && defined(ALICEHUB_CONTROLS))
+	perf_record_sdl_present("xsystem35", gfx_renderer);
+#endif
 #ifdef __ANDROID__
 	__atomic_fetch_add(&s35_android_rendered_frames, 1, __ATOMIC_RELAXED);
+	gfx_android_post_present_wait();
+#else
+	gfx_desktop_post_present_wait();
 #endif
-	gfx_dirty = false;
+	atomic_store_explicit(&gfx_dirty, false, memory_order_release);
 }
 
 void gfx_setRedrawHandler(gfx_RedrawFunc fn, void *arg) {
@@ -155,13 +556,52 @@ void gfx_setRedrawHandler(gfx_RedrawFunc fn, void *arg) {
 }
 
 void gfx_requestRedraw(void) {
-	gfx_dirty = true;
+	atomic_store_explicit(&gfx_dirty, true, memory_order_release);
+}
+
+void gfx_requestUpscalerReload(void) {
+#ifdef ALICEHUB_SDL_UPSCALER
+	while (__atomic_test_and_set(&upscaler_cfg_lock, __ATOMIC_ACQUIRE)) {}
+	upscaler_cfg_pending = false;
+	upscaler_cfg_clear_override = true;
+	__atomic_clear(&upscaler_cfg_lock, __ATOMIC_RELEASE);
+	__atomic_store_n(&upscaler_reload_requested, true, __ATOMIC_RELEASE);
+#endif
+	atomic_store_explicit(&gfx_dirty, true, memory_order_release);
+}
+
+void gfx_setUpscalerConfig(const struct xsystem35_upscaler_config *cfg) {
+#ifdef ALICEHUB_SDL_UPSCALER
+	if (cfg) {
+		while (__atomic_test_and_set(&upscaler_cfg_lock, __ATOMIC_ACQUIRE)) {}
+		upscaler_cfg_staged = *cfg;
+		upscaler_cfg_pending = true;
+		upscaler_cfg_clear_override = false;
+		__atomic_clear(&upscaler_cfg_lock, __ATOMIC_RELEASE);
+	}
+	__atomic_store_n(&upscaler_reload_requested, true, __ATOMIC_RELEASE);
+#else
+	(void)cfg;
+#endif
+	atomic_store_explicit(&gfx_dirty, true, memory_order_release);
 }
 
 void gfx_resetDrawState(void) {
+#ifdef ALICEHUB_SDL_UPSCALER
+	__atomic_store_n(&upscaler_reload_requested, false, __ATOMIC_RELEASE);
+	while (__atomic_test_and_set(&upscaler_cfg_lock, __ATOMIC_ACQUIRE)) {}
+	upscaler_cfg_pending = false;
+	upscaler_cfg_clear_override = false;
+	__atomic_clear(&upscaler_cfg_lock, __ATOMIC_RELEASE);
+	upscaler_cfg_override_active = false;
+	memset(&upscaler_cfg_active, 0, sizeof(upscaler_cfg_active));
+	sdl_upscaler_reset(&upscaler, NULL);
+	native_texture_dirty = false;
+	native_dirty_rect = (SDL_Rect){0, 0, 0, 0};
+#endif
 	redraw_handler = NULL;
 	redraw_handler_arg = NULL;
-	gfx_dirty = false;
+	atomic_store_explicit(&gfx_dirty, false, memory_order_release);
 	if (staging_surface) {
 		SDL_DestroySurface(staging_surface);
 		staging_surface = NULL;
@@ -189,6 +629,10 @@ void gfx_updateArea(SDL_Rect *rect, SDL_Point *dst) {
 		staging_surface = sdl_CreateSurface(view_w, view_h, SDL_PIXELFORMAT_XRGB8888);
 		staging_texture = NULL;
 		staging_dirty = false;
+#ifdef ALICEHUB_SDL_UPSCALER
+		native_texture_dirty = false;
+		native_dirty_rect = (SDL_Rect){0, 0, 0, 0};
+#endif
 		if (staging_surface) {
 			SDL_FillSurfaceRect(staging_surface, NULL, 0);
 			staging_dirty_rect = (SDL_Rect){0, 0, view_w, view_h};
@@ -215,7 +659,7 @@ void gfx_updateArea(SDL_Rect *rect, SDL_Point *dst) {
 		SDL_UnlockTexture(gfx_texture);
 	}
 
-	gfx_dirty = true;
+	atomic_store_explicit(&gfx_dirty, true, memory_order_release);
 }
 
 /* 全画面更新 */

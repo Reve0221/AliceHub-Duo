@@ -424,4 +424,5 @@ void iarray_read_text_style(struct iarray_reader *r, struct text_style *style)
 	style->scale_x = iarray_read_float(r);
 	style->space_scale_x = iarray_read_float(r);
 	style->font_spacing = iarray_read_float(r);
+	style->no_advance_edges = false;
 }

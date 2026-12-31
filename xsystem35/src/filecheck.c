@@ -237,7 +237,7 @@ static void fc_stat_stamp(const struct stat *st, int64_t *m_sec, int64_t *m_nsec
 	*m_nsec = (int64_t)st->st_mtimespec.tv_nsec;
 	*c_sec = (int64_t)st->st_ctimespec.tv_sec;
 	*c_nsec = (int64_t)st->st_ctimespec.tv_nsec;
-#elif (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L) || defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE)
+#elif !defined(__vita__) && ((defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L) || defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE))
 	*m_sec = (int64_t)st->st_mtim.tv_sec;
 	*m_nsec = (int64_t)st->st_mtim.tv_nsec;
 	*c_sec = (int64_t)st->st_ctim.tv_sec;
@@ -703,20 +703,28 @@ void fc_backup_oldfile(const char *filename) {
 	char *newname;
 	
 	if (!filename) return;
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(_WIN32)
 	newname = malloc(strlen(filename) + 5);
 	if (!newname) return;
 	strcpy(newname, filename);
 	strcat(newname, ".bak");
+#ifdef _WIN32
+	wchar_t wsrc[PATH_MAX + 1];
+	wchar_t wdst[PATH_MAX + 1];
+	if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, filename, -1, wsrc, PATH_MAX + 1) &&
+	    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, newname, -1, wdst, PATH_MAX + 1)) {
+		MoveFileExW(wsrc, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+	}
+#else
 	remove(newname);
+	rename(filename, newname);
+#endif
 #else
 	newname = malloc(strlen(filename) + 3);
 	if (!newname) return;
 	strcpy(newname, filename);
 	strcat(newname, ".");
-#endif
 	rename(filename, newname);
-#ifndef _WIN32
 	fc_dir_cache_invalidate_path(filename);
 #endif
 	

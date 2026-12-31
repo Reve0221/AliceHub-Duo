@@ -57,6 +57,7 @@ static void parts_text_to_json(struct parts_text *text, cJSON *out, bool verbose
 	Point cursor = { lroundf(text->cursor.x), text->cursor.y };
 	cJSON_AddItemToObjectCS(out, "cursor", point_to_json(&cursor, verbose));
 	cJSON_AddItemToObjectCS(out, "text_style", text_style_to_json(&text->ts, verbose));
+	cJSON_AddBoolToObject(out, "use_float_coordinates", text->use_float_coordinates);
 }
 
 static void parts_animation_to_json(struct parts_animation *anim, cJSON *out, bool verbose)
@@ -517,6 +518,7 @@ cJSON *parts_engine_to_json(struct sprite *sp, bool verbose)
 	cJSON *a;
 	cJSON_AddItemToObjectCS(obj, "parts", a = cJSON_CreateArray());
 
+	parts_list_ensure_sorted(parts_current);
 	struct parts *parts;
 	PARTS_LIST_FOREACH(parts) {
 		if (!parts->parent)
@@ -567,9 +569,12 @@ static void parts_list_print(struct parts *parts, int indent)
 		else
 			sys_message("(cg %d)", state->cg.no);
 		break;
-	case PARTS_TEXT:
-		sys_message("(text)"); // TODO? store actual text and print it here
+	case PARTS_TEXT: {
+		struct string *str = parts_text_get(&state->text);
+		sys_message("(text %s)", display_sjis0(str->text));
+		free_string(str);
 		break;
+	}
 	case PARTS_ANIMATION:
 		sys_message("(animation %d+%d)", state->anim.start_no, state->anim.nr_frames);
 		break;
@@ -672,6 +677,7 @@ static void parts_list_print(struct parts *parts, int indent)
 
 static void parts_cmd_parts_list(unsigned nr_args, char **args)
 {
+	parts_list_ensure_sorted(parts_current);
 	struct parts *parts;
 	PARTS_LIST_FOREACH(parts) {
 		if (!parts->parent)

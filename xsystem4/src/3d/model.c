@@ -15,6 +15,7 @@
  */
 
 #include <assert.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <cglm/cglm.h>
@@ -51,7 +52,11 @@ struct vertex_tangent {
 };
 
 struct vertex_bones {
+#ifdef __vita__
+	GLfloat bone_id[NR_WEIGHTS];
+#else
 	GLint bone_id[NR_WEIGHTS];
+#endif
 	GLfloat bone_weight[NR_WEIGHTS];
 };
 
@@ -102,8 +107,25 @@ struct archive_data *RE_get_aar_entry(struct archive *aar, const char *dir, cons
 	return dfile;
 }
 
-GLuint RE_load_aar_texture(struct archive *aar, const char *dir, const char *name, const char **exts, int nr_exts, bool *has_alpha_out)
+static bool cg_is_fully_opaque(const struct cg *cg)
 {
+	if (!cg || !cg->pixels || cg->metrics.w <= 0 || cg->metrics.h <= 0)
+		return false;
+	if ((size_t)cg->metrics.w > SIZE_MAX / (size_t)cg->metrics.h)
+		return false;
+	size_t nr_pixels = (size_t)cg->metrics.w * (size_t)cg->metrics.h;
+	const uint8_t *p = cg->pixels;
+	for (size_t i = 0; i < nr_pixels; i++) {
+		if (p[i * 4 + 3] != 255)
+			return false;
+	}
+	return true;
+}
+
+static GLuint load_aar_texture_ex(struct archive *aar, const char *dir, const char *name, const char **exts, int nr_exts, bool *has_alpha_out, bool *is_opaque_out)
+{
+	if (is_opaque_out)
+		*is_opaque_out = false;
 	struct archive_data *dfile = NULL;
 	for (int i = 0; i < nr_exts; i++) {
 		dfile = RE_get_aar_entry(aar, dir, name, exts[i]);
@@ -120,21 +142,36 @@ GLuint RE_load_aar_texture(struct archive *aar, const char *dir, const char *nam
 	}
 	archive_free_data(dfile);
 
+	if (is_opaque_out)
+		*is_opaque_out = cg_is_fully_opaque(cg);
 	GLuint texture = RE_create_texture_from_cg(cg, GL_REPEAT, has_alpha_out);
 	cg_free(cg);
 	return texture;
 }
 
-static GLuint load_texture(struct archive *aar, const char *path, const char *name, bool *has_alpha_out)
+GLuint RE_load_aar_texture(struct archive *aar, const char *dir, const char *name, const char **exts, int nr_exts, bool *has_alpha_out)
 {
-	static const char *empty_ext[] = { "" };
-	return RE_load_aar_texture(aar, path, name, empty_ext, 1, has_alpha_out);
+	return load_aar_texture_ex(aar, dir, name, exts, nr_exts, has_alpha_out, NULL);
 }
 
-static GLuint *load_texture_list(struct archive *aar, const char *path, const char *name, int *nr_textures_out, bool *has_alpha_out)
+static GLuint load_texture_ex(struct archive *aar, const char *path, const char *name, bool *has_alpha_out, bool *is_opaque_out)
 {
+	static const char *empty_ext[] = { "" };
+	return load_aar_texture_ex(aar, path, name, empty_ext, 1, has_alpha_out, is_opaque_out);
+}
+
+static GLuint load_texture(struct archive *aar, const char *path, const char *name, bool *has_alpha_out)
+{
+	return load_texture_ex(aar, path, name, has_alpha_out, NULL);
+}
+
+static GLuint *load_texture_list(struct archive *aar, const char *path, const char *name, int *nr_textures_out, bool *has_alpha_out, bool *all_opaque_out)
+{
+	if (all_opaque_out)
+		*all_opaque_out = false;
 	// Load the base texture (e.g. face.png)
-	GLuint tex = load_texture(aar, path, name, has_alpha_out);
+	bool all_opaque = false;
+	GLuint tex = load_texture_ex(aar, path, name, has_alpha_out, &all_opaque);
 	if (!tex)
 		return NULL;
 	GLuint *textures = xmalloc(10 * sizeof(GLuint));
@@ -147,9 +184,11 @@ static GLuint *load_texture_list(struct archive *aar, const char *path, const ch
 		for (;;) {
 			char next_name[100];
 			snprintf(next_name, sizeof(next_name), "%.*s[%d]%s", (int)(ext - name), name, nr_textures, ext);
-			tex = load_texture(aar, path, next_name, NULL);
+			bool next_opaque = false;
+			tex = load_texture_ex(aar, path, next_name, NULL, &next_opaque);
 			if (!tex)
 				break;
+			all_opaque = all_opaque && next_opaque;
 			textures[nr_textures++] = tex;
 			if (nr_textures % 10 == 0) {
 				textures = xrealloc(textures, (nr_textures + 10) * sizeof(GLuint));
@@ -157,6 +196,8 @@ static GLuint *load_texture_list(struct archive *aar, const char *path, const ch
 		}
 	}
 	*nr_textures_out = nr_textures;
+	if (all_opaque_out)
+		*all_opaque_out = all_opaque;
 	return textures;
 }
 
@@ -165,11 +206,13 @@ static void clear_material_gl_handles(struct material *material)
 	free(material->color_maps);
 	material->color_maps = NULL;
 	material->nr_color_maps = 0;
+	material->color_maps_opaque = false;
 	material->specular_map = 0;
 	material->alpha_map = 0;
 	material->light_map = 0;
 	material->normal_map = 0;
 	material->blend_texture = 0;
+	material->blend_texture_opaque = false;
 }
 
 static bool reload_material_textures(struct material *material, struct pol_material *m, struct archive *aar, const char *path, bool *has_alpha_out)
@@ -177,7 +220,7 @@ static bool reload_material_textures(struct material *material, struct pol_mater
 	if (!m->textures[COLOR_MAP])
 		return false;
 	bool has_alpha = false;
-	material->color_maps = load_texture_list(aar, path, m->textures[COLOR_MAP], &material->nr_color_maps, &has_alpha);
+	material->color_maps = load_texture_list(aar, path, m->textures[COLOR_MAP], &material->nr_color_maps, &has_alpha, &material->color_maps_opaque);
 	if (has_alpha_out)
 		*has_alpha_out = has_alpha;
 	if (!material->color_maps)
@@ -263,6 +306,8 @@ static int cmp_by_bone_weight(const void *lhs, const void *rhs)
 
 static void sort_and_normalize_bone_weights(struct pol_vertex *v)
 {
+	if (v->nr_weights == 0 || !v->weights)
+		return;
 	qsort(v->weights, v->nr_weights, sizeof(struct pol_bone_weight), cmp_by_bone_weight);
 	float total = 0.0;
 	for (uint32_t i = 0; i < v->nr_weights && i < NR_WEIGHTS; i++) {
@@ -325,6 +370,7 @@ static void *buf_alloc(uint8_t **ptr, int size)
 struct mesh_vertex_layout {
 	bool has_light_map;
 	bool has_vertex_colors;
+	bool vertex_alpha_opaque;
 	bool has_normal_map;
 	bool has_bones;
 	bool has_blend;
@@ -333,7 +379,7 @@ struct mesh_vertex_layout {
 	void *buffer;
 };
 
-static bool build_pol_mesh_vertex_buffer(struct model *model, struct pol_mesh *m, uint32_t material_group_index, int material, struct mesh_vertex_layout *out)
+static bool build_pol_mesh_vertex_buffer(struct model *model, struct pol_mesh *m, uint32_t material_group_index, int material, struct mesh_vertex_layout *out, vec3 *mesh_aabb_out)
 {
 	if (material < 0 || material >= model->nr_materials || !model->materials[material].color_maps)
 		return false;
@@ -359,7 +405,12 @@ static bool build_pol_mesh_vertex_buffer(struct model *model, struct pol_mesh *m
 	void *buffer = xmalloc(m->nr_triangles * 3 * stride);
 	uint8_t *ptr = buffer;
 
+	vec3 local_aabb[2];
+	if (mesh_aabb_out)
+		glm_aabb_invalidate(local_aabb);
+
 	int nr_vertices = 0;
+	bool vertex_alpha_opaque = true;
 	for (uint32_t i = 0; i < m->nr_triangles; i++) {
 		struct pol_triangle *t = &m->triangles[i];
 		if (t->material_group_index != material_group_index)
@@ -369,6 +420,10 @@ static bool build_pol_mesh_vertex_buffer(struct model *model, struct pol_mesh *m
 			calc_tangent(m, t, tangent);
 		for (int j = 0; j < 3; j++) {
 			struct pol_vertex *vert = &m->vertices[t->vert_index[j]];
+			if (mesh_aabb_out) {
+				glm_vec3_minv(local_aabb[0], vert->pos, local_aabb[0]);
+				glm_vec3_maxv(local_aabb[1], vert->pos, local_aabb[1]);
+			}
 			struct vertex_common *v_common = buf_alloc(&ptr, sizeof(struct vertex_common));
 			glm_vec3_copy(vert->pos, v_common->pos);
 			glm_vec3_copy(t->normals[j], v_common->normal);
@@ -383,7 +438,10 @@ static bool build_pol_mesh_vertex_buffer(struct model *model, struct pol_mesh *m
 					glm_vec3_copy(m->colors[t->color_index[j]], v_color->color);
 				else
 					glm_vec3_one(v_color->color);
-				v_color->color[3] = m->nr_alphas > 0 ? m->alphas[t->alpha_index[j]] : 1.f;
+				float va = m->nr_alphas > 0 ? m->alphas[t->alpha_index[j]] : 1.f;
+				v_color->color[3] = va;
+				if (!(va >= 1.0f))
+					vertex_alpha_opaque = false;
 			}
 			if (has_normal_map) {
 				struct vertex_tangent *v_tangent = buf_alloc(&ptr, sizeof(struct vertex_tangent));
@@ -404,6 +462,36 @@ static bool build_pol_mesh_vertex_buffer(struct model *model, struct pol_mesh *m
 						v_bones->bone_weight[k] = 0.0;
 					}
 				}
+				if (mesh_aabb_out) {
+					float weight_sum = 0.0f;
+					bool has_invalid_weight = false;
+					for (uint32_t k = 0; k < NR_WEIGHTS; k++) {
+						float w = v_bones->bone_weight[k];
+						if (w <= 0.0f)
+							continue;
+						int b = v_bones->bone_id[k];
+						if (b >= 0 && b < model->nr_bones && b < MAX_BONES) {
+							vec3 v_bone;
+							glm_mat4_mulv3(model->bones[b].inverse_bind_matrix, vert->pos, 1.0f, v_bone);
+							float dist = glm_vec3_norm(v_bone);
+							if (dist > model->bones[b].bound_radius)
+								model->bones[b].bound_radius = dist;
+							weight_sum += w;
+						} else {
+							has_invalid_weight = true;
+						}
+					}
+					if (weight_sum <= 0.0f) {
+						glm_vec3_minv(model->unweighted_aabb[0], vert->pos, model->unweighted_aabb[0]);
+						glm_vec3_maxv(model->unweighted_aabb[1], vert->pos, model->unweighted_aabb[1]);
+						model->has_unweighted_vertices = true;
+					} else if (has_invalid_weight) {
+						vec3 zero = { 0.0f, 0.0f, 0.0f };
+						glm_vec3_minv(model->unweighted_aabb[0], zero, model->unweighted_aabb[0]);
+						glm_vec3_maxv(model->unweighted_aabb[1], zero, model->unweighted_aabb[1]);
+						model->has_unweighted_vertices = true;
+					}
+				}
 			}
 			if (has_blend) {
 				struct vertex_blend *v_blend = buf_alloc(&ptr, sizeof(struct vertex_blend));
@@ -422,9 +510,14 @@ static bool build_pol_mesh_vertex_buffer(struct model *model, struct pol_mesh *m
 		free(buffer);
 		return false;
 	}
+	if (mesh_aabb_out) {
+		glm_vec3_copy(local_aabb[0], mesh_aabb_out[0]);
+		glm_vec3_copy(local_aabb[1], mesh_aabb_out[1]);
+	}
 	*out = (struct mesh_vertex_layout){
 		.has_light_map = has_light_map,
 		.has_vertex_colors = has_vertex_colors,
+		.vertex_alpha_opaque = vertex_alpha_opaque,
 		.has_normal_map = has_normal_map,
 		.has_bones = has_bones,
 		.has_blend = has_blend,
@@ -439,6 +532,7 @@ static void upload_mesh_vertex_buffer(struct mesh *mesh, const struct mesh_verte
 {
 	mesh->has_light_map = vl->has_light_map;
 	mesh->has_vertex_colors = vl->has_vertex_colors;
+	mesh->vertex_alpha_opaque = vl->vertex_alpha_opaque;
 	mesh->has_normal_map = vl->has_normal_map;
 	mesh->has_bones = vl->has_bones;
 	mesh->has_blend = vl->has_blend;
@@ -483,13 +577,21 @@ static void upload_mesh_vertex_buffer(struct mesh *mesh, const struct mesh_verte
 	}
 	if (vl->has_bones) {
 		glEnableVertexAttribArray(VATTR_BONE_INDEX);
+#ifdef __vita__
+		glVertexAttribPointer(VATTR_BONE_INDEX, NR_WEIGHTS, GL_FLOAT, GL_FALSE, stride, base + offsetof(struct vertex_bones, bone_id));
+#else
 		glVertexAttribIPointer(VATTR_BONE_INDEX, NR_WEIGHTS, GL_INT, stride, base + offsetof(struct vertex_bones, bone_id));
+#endif
 		glEnableVertexAttribArray(VATTR_BONE_WEIGHT);
 		glVertexAttribPointer(VATTR_BONE_WEIGHT, NR_WEIGHTS, GL_FLOAT, GL_FALSE, stride, base + offsetof(struct vertex_bones, bone_weight));
 		base += sizeof(struct vertex_bones);
 	} else {
 		glDisableVertexAttribArray(VATTR_BONE_INDEX);
+#ifdef __vita__
+		glVertexAttrib4f(VATTR_BONE_INDEX, 0.0f, 0.0f, 0.0f, 0.0f);
+#else
 		glVertexAttribI4i(VATTR_BONE_INDEX, 0, 0, 0, 0);
+#endif
 		glDisableVertexAttribArray(VATTR_BONE_WEIGHT);
 		glVertexAttrib4f(VATTR_BONE_WEIGHT, 0.0, 0.0, 0.0, 0.0);
 	}
@@ -516,7 +618,8 @@ static void upload_mesh_vertex_buffer(struct mesh *mesh, const struct mesh_verte
 static void add_mesh(struct model *model, struct pol_mesh *m, uint32_t material_group_index, int material, enum RE_plugin_version version)
 {
 	struct mesh_vertex_layout vl;
-	if (!build_pol_mesh_vertex_buffer(model, m, material_group_index, material, &vl))
+	vec3 mesh_aabb[2];
+	if (!build_pol_mesh_vertex_buffer(model, m, material_group_index, material, &vl, mesh_aabb))
 		return;
 
 	model->meshes = xrealloc_array(model->meshes, model->nr_meshes, model->nr_meshes + 1, sizeof(struct mesh));
@@ -524,6 +627,8 @@ static void add_mesh(struct model *model, struct pol_mesh *m, uint32_t material_
 	mesh->name = xstrdup(m->name);
 	mesh->flags = m->flags;
 	mesh->material = material;
+	glm_vec3_copy(mesh_aabb[0], mesh->aabb[0]);
+	glm_vec3_copy(mesh_aabb[1], mesh->aabb[1]);
 	if (version == RE_REIGN_PLUGIN)
 		mesh->is_transparent = model->materials[material].is_transparent && is_transparent_mesh(m, version);
 	else
@@ -534,6 +639,11 @@ static void add_mesh(struct model *model, struct pol_mesh *m, uint32_t material_
 	mesh->outline_color[1] = m->edge_color.g / 255.f;
 	mesh->outline_color[2] = m->edge_color.b / 255.f;
 	mesh->outline_thickness = m->edge_size ? m->edge_size : DEFAULT_OUTLINE_THICKNESS;
+	if (!(mesh->flags & MESH_NO_EDGE)) {
+		float t = fabsf(mesh->outline_thickness);
+		if (t > model->max_outline_thickness)
+			model->max_outline_thickness = t;
+	}
 	glm_vec2_copy(m->uv_scroll, mesh->uv_scroll);
 	glm_vec3_copy(m->specular_color, mesh->specular_color);
 	mesh->specular_power = m->specular_power;
@@ -579,6 +689,7 @@ static struct bone *add_bone(struct model *model, struct pol *pol, struct pol_bo
 	bone->name = strdup(pol_bone->name);
 	bone->index = model->nr_bones;
 	bone->parent = parent ? parent->index : -1;
+	bone->bound_radius = -1.0f;
 
 	glm_quat_mat4(pol_bone->rotq, bone->inverse_bind_matrix);
 	glm_translate(bone->inverse_bind_matrix, pol_bone->pos);
@@ -607,6 +718,9 @@ static struct pol *load_pol_with_opr(struct archive *aar, const char *path)
 		archive_free_data(pol_file);
 		return NULL;
 	}
+	pol->scale = 1.0f;
+	glm_vec3_zero(pol->offset);
+	pol->shadow_bone_radius = 0.1f;
 	archive_free_data(pol_file);
 
 	struct archive_data *opr_file = RE_get_aar_entry(aar, path, basename, ".opr");
@@ -637,45 +751,95 @@ static void init_sphere_material_gl(struct material *material, const uint8_t col
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
 	glBindTexture(GL_TEXTURE_2D, 0);
+	material->color_maps_opaque = (color[3] == 255);
+	material->blend_texture_opaque = false;
 }
 
-static void load_model_materials_from_pol(struct model *model, struct pol *pol, struct amt *amt, struct archive *aar, const char *path, enum RE_plugin_version version, const int *material_offsets, bool reset_only)
+// Gets the base and blend materials for the triangles of mesh m whose material
+// group index is index. *blend is NULL if there is no texture blending.
+static void resolve_mesh_material(struct pol *pol, struct pol_mesh *m, uint32_t index,
+		struct pol_material_group **base, struct pol_material_group **blend)
 {
-	for (uint32_t i = 0; i < pol->nr_materials; i++) {
-		if (pol->materials[i].nr_children == 0) {
-			int idx = material_offsets[i];
-			if (idx >= model->nr_materials)
-				continue;
-			if (reset_only)
-				reload_material_textures(&model->materials[idx], &pol->materials[i].m, aar, path, NULL);
-			else
-				init_material(&model->materials[idx], &pol->materials[i].m, amt, aar, path, version);
+	struct pol_material_group *top = &pol->materials[m->material];
+	struct pol_material_group *mg = top;
+	if (top->nr_children)
+		mg = &top->children[index < top->nr_children ? index : 0];
+	*blend = NULL;
+
+	// SealEngine blends textures only for a mesh that has both blend UVs and
+	// blend weights. A leaf sub-material does not supply the pair of materials
+	// for it. The children of the top-level material do.
+	if (m->blend_uvs && m->blend_weights) {
+		struct pol_material_group *pair = mg->nr_children ? mg : top;
+		if (pair->nr_children) {
+			*base = &pair->children[0];
+			if (pair->nr_children >= 2)
+				*blend = &pair->children[1];
+			return;
+		}
+	}
+	*base = mg->nr_children ? &mg->children[0] : mg;
+}
+
+// The materials of a model: one for each pair of base and blend materials that
+// its meshes use.
+struct material_map {
+	struct material_pair { struct pol_material_group *base, *blend; } *pairs;
+	int nr_pairs;
+};
+
+static int material_map_get(struct material_map *map, struct pol *pol, struct pol_mesh *m, uint32_t index)
+{
+	struct material_pair p;
+	resolve_mesh_material(pol, m, index, &p.base, &p.blend);
+	for (int i = 0; i < map->nr_pairs; i++) {
+		if (map->pairs[i].base == p.base && map->pairs[i].blend == p.blend)
+			return i;
+	}
+	map->pairs = xrealloc_array(map->pairs, map->nr_pairs, map->nr_pairs + 1, sizeof(*map->pairs));
+	map->pairs[map->nr_pairs] = p;
+	return map->nr_pairs++;
+}
+
+static bool mesh_is_drawn(struct pol *pol, struct pol_mesh *m)
+{
+	return m && strcmp(m->name, "collision") && m->material < pol->nr_materials;
+}
+
+static uint32_t mesh_nr_material_groups(struct pol *pol, struct pol_mesh *m)
+{
+	uint32_t n = pol->materials[m->material].nr_children;
+	return n ? n : 1;
+}
+
+static void material_map_init(struct material_map *map, struct pol *pol)
+{
+	*map = (struct material_map){0};
+	for (uint32_t i = 0; i < pol->nr_meshes; i++) {
+		struct pol_mesh *m = pol->meshes[i];
+		if (!mesh_is_drawn(pol, m))
 			continue;
-		}
-		for (uint32_t j = 0; j < pol->materials[i].nr_children; j++) {
-			int idx = material_offsets[i] + j;
-			if (idx >= model->nr_materials)
-				continue;
-			struct pol_material_group *child = &pol->materials[i].children[j];
-			if (child->nr_children >= 2) {
-				bool ok = reset_only
-					? reload_material_textures(&model->materials[idx], &child->children[0].m, aar, path, NULL)
-					: init_material(&model->materials[idx], &child->children[0].m, amt, aar, path, version);
-				if (ok && child->children[1].m.textures[COLOR_MAP]) {
-					model->materials[idx].blend_texture =
-						load_texture(aar, path, child->children[1].m.textures[COLOR_MAP], NULL);
-					if (!reset_only) {
-						glm_vec2_copy(child->children[1].m.uv_tiling,
-							model->materials[idx].blend_uv_tiling);
-					}
-				}
-			} else {
-				if (reset_only)
-					reload_material_textures(&model->materials[idx], &child->m, aar, path, NULL);
-				else
-					init_material(&model->materials[idx], &child->m, amt, aar, path, version);
-			}
-		}
+		for (uint32_t j = 0; j < mesh_nr_material_groups(pol, m); j++)
+			material_map_get(map, pol, m, j);
+	}
+}
+
+static void load_model_materials_from_pol(struct model *model, struct material_map *map, struct amt *amt, struct archive *aar, const char *path, enum RE_plugin_version version, bool reset_only)
+{
+	for (int i = 0; i < map->nr_pairs && i < model->nr_materials; i++) {
+		struct material *material = &model->materials[i];
+		struct pol_material *base = &map->pairs[i].base->m;
+		struct pol_material *blend = map->pairs[i].blend ? &map->pairs[i].blend->m : NULL;
+		bool ok = reset_only
+			? reload_material_textures(material, base, aar, path, NULL)
+			: init_material(material, base, amt, aar, path, version);
+		if (!ok || !blend || !blend->textures[COLOR_MAP])
+			continue;
+		bool blend_opaque = false;
+		material->blend_texture = load_texture_ex(aar, path, blend->textures[COLOR_MAP], NULL, &blend_opaque);
+		material->blend_texture_opaque = blend_opaque;
+		if (!reset_only)
+			glm_vec2_copy(blend->uv_tiling, material->blend_uv_tiling);
 	}
 }
 
@@ -699,6 +863,10 @@ struct model *model_load(struct archive *aar, const char *path, enum RE_plugin_v
 
 	struct model *model = xcalloc(1, sizeof(struct model));
 	model->path = strdup(path);
+	model->scale = pol->scale > 0.0f ? pol->scale : 1.0f;
+	glm_vec3_copy(pol->offset, model->offset);
+	model->shadow_bone_radius = pol->shadow_bone_radius;
+	glm_aabb_invalidate(model->unweighted_aabb);
 
 	// Bones
 	if (pol->nr_bones > 0) {
@@ -716,16 +884,11 @@ struct model *model_load(struct archive *aar, const char *path, enum RE_plugin_v
 	}
 
 	// Materials
-	int *material_offsets = xmalloc(pol->nr_materials * sizeof(int));
-	for (uint32_t i = 0; i < pol->nr_materials; i++) {
-		material_offsets[i] = model->nr_materials;
-		if (pol->materials[i].nr_children)
-			model->nr_materials += pol->materials[i].nr_children;
-		else
-			model->nr_materials++;
-	}
+	struct material_map material_map;
+	material_map_init(&material_map, pol);
+	model->nr_materials = material_map.nr_pairs;
 	model->materials = xcalloc(model->nr_materials, sizeof(struct material));
-	load_model_materials_from_pol(model, pol, amt, aar, path, version, material_offsets, false);
+	load_model_materials_from_pol(model, &material_map, amt, aar, path, version, false);
 
 	// Meshes
 	struct pol_mesh **hd_meshes = xmalloc(pol->nr_meshes * sizeof(*hd_meshes));
@@ -746,14 +909,9 @@ struct model *model_load(struct archive *aar, const char *path, enum RE_plugin_v
 			WARNING("%s: mesh \"%s\" has out-of-range material %u", model->path, pol->meshes[i]->name, pol->meshes[i]->material);
 			continue;
 		}
-		struct pol_material_group *mg = &pol->materials[pol->meshes[i]->material];
-		int m_off = material_offsets[pol->meshes[i]->material];
-		if (mg->nr_children == 0) {
-			add_mesh(model, pol->meshes[i], 0, m_off, version);
-			continue;
-		}
-		for (uint32_t j = 0; j < mg->nr_children; j++) {
-			add_mesh(model, pol->meshes[i], j, m_off + j, version);
+		for (uint32_t j = 0; j < mesh_nr_material_groups(pol, pol->meshes[i]); j++) {
+			int material = material_map_get(&material_map, pol, pol->meshes[i], j);
+			add_mesh(model, pol->meshes[i], j, material, version);
 		}
 	}
 
@@ -763,7 +921,7 @@ struct model *model_load(struct archive *aar, const char *path, enum RE_plugin_v
 
 	pol_compute_aabb(pol, model->aabb);
 
-	free(material_offsets);
+	free(material_map.pairs);
 	if (amt)
 		amt_free(amt);
 	pol_free(pol);
@@ -845,11 +1003,18 @@ static void init_sphere_mesh(struct mesh *mesh)
 	mesh->flags = MESH_NOLIGHTING;
 	mesh->has_light_map = false;
 	mesh->has_vertex_colors = false;
+	mesh->vertex_alpha_opaque = true;
 	mesh->has_normal_map = false;
 	mesh->has_bones = false;
 	mesh->has_blend = false;
 	mesh->nr_vertices = nr_vertices;
 	mesh->nr_indices = nr_indices;
+	mesh->aabb[0][0] = -1.0f;
+	mesh->aabb[0][1] = -1.0f;
+	mesh->aabb[0][2] = -1.0f;
+	mesh->aabb[1][0] = 1.0f;
+	mesh->aabb[1][1] = 1.0f;
+	mesh->aabb[1][2] = 1.0f;
 	glGenVertexArrays(1, &mesh->vao);
 	glBindVertexArray(mesh->vao);
 	glGenBuffers(1, &mesh->attr_buffer);
@@ -874,6 +1039,9 @@ static void init_sphere_mesh(struct mesh *mesh)
 struct model *model_create_sphere(int r, int g, int b, int a)
 {
 	struct model *model = xcalloc(1, sizeof(struct model));
+	model->scale = 1.0f;
+	model->shadow_bone_radius = 0.1f;
+	glm_aabb_invalidate(model->unweighted_aabb);
 
 	model->nr_meshes = 1;
 	model->meshes = xcalloc(1, sizeof(struct mesh));
@@ -906,7 +1074,7 @@ static void reset_pol_mesh_gl(struct model *model, struct pol_mesh *m, uint32_t 
 	if (*mesh_idx >= model->nr_meshes)
 		return;
 	struct mesh_vertex_layout vl;
-	if (!build_pol_mesh_vertex_buffer(model, m, material_group_index, material, &vl))
+	if (!build_pol_mesh_vertex_buffer(model, m, material_group_index, material, &vl, NULL))
 		return;
 	struct mesh *mesh = &model->meshes[(*mesh_idx)++];
 	clear_mesh_gl_handles(mesh);
@@ -938,34 +1106,21 @@ void model_reset_gl(struct model *model, struct archive *aar, enum RE_plugin_ver
 	if (!pol)
 		return;
 
-	int *material_offsets = xmalloc(pol->nr_materials * sizeof(int));
-	int total_materials = 0;
-	for (uint32_t i = 0; i < pol->nr_materials; i++) {
-		material_offsets[i] = total_materials;
-		if (pol->materials[i].nr_children)
-			total_materials += pol->materials[i].nr_children;
-		else
-			total_materials++;
-	}
-	load_model_materials_from_pol(model, pol, NULL, aar, model->path, version, material_offsets, true);
+	struct material_map material_map;
+	material_map_init(&material_map, pol);
+	load_model_materials_from_pol(model, &material_map, NULL, aar, model->path, version, true);
 
 	int mesh_idx = 0;
 	for (uint32_t i = 0; i < pol->nr_meshes; i++) {
-		if (!pol->meshes[i] || !strcmp(pol->meshes[i]->name, "collision"))
+		if (!mesh_is_drawn(pol, pol->meshes[i]))
 			continue;
-		if (pol->meshes[i]->material >= pol->nr_materials)
-			continue;
-		struct pol_material_group *mg = &pol->materials[pol->meshes[i]->material];
-		int m_off = material_offsets[pol->meshes[i]->material];
-		if (mg->nr_children == 0) {
-			reset_pol_mesh_gl(model, pol->meshes[i], 0, m_off, &mesh_idx);
-			continue;
+		for (uint32_t j = 0; j < mesh_nr_material_groups(pol, pol->meshes[i]); j++) {
+			int material = material_map_get(&material_map, pol, pol->meshes[i], j);
+			reset_pol_mesh_gl(model, pol->meshes[i], j, material, &mesh_idx);
 		}
-		for (uint32_t j = 0; j < mg->nr_children; j++)
-			reset_pol_mesh_gl(model, pol->meshes[i], j, m_off + j, &mesh_idx);
 	}
 
-	free(material_offsets);
+	free(material_map.pairs);
 	pol_free(pol);
 }
 
@@ -1021,19 +1176,26 @@ static struct mot *mot_load(const char *name, struct model *model, struct archiv
 	return mot;
 }
 
-struct motion *motion_load(const char *name, struct RE_instance *instance, struct archive *aar)
+struct mot *model_get_motion(struct model *model, struct archive *aar, enum RE_plugin_version version, const char *name)
 {
-	struct model *model = instance->model;
 	if (!model || !model->mot_cache)
 		return NULL;
 	struct mot *mot = ht_get(model->mot_cache, name, NULL);
 	if (!mot) {
-		enum RE_plugin_version version = instance->plugin ? instance->plugin->version : RE_REIGN_PLUGIN;
 		mot = mot_load(name, model, aar, version);
 		if (!mot)
 			return NULL;
 		ht_put(model->mot_cache, name, mot);
 	}
+	return mot;
+}
+
+struct motion *motion_load(const char *name, struct RE_instance *instance, struct archive *aar)
+{
+	enum RE_plugin_version version = instance->plugin ? instance->plugin->version : RE_REIGN_PLUGIN;
+	struct mot *mot = model_get_motion(instance->model, aar, version, name);
+	if (!mot)
+		return NULL;
 	struct motion *motion = xcalloc(1, sizeof(struct motion));
 	motion->instance = instance;
 	motion->mot = mot;

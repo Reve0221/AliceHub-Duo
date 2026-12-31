@@ -26,6 +26,8 @@ import tempfile
 import unittest
 import zlib
 
+from native_harness import LINK_STUBS
+
 ROOT = Path(__file__).resolve().parents[2]
 LIBSYS4_INC = ROOT / "subprojects/libsys4/include"
 LIBSYS4_SRC = ROOT / "subprojects/libsys4/src"
@@ -46,7 +48,7 @@ def compile_and_run(c_source: str, extra_sources=None, extra_flags=None, extra_l
             str(src),
             *[str(p) for p in (extra_sources or [])],
             *(extra_libs or []),
-            "-lz", "-lm", "-o", str(exe),
+            "-lz", "-lm", *LINK_STUBS, "-o", str(exe),
         ]
         res_c = subprocess.run(cmd, capture_output=True, text=True)
         if res_c.returncode != 0:
@@ -1241,8 +1243,16 @@ enum ain_data_type array_type(enum ain_data_type t) { return t; }
 
 /* Real headers + minimal non-inline sprite stubs for CharSpriteManager & PassRegister */
 #include "sprite.h"
+#include "xsystem4.h"
+struct config config = { .view_width = 800, .view_height = 600 };
 bool scene_is_dirty = false;
 bool game_rance02_mg = false;
+int gfx_get_modifier_font_scale(void) { return 100; }
+int gfx_get_letter_spacing_pct(void) { return 100; }
+int gfx_get_line_spacing_pct(void) { return 100; }
+float gfx_scale_line_pitch(float pitch) { return pitch; }
+int gfx_overflow_guard_enabled(void) { return 1; }
+void gfx_register_font_scale_refresh_callback(void (*cb)(void)) { (void)cb; }
 const char *display_utf0(const char *s) { return s ? s : ""; }
 bool save_symbols_equal(const char *a, const char *b) { return a && b && strcmp(a, b) == 0; }
 void scene_register_sprite(struct sprite *sp) { (void)sp; }
@@ -1778,7 +1788,7 @@ FILE *atomic_save_open(const char *path, const char *mode, char **tmp_out) { *tm
 void atomic_save_abort(FILE *f, char *tmp) { if (f) fclose(f); free(tmp); }
 bool atomic_save_commit(FILE *f, const char *path, char *tmp, bool backup) { (void)path;(void)backup; if (f) fclose(f); free(tmp); return true; }
 
-struct gsave_str_ctx { bool src_is_gbk; bool src_is_utf8; bool dst_is_gbk; bool raw_lookup_keys; };
+struct gsave_str_ctx { bool src_is_gbk; bool src_is_utf8; bool dst_is_gbk; bool raw_lookup_keys; bool event_keys; };
 static struct string *save_decode_gsave_string(const char *s, size_t n, const struct gsave_str_ctx *c) { (void)c; return make_string(s, n); }
 static bool gsave_struct_matches(struct ain_struct *st, const char *n, struct gsave_record *r, struct gsave *s, struct gsave_struct_def *sd) {
     (void)r;(void)s;(void)sd; return st && st->name && n && strcmp(st->name, n) == 0;

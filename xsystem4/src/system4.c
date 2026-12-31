@@ -28,16 +28,18 @@
 #include <math.h>
 #include <limits.h>
 #include <stdatomic.h>
+#include <signal.h>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
-#include <signal.h>
-#if !defined(__SWITCH__)
+#if !defined(__SWITCH__) && !defined(__EMSCRIPTEN__) && !defined(__vita__) && !defined(ALICEHUB_OHOS)
 #define HAVE_POSIX_CRASH_HANDLER
-#ifndef ALICEHUB_IOS
+#if !defined(ALICEHUB_IOS) && !defined(ALICEHUB_OHOS)
 #ifdef ALICEHUB_MACOS
 #include <sys/ucontext.h>
+#if defined(__aarch64__)
 #include <mach/arm/thread_status.h>
+#endif
 #else
 #include <ucontext.h>
 #endif
@@ -48,11 +50,13 @@
 #endif
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <jni.h>
+#include "render_test.h"
 #endif
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 #include <pthread.h>
 #endif
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_VITA)
 #include <setjmp.h>
 #endif
 #if defined(__SWITCH__) || defined(ALICEHUB_LINUX)
@@ -79,11 +83,14 @@
 #include "system4/utfsjis.h"
 
 #include "xsystem4.h"
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 #include "xsystem4_main.h"
+#ifdef ALICEHUB_IOS
 extern int optreset;
+#endif
 void asset_manager_fini(void);
 void audio_end_session(void);
+void parts_cg_async_shutdown(void);
 void vm_end_session(void);
 #endif
 #include "asset_manager.h"
@@ -102,6 +109,10 @@ void apply_game_specific_hacks(struct ain *ain);
 void parts_set_mixed_display_text(bool enable);
 void parts_set_allow_mixed_display_text(bool allow);
 void parts_configure_switch_memory_budgets(bool applet_mode);
+void sprite_cg_cache_configure_switch_budget(bool applet_mode);
+#if defined(__SWITCH__) || defined(ALICEHUB_VITA)
+void parts_cg_async_shutdown(void);
+#endif
 
 #ifdef __ANDROID__
 static pthread_t android_sdl_main_thread;
@@ -127,6 +138,53 @@ static int android_clean_return(int code)
 	mixer_set_app_backgrounded(true);
 	gfx_android_fini();
 	return code;
+}
+
+// One SDL invocation per process. Only phase changes cross JNI during the run.
+struct render_ui {
+	JNIEnv *env;
+	jobject activity;
+	jmethodID phase;
+};
+
+static void notify_render_phase(void *userdata, int phase)
+{
+	struct render_ui *ui = userdata;
+	(*ui->env)->CallVoidMethod(ui->env, ui->activity, ui->phase, (jint)phase);
+}
+
+static int android_render_test(const char *resolution, const char *load)
+{
+	int height = !strcmp(resolution, "720") ? 720 : !strcmp(resolution, "1080") ? 1080 :
+		!strcmp(resolution, "1440") ? 1440 : 0;
+	int sprites = !strcmp(load, "24") ? 24 : !strcmp(load, "96") ? 96 :
+		!strcmp(load, "384") ? 384 : 0;
+	if (!height || !sprites)
+		return 1;
+	JNIEnv *env = SDL_AndroidGetJNIEnv();
+	jobject activity = SDL_AndroidGetActivity();
+	if (!env || !activity)
+		return 1;
+	jclass cls = (*env)->GetObjectClass(env, activity);
+	jmethodID phase = (*env)->GetMethodID(env, cls, "onRenderTestPhase", "(I)V");
+	if (!phase)
+		return 1;
+	jmethodID done = (*env)->GetMethodID(env, cls, "onRenderTestComplete", "([ILjava/lang/String;)V");
+	struct render_ui ui = { env, activity, phase };
+	static struct render_report report;
+	if (!done || render_test_run(height, sprites, &report, notify_render_phase, &ui) ||
+	    (*env)->ExceptionCheck(env) || !report.count)
+		return 1;
+	jsize size = report.count * FIELDS;
+	jintArray trace = (*env)->NewIntArray(env, size);
+	if (!trace)
+		return 1;
+	(*env)->SetIntArrayRegion(env, trace, 0, size, report.samples);
+	jstring renderer = (*env)->NewStringUTF(env, report.renderer);
+	if (!renderer)
+		return 1;
+	(*env)->CallVoidMethod(env, activity, done, trace, renderer);
+	return (*env)->ExceptionCheck(env) ? 1 : 0;
 }
 
 static SDL_LogOutputFunction android_prev_sdl_log_fn = NULL;
@@ -189,10 +247,43 @@ static void android_init_dev_logging(int argc, char **argv)
 }
 #endif
 
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 static _Thread_local jmp_buf *ios_exit_target;
 static int ios_exit_code;
 static struct ain *ios_program;
+#ifdef ALICEHUB_OHOS
+static pthread_mutex_t ohos_last_error_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char ohos_last_error[1024];
+
+static void ohos_record_last_error(const char *msg)
+{
+	if (!msg || !msg[0])
+		return;
+	const char *reason = !strncmp(msg, "*ERROR*(", 8) ? strstr(msg, "): ") : NULL;
+	pthread_mutex_lock(&ohos_last_error_mutex);
+	if (ohos_last_error[0] == '\0')
+		snprintf(ohos_last_error, sizeof(ohos_last_error), "%s", reason ? reason + 3 : msg);
+	pthread_mutex_unlock(&ohos_last_error_mutex);
+}
+
+static bool ohos_has_last_error(void)
+{
+	pthread_mutex_lock(&ohos_last_error_mutex);
+	bool has = ohos_last_error[0] != '\0';
+	pthread_mutex_unlock(&ohos_last_error_mutex);
+	return has;
+}
+
+__attribute__((visibility("default")))
+const char *xsystem4_get_last_error(void)
+{
+	static _Thread_local char tls_copy[1024];
+	pthread_mutex_lock(&ohos_last_error_mutex);
+	snprintf(tls_copy, sizeof(tls_copy), "%s", ohos_last_error);
+	pthread_mutex_unlock(&ohos_last_error_mutex);
+	return tls_copy;
+}
+#endif
 
 static void ios_exit_handler(int code)
 {
@@ -200,6 +291,14 @@ static void ios_exit_handler(int code)
 		ios_exit_code = code;
 		longjmp(*ios_exit_target, 1);
 	}
+#ifdef ALICEHUB_OHOS
+	/* Never fall through to process-wide exit() from a background worker thread;
+	 * signal the engine loop to unwind cleanly and exit only this worker thread. */
+	if (code != 0)
+		ohos_record_last_error("Engine worker exited unexpectedly");
+	input_request_force_quit();
+	pthread_exit(NULL);
+#endif
 }
 #endif
 
@@ -234,7 +333,7 @@ struct config config = {
 	.font_paths = { NULL, NULL },
 };
 
-#if defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_VITA)
 static void reset_config(void)
 {
 	free(config.game_name);
@@ -1074,6 +1173,11 @@ static void usage(void)
 	puts("        --save-folder    Override save folder location");
 	puts("        --save-format    Specify the resume save file format. rsm (default) or json");
 	puts("        --encoding       Override script text encoding: auto (default), sjis, gbk, or utf8");
+	puts("        --fullscreen     Start in fullscreen mode");
+#ifdef ALICEHUB_WINDOWS
+	puts("       xsystem4 --check-opengl");
+	puts("       xsystem4 --render-benchmark[=quick|standard|high] [--benchmark-out <path>]");
+#endif
 #ifdef DEBUGGER_ENABLED
 	puts("        --nodebug        Disable debugger");
 	puts("        --debug          Start in debugger");
@@ -1106,6 +1210,7 @@ enum {
 	LOPT_SAVE_FOLDER,
 	LOPT_SAVE_FORMAT,
 	LOPT_ENCODING,
+	LOPT_FULLSCREEN,
 #ifdef DEBUGGER_ENABLED
 	LOPT_NODEBUG,
 	LOPT_DEBUG,
@@ -1363,7 +1468,7 @@ static void write_crash_report(const char *kind, const char *msg, int sig,
 		cbuf_put_hex(crash_report_buf, cap, &off, si ? (uint64_t)(uintptr_t)si->si_addr : 0, 16);
 		cbuf_puts(crash_report_buf, cap, &off, "\n");
 
-#ifndef ALICEHUB_IOS
+#if !defined(ALICEHUB_IOS) && !defined(ALICEHUB_OHOS)
 		ucontext_t *uc = (ucontext_t *)ucontext_ptr;
 		if (uc) {
 #if defined(ALICEHUB_MACOS) && defined(__aarch64__)
@@ -1376,6 +1481,16 @@ static void write_crash_report(const char *kind, const char *msg, int sig,
 				cbuf_put_hex(crash_report_buf, cap, &off, arm_thread_state64_get_sp(uc->uc_mcontext->__ss), 16);
 				cbuf_puts(crash_report_buf, cap, &off, " FP=0x");
 				cbuf_put_hex(crash_report_buf, cap, &off, arm_thread_state64_get_fp(uc->uc_mcontext->__ss), 16);
+				cbuf_puts(crash_report_buf, cap, &off, "\n");
+			}
+#elif defined(ALICEHUB_MACOS) && defined(__x86_64__)
+			if (uc->uc_mcontext) {
+				cbuf_puts(crash_report_buf, cap, &off, "Registers   : RIP=0x");
+				cbuf_put_hex(crash_report_buf, cap, &off, (uint64_t)uc->uc_mcontext->__ss.__rip, 16);
+				cbuf_puts(crash_report_buf, cap, &off, " RSP=0x");
+				cbuf_put_hex(crash_report_buf, cap, &off, (uint64_t)uc->uc_mcontext->__ss.__rsp, 16);
+				cbuf_puts(crash_report_buf, cap, &off, " RBP=0x");
+				cbuf_put_hex(crash_report_buf, cap, &off, (uint64_t)uc->uc_mcontext->__ss.__rbp, 16);
 				cbuf_puts(crash_report_buf, cap, &off, "\n");
 			}
 #elif defined(__aarch64__)
@@ -1516,6 +1631,7 @@ static uint8_t crash_alt_stack_mem[65536];
 static const int crash_signals[] = { SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL };
 #define NR_CRASH_SIGNALS (sizeof(crash_signals) / sizeof(crash_signals[0]))
 static struct sigaction old_sigactions[NR_CRASH_SIGNALS];
+static bool crash_handlers_installed = false;
 
 static void crash_signal_handler(int sig, siginfo_t *info, void *ucontext)
 {
@@ -1594,11 +1710,20 @@ static void install_crash_signal_handlers(void)
 	for (size_t i = 0; i < NR_CRASH_SIGNALS; i++) {
 		sigaction(crash_signals[i], &sa, &old_sigactions[i]);
 	}
+	crash_handlers_installed = true;
 }
 #endif
 
 static void error_handler(const char *msg)
 {
+#ifdef ALICEHUB_OHOS
+	ohos_record_last_error(msg);
+	if (!ios_exit_target) {
+		/* Avoid racing on static crash_report_buf / VM state from a worker thread. */
+		input_request_force_quit();
+		return;
+	}
+#endif
 #if defined(__SWITCH__) || defined(ALICEHUB_LINUX)
 	if (msg) {
 		const char *reason = !strncmp(msg, "*ERROR*(", 8) ? strstr(msg, "): ") : NULL;
@@ -1623,7 +1748,7 @@ static void error_handler(const char *msg)
 	vm_format_stack_trace(dialog_msg + off, sizeof(dialog_msg) - off, false);
 	const char *no_box = getenv("XSYSTEM4_NO_ERROR_BOX");
 	bool show_box = !no_box || !*no_box || !strcmp(no_box, "0");
-#if !defined(__ANDROID__) && !defined(_WIN32) && !defined(ALICEHUB_IOS) && !defined(ALICEHUB_MACOS)
+#if !defined(__ANDROID__) && !defined(_WIN32) && !defined(ALICEHUB_IOS) && !defined(ALICEHUB_MACOS) && !defined(ALICEHUB_OHOS)
 	if (show_box) {
 		const char *disp = getenv("DISPLAY");
 		const char *wayland = getenv("WAYLAND_DISPLAY");
@@ -1634,6 +1759,9 @@ static void error_handler(const char *msg)
 			show_box = false;
 		}
 	}
+#endif
+#if defined(ALICEHUB_OHOS) || defined(ALICEHUB_VITA)
+	show_box = false;
 #endif
 #ifdef ALICEHUB_LINUX
 	const char *err_file = getenv("ALICEHUB_ERROR_FILE");
@@ -1748,8 +1876,9 @@ static void init_mai_word_table(void)
 	free(path);
 }
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(ALICEHUB_VITA)
 static jmp_buf switch_startup;
+static int switch_exit_code = 0;
 
 static void switch_startup_error(const char *message)
 {
@@ -1759,15 +1888,16 @@ static void switch_startup_error(const char *message)
 
 static void switch_startup_exit(int code)
 {
-	longjmp(switch_startup, code);
+	switch_exit_code = code;
+	longjmp(switch_startup, code ? code : 1);
 }
 #endif
 
-#ifdef ALICEHUB_MACOS
+#if defined(ALICEHUB_MACOS) || defined(ALICEHUB_WINDOWS)
 #include "modifier_api.h"
 #include "savedata.h"
 /* Offline tools reuse engine serializers without initializing a game or SDL. */
-static int mac_tool(int argc, char **argv)
+static int offline_tool(int argc, char **argv)
 {
     char *json = NULL;
     if (argc == 4 && !strcmp(argv[2], "read-local")) json = modifier_api_read_local_save_summary(argv[3]);
@@ -1776,23 +1906,58 @@ static int mac_tool(int argc, char **argv)
     else if (argc == 6 && !strcmp(argv[2], "write-global")) return modifier_api_write_global_save_mod(argv[3], argv[4], argv[5]) ? 0 : 1;
     else if (argc == 4 && !strcmp(argv[2], "has-state")) return savedata_file_has_xsystem4_only_state(argv[3]) ? 0 : 1;
     else if (argc == 6 && !strcmp(argv[2], "export-pc")) return savedata_export_pc_file_with_ain(argv[3], argv[4], *argv[5] ? argv[5] : NULL) ? 0 : 1;
+#ifdef ALICEHUB_WINDOWS
+    else if (argc == 5 && !strcmp(argv[2], "read-rsm")) json = modifier_api_read_rsm_comments(argv[3], argv[4]);
+    else if (argc == 6 && !strcmp(argv[2], "write-rsm")) return modifier_api_write_rsm_comments(argv[3], argv[4], argv[5]) ? 0 : 1;
+#endif
     if (!json) return 1;
     puts(json); free(json); return 0;
 }
 #endif
 
-#if defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_VITA)
 static int run_xsystem4(int argc, char *argv[])
 #else
 int main(int argc, char *argv[])
 #endif
 {
+#ifdef ALICEHUB_WINDOWS
+	if (argc == 2 && !strcmp(argv[1], "--check-opengl"))
+		return gfx_check_opengl();
+	if (argc > 1 && (!strcmp(argv[1], "--render-benchmark") || !strncmp(argv[1], "--render-benchmark=", 19))) {
+		const char *preset = argv[1][18] == '=' ? argv[1] + 19 : "quick";
+		if (argc != 2 && (argc != 4 || strcmp(argv[2], "--benchmark-out")))
+			return 2;
+		return gfx_run_render_benchmark(preset, argc == 4 ? argv[3] : NULL);
+	}
+#endif
+#ifdef ALICEHUB_WINDOWS
+    if (argc > 1 && !strcmp(argv[1], "--offline-tool")) return argc > 2 ? offline_tool(argc, argv) : 1;
+#endif
 #ifdef ALICEHUB_MACOS
-    if (argc > 2 && !strcmp(argv[1], "--mac-tool")) return mac_tool(argc, argv);
+    if (argc > 2 && !strcmp(argv[1], "--mac-tool")) return offline_tool(argc, argv);
     const char *mac_gamepad = getenv("ALICEHUB_GAMEPAD_JSON");
     if (mac_gamepad) input_set_gamepad_config_json(mac_gamepad);
     const char *mac_ctrl = getenv("ALICEHUB_LONG_PRESS_CTRL");
     input_set_long_press_ctrl(mac_ctrl && !strcmp(mac_ctrl, "1"));
+#endif
+#ifdef ALICEHUB_OHOS
+    const char *ohos_gamepad = getenv("ALICEHUB_GAMEPAD_JSON");
+    if (ohos_gamepad && *ohos_gamepad) input_set_gamepad_config_json(ohos_gamepad);
+    const char *ohos_ctrl = getenv("ALICEHUB_LONG_PRESS_CTRL");
+    if (ohos_ctrl) input_set_long_press_ctrl(!strcmp(ohos_ctrl, "1"));
+#endif
+#ifdef ALICEHUB_WINDOWS
+    if (argc == 3 && !strcmp(argv[1], "--identify-save")) {
+        int version;
+        bool encrypted;
+        const char *kind = savedata_identify_save_file(argv[2], &version, &encrypted);
+        if (version)
+            printf("%s %d %s\n", kind, version, encrypted ? "encrypted" : "plain");
+        else
+            puts(kind);
+        return 0;
+    }
 #endif
 #ifdef __ANDROID__
 	static bool sdl_main_entered = false;
@@ -1803,7 +1968,7 @@ int main(int argc, char *argv[])
 	sdl_main_entered = true;
 	android_init_dev_logging(argc, argv);
 #endif
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(ALICEHUB_VITA)
 	sys_error_handler = switch_startup_error;
 	sys_exit_handler = switch_startup_exit;
 #else
@@ -1827,6 +1992,8 @@ int main(int argc, char *argv[])
 	if (sigsetjmp(android_exit_jmp, 0) != 0)
 		return android_clean_return(android_exit_code);
 	android_exit_jmp_active = 1;
+	if (argc == 4 && !strcmp(argv[1], "--render-test"))
+		return android_clean_return(android_render_test(argv[2], argv[3]));
 #endif
 
 	char *ainfile;
@@ -1857,6 +2024,7 @@ int main(int argc, char *argv[])
 			{ "save-folder",   required_argument, 0, LOPT_SAVE_FOLDER },
 			{ "save-format",   required_argument, 0, LOPT_SAVE_FORMAT },
 			{ "encoding",      required_argument, 0, LOPT_ENCODING },
+			{ "fullscreen",    no_argument,       0, LOPT_FULLSCREEN },
 #ifdef DEBUGGER_ENABLED
 			{ "nodebug",       no_argument,       0, LOPT_NODEBUG },
 			{ "debug",         no_argument,       0, LOPT_DEBUG },
@@ -1927,6 +2095,9 @@ int main(int argc, char *argv[])
 			} else {
 				WARNING("Invalid value for --save-format option: \"%s\"", optarg);
 			}
+			break;
+		case LOPT_FULLSCREEN:
+			config.fullscreen = true;
 			break;
 		case LOPT_ENCODING:
 			if (!strcasecmp(optarg, "auto")) {
@@ -2004,7 +2175,7 @@ int main(int argc, char *argv[])
 	// NOTE: some command line options are handled here so that they
 	//       will override settings from .xsys4rc files
 	if (font_mincho) {
-#if defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_VITA)
 		free(config.font_paths[FONT_MINCHO]);
 		config.font_paths[FONT_MINCHO] = xstrdup(font_mincho);
 #else
@@ -2012,7 +2183,7 @@ int main(int argc, char *argv[])
 #endif
 	}
 	if (font_gothic) {
-#if defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_VITA)
 		free(config.font_paths[FONT_GOTHIC]);
 		config.font_paths[FONT_GOTHIC] = xstrdup(font_gothic);
 #else
@@ -2020,7 +2191,7 @@ int main(int argc, char *argv[])
 #endif
 	}
 	if (font_fnl) {
-#if defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_VITA)
 		free(config.fnl_path);
 		config.fnl_path = xstrdup(font_fnl);
 #else
@@ -2067,23 +2238,26 @@ int main(int argc, char *argv[])
 	}
 	free(ainfile);
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(ALICEHUB_VITA)
 	sys_error_handler = error_handler;
 	sys_exit_handler = NULL;
+#endif
+#ifdef __SWITCH__
 	parts_configure_switch_memory_budgets(switch_is_applet_mode());
+	sprite_cg_cache_configure_switch_budget(switch_is_applet_mode());
 #endif
 	if (audit) {
 		ain_audit(stdout, ain);
 		ain_free(ain);
 		return 0;
 	}
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	ios_program = ain;
 #endif
 
 	mkdir_p(config.save_dir);
 	savedir_begin_memory_session();
-#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS)
+#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && !defined(ALICEHUB_OHOS)
 	static bool mem_cleanup_registered = false;
 	if (!mem_cleanup_registered) {
 		atexit(savedir_cleanup_memory_saves);
@@ -2119,19 +2293,22 @@ int main(int argc, char *argv[])
 	int exec_rc = vm_execute_ain(ain);
 #ifdef __ANDROID__
 	return android_clean_return(exec_rc);
-#elif defined(ALICEHUB_IOS)
+#elif defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	return exec_rc;
 #else
 	sys_exit(exec_rc);
 #endif
 }
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(ALICEHUB_VITA)
 int alicehub_switch_engine_main(int argc, char *argv[])
 {
 	optind = 0;
+	switch_exit_code = 0;
 	if (!setjmp(switch_startup)) {
 		int result = run_xsystem4(argc, argv);
+		parts_cg_async_shutdown();
+		mixer_flush_state(true);
 		clear_preloaded_ain();
 		savedir_cleanup_memory_saves();
 		sys_error_handler = NULL;
@@ -2140,6 +2317,8 @@ int alicehub_switch_engine_main(int argc, char *argv[])
 		set_utf8_release(false);
 		return result;
 	}
+	parts_cg_async_shutdown();
+	mixer_flush_state(true);
 	clear_preloaded_ain();
 	savedir_cleanup_memory_saves();
 	sys_error_handler = NULL;
@@ -2149,27 +2328,85 @@ int alicehub_switch_engine_main(int argc, char *argv[])
 	resolved_ain_path = NULL;
 	reset_config();
 	set_utf8_release(false);
-	return 1;
+	return switch_exit_code;
 }
-#elif defined(ALICEHUB_IOS)
+#elif defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
+#ifdef ALICEHUB_OHOS
+__attribute__((visibility("default")))
+#endif
 int xsystem4_main(int argc, char **argv)
 {
 	jmp_buf target;
 	ios_exit_target = &target;
 	sys_exit_handler = ios_exit_handler;
+#ifdef ALICEHUB_OHOS
+	pthread_mutex_lock(&ohos_last_error_mutex);
+	ohos_last_error[0] = '\0';
+	pthread_mutex_unlock(&ohos_last_error_mutex);
+	optind = 0;
+#else
 	optind = optreset = 1;
+#endif
 	reset_config();
 	set_utf8_release(false);
+	input_clear_force_quit_request();
 	if (setjmp(target) == 0)
 		ios_exit_code = run_xsystem4(argc, argv);
+#ifdef ALICEHUB_OHOS
+	if (ios_exit_code == 0 && ohos_has_last_error())
+		ios_exit_code = 1;
+	/* Stop OHAudio & async CG worker threads first while sys_exit_handler still
+	 * intercepts worker errors via pthread_exit() and protects teardown from
+	 * falling through to process-wide exit() inside the single-process OHOS app.
+	 * Guard each major teardown stage independently so an error in an earlier
+	 * step (e.g. background save flush during vm_end_session) never skips
+	 * input_end_session(), gfx_fini()/SDL_Quit(), vm_clock_reset(), or ain_free(). */
+	jmp_buf teardown_target;
+	ios_exit_target = &teardown_target;
+	if (setjmp(teardown_target) == 0) {
+		mixer_fini();
+		parts_cg_async_shutdown();
+		ini_abort_parse();
+		audio_end_session();
+	}
+	if (setjmp(teardown_target) == 0) {
+		vm_end_session();
+	}
+	if (setjmp(teardown_target) == 0) {
+		savedir_cleanup_memory_saves();
+		input_end_session();
+	}
+	if (setjmp(teardown_target) == 0) {
+		gfx_fini();
+	}
+	if (setjmp(teardown_target) == 0) {
+		/* Re-reset VM clock after gfx_fini() / SDL_Quit() so a concurrent
+		 * speed update during teardown cannot leave stale Session 1 ticks. */
+		vm_clock_reset(true);
+		asset_manager_fini();
+		clear_preloaded_ain();
+		if (ios_program) {
+			ain_free(ios_program);
+			ios_program = NULL;
+		}
+		free(resolved_ain_path);
+		resolved_ain_path = NULL;
+		reset_config();
+		set_utf8_release(false);
+	}
 	sys_exit_handler = NULL;
 	ios_exit_target = NULL;
+#else
+	sys_exit_handler = NULL;
+	ios_exit_target = NULL;
+	parts_cg_async_shutdown();
 	ini_abort_parse();
 	audio_end_session();
 	vm_end_session();
 	savedir_cleanup_memory_saves();
 	input_end_session();
 	gfx_fini();
+	vm_clock_reset(true);
 	asset_manager_fini();
 	clear_preloaded_ain();
 	if (ios_program) {
@@ -2180,8 +2417,14 @@ int xsystem4_main(int argc, char **argv)
 	resolved_ain_path = NULL;
 	reset_config();
 	set_utf8_release(false);
-	for (size_t i = 0; i < NR_CRASH_SIGNALS; i++)
-		sigaction(crash_signals[i], &old_sigactions[i], NULL);
+#endif
+#ifdef HAVE_POSIX_CRASH_HANDLER
+	if (crash_handlers_installed) {
+		for (size_t i = 0; i < NR_CRASH_SIGNALS; i++)
+			sigaction(crash_signals[i], &old_sigactions[i], NULL);
+		crash_handlers_installed = false;
+	}
+#endif
 	return ios_exit_code;
 }
 #endif

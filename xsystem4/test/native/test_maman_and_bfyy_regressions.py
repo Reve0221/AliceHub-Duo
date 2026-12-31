@@ -6,7 +6,7 @@
    Parts message_type_v8 + -1 empty-queue sentinel, and parts_v2 scrollbar no <= 0 guard.
 4. Heartful Maman backlog text and voice HLL return signatures.
 5. Heartful Maman mixed-encoding speaker labels.
-6. Heartful Maman and Haha Ranman extra-save lookup keys.
+6. Heartful Maman, Haha Ranman and Rance Quest mixed-encoding save lookup keys.
 """
 import unittest
 
@@ -487,12 +487,76 @@ static void check_group(bool modern, char *save_key, char *group, bool expected_
     gsave_free(save);
 }
 
+// Rance Quest Magnum checks the new-version event with A_FIND on restart.
+// A miss reruns the expansion installer, even for an existing World 2 save.
+static void check_rance8_events(char *key, char *stored, char *function_name,
+                                char *expected_key, char *display_text)
+{
+    char *group = "SAVE_SYSTEM_DATA";
+    struct ain_function fn = { .name = function_name };
+    struct ain_variable globals[] = {
+        { .name = "g_aszEventBackup", .type = { .data = AIN_ARRAY_STRING, .rank = 1 } },
+        { .name = "g_label", .type = { .data = AIN_STRING } },
+    };
+    struct ain script = {
+        .version = 6, .nr_globals = 2, .globals = globals,
+        .nr_global_groups = 1, .global_group_names = &group,
+        .nr_functions = 1, .functions = &fn,
+    };
+    ain = &script;
+    struct gsave *save = gsave_create(7, key, 2, group);
+    struct string *value = make_string(stored, strlen(stored));
+    int idx = gsave_add_string(save, value);
+    free_string(value);
+    struct gsave_array arr = {
+        .rank = 1, .dimensions = xmalloc(sizeof(int32_t)),
+        .nr_flat_arrays = 1, .flat_arrays = xcalloc(1, sizeof(struct gsave_flat_array)),
+    };
+    arr.dimensions[0] = 1;
+    arr.flat_arrays[0] = (struct gsave_flat_array) {
+        .type = AIN_STRING, .nr_values = 1, .values = xmalloc(sizeof(struct gsave_array_value)),
+    };
+    arr.flat_arrays[0].values[0] = (struct gsave_array_value){ .type = AIN_STRING, .value = idx };
+    gsave_add_globals_record(save, 2);
+    save->globals[0] = (struct gsave_global) {
+        .name = xstrdup(globals[0].name), .type = AIN_ARRAY_STRING, .value = gsave_add_array(save, &arr),
+    };
+    save->globals[1] = (struct gsave_global) {
+        .name = xstrdup(globals[1].name), .type = AIN_STRING, .value = idx,
+    };
+    int n = 0;
+    assert(load_globals_from_gsave(save, key, group, &n) && n == 2);
+    int slot = heap_alloc_slot(VM_STRING);
+    heap[slot].s = make_string(function_name, strlen(function_name));
+    struct page *events = heap_get_page(global_get(0).i);
+    assert(events && events->nr_vars == 1);
+    assert(!strcmp(heap[events->values[0].i].s->text, expected_key));
+    int found = array_find(events, 0, 1, vm_int(slot), 0, -1);
+    assert(found == (!strcmp(function_name, expected_key) ? 0 : -1));
+    assert(!strcmp(heap[global_get(1).i].s->text, display_text));
+    heap_unref(slot);
+    heap_unref(global_get(0).i);
+    heap_unref(global_get(1).i);
+    gsave_free(save);
+}
+
 int main(void)
 {
     sys4_set_text_gbk(true);
     heap_init();
     heap[0].ref = 1;
-    heap_set_page(0, alloc_page(GLOBAL_PAGE, 0, 1));
+    heap_set_page(0, alloc_page(GLOBAL_PAGE, 0, 2));
+
+    // Same text in two different roles. Only the event key must match the script.
+    char *sjis = "\x83\x41\x83\x8a\x83\x58\x81\x5e\x90\x56\x83\x6f\x81\x5b\x83\x57\x83\x87\x83\x93\x90\xe0\x96\xbe";
+    char *gbk = "\xa5\xa2\xa5\xea\xa5\xb9\xa3\xaf\xd0\xc2\xa5\xd0\xa9\x60\xa5\xb8\xa5\xe7\xa5\xf3\xd5\x68\xc3\xf7";
+    check_rance8_events("RANCE8MAGNUM", sjis, sjis, sjis, gbk);
+    check_rance8_events("RANCE8MAGNUM", gbk, sjis, sjis, gbk);
+    check_rance8_events("RANCE8MAGNUM", "アリス／新バージョン説明", sjis, sjis, gbk);
+    check_rance8_events("RANCE8", sjis, gbk, gbk, gbk);
+    // No matching function: keep literal keys unchanged and leave unseen events unseen.
+    check_rance8_events("RANCE8MAGNUM", sjis, "other", sjis, gbk);
+    check_rance8_events("OTHER", sjis, sjis, gbk, gbk);
 
     game_maman = true;
     check_group(false, "MAMAN_EXTRA", "MAMAN_EXTRA_DATA", true);
@@ -715,6 +779,9 @@ int main(void) {{
 
 struct ain *ain = NULL;
 bool parts_v2 = true;
+static struct parts_context ctx;
+struct parts_context *parts_current = &ctx;
+void parts_engine_dirty(void) {}
 
 static struct parts g_parts[16];
 static bool g_exists[16];
@@ -756,6 +823,7 @@ bool parts_flat_load(struct parts *parts, struct parts_flat *flat, struct string
     (void)parts; (void)flat; (void)name; return false;
 }
 const char *parts_utf8_to_cjk_literal(const char *utf8) { return utf8; }
+const char *parts_utf8_to_cjk_literal_enc(const char *utf8, bool gbk) { (void)gbk; return utf8; }
 void parts_msg_push(struct parts *parts, int type, const char *fmt, ...) {
     (void)parts; (void)type; (void)fmt;
 }
@@ -903,7 +971,9 @@ int main(void) {
 #include "parts/text.c"
 #include "parts/construction.c"
 
+struct config config = {{ .text_x_scale = 1.0f }};
 bool game_evenicle_rance_cn = false;
+bool game_rance03_mg = false;
 bool gfx_text_advance_edges = false;
 static struct string *drawn = NULL;
 static char last_built_text[512];
@@ -915,11 +985,16 @@ void gfx_init_texture_rgba(Texture *t, int w, int h, SDL_Color color) {{
     t->handle = 1; t->w = w; t->h = h; (void)color;
 }}
 void gfx_delete_texture(Texture *t) {{ t->handle = 0; }}
+void gfx_set_draw_clip(const Rectangle *clip) {{ (void)clip; }}
 void gfx_fill_with_alpha(Texture *t, int x, int y, int w, int h, int r, int g, int b, int a) {{
     (void)t; (void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b; (void)a;
 }}
 void gfx_fill_amap(Texture *t, int x, int y, int w, int h, int a) {{
     (void)t; (void)x; (void)y; (void)w; (void)h; (void)a;
+}}
+void gfx_fill_rects_batch(Texture *t, enum gfx_fill_rect_mode mode,
+        const struct gfx_fill_rect *rects, int count) {{
+    (void)t; (void)mode; (void)rects; (void)count;
 }}
 float gfx_size_text(struct text_style *ts, const char *text) {{ (void)ts; (void)text; return 12.0f; }}
 float gfx_render_text_mode(Texture *t, float x, int y, char *text, struct text_style *ts, enum text_render_mode mode) {{
@@ -936,6 +1011,10 @@ float gfx_render_text_core_only(Texture *t, float x, int y, char *ch, struct tex
     string_append_cstr(&drawn, ch, strlen(ch));
     return 12.0f;
 }}
+int gfx_get_letter_spacing_pct(void) {{ return 100; }}
+int gfx_get_line_spacing_pct(void) {{ return 100; }}
+float gfx_scale_line_pitch(float pitch) {{ return pitch; }}
+int gfx_overflow_guard_enabled(void) {{ return 1; }}
 void parts_set_dims(struct parts *parts, struct parts_common *common, int w, int h) {{
     (void)parts; common->w = w; common->h = h;
 }}
@@ -1665,7 +1744,7 @@ bool game_rance7_mg = false;
 bool game_night_remaster, game_evenicle2, game_evenicle2_rance;
 bool game_evenicle, game_evenicle_rance, game_evenicle_gaiden;
 bool game_ixseal, game_oyakorankan, game_tsumamigui3, game_tsumamigui3_jun, game_tsumamigui3_ntr;
-bool game_haharanman, game_rance01, game_rance03, game_rance8, game_rance9;
+bool game_haharanman, game_rance01, game_rance03, game_rance03_mg, game_rance8, game_rance9;
 struct text_style text_sprite_ts;
 
 struct fnl *fnl_open(const char *path) { (void)path; return NULL; }
@@ -1678,6 +1757,10 @@ const char *display_sjis0(const char *sjis) { return sjis ? sjis : ""; }
 void static_library_replace(struct static_library *lib, const char *name, void *fun) {
     (void)lib; (void)name; (void)fun;
 }
+
+Texture *gfx_main_surface(void) { static Texture t; return &t; }
+void gfx_begin_draw_target(Texture *t) { (void)t; }
+void gfx_end_draw_target(void) {}
 
 static struct font_size stub_sizes[64];
 static unsigned stub_nr_sizes = 0;
@@ -1702,7 +1785,7 @@ static float stub_size_char(struct font_size *size, uint32_t code) {
 }
 static bool stub_get_glyph(struct font_size *size, struct glyph *dst, uint32_t code, enum font_weight weight) {
     float adv = stub_size_char(size, code);
-    dst->rect = (Rectangle){ .x = 0, .y = 0, .w = (int)adv, .h = (int)size->size };
+    dst->rect[weight] = (Rectangle){ .x = 0, .y = 0, .w = (int)adv, .h = (int)size->size };
     dst->advance = adv;
     dst->t[weight] = (Texture){ .handle = 1, .w = (int)adv, .h = (int)size->size };
     return true;

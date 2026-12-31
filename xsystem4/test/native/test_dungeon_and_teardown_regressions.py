@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from native_harness import LINK_STUBS
+
 ROOT = Path(__file__).resolve().parents[2]
 LIBSYS4_INC = ROOT / "subprojects/libsys4/include"
 LIBSYS4_SRC = ROOT / "subprojects/libsys4/src"
@@ -49,6 +51,7 @@ def compile_and_run(
             str(src_path),
             *[str(p) for p in (extra_sources or [])],
             *(extra_flags or []),
+            *LINK_STUBS,
             "-o",
             str(bin_path),
         ]
@@ -1352,6 +1355,12 @@ float _gfx_render_text(Texture *t, char *msg, struct text_render_metrics *tm) { 
 int gfx_render_text(Texture *t, float x, int y, char *msg, struct text_style *ts, bool b) { (void)t; (void)x; (void)y; (void)msg; (void)ts; (void)b; return 0; }
 float gfx_size_text(struct text_style *ts, const char *s) { (void)ts; (void)s; return 0.f; }
 float gfx_size_char(struct text_style *ts, const char *c) { (void)ts; (void)c; return 8.f; }
+int gfx_get_modifier_font_scale(void) { return 100; }
+int gfx_get_letter_spacing_pct(void) { return 100; }
+int gfx_get_line_spacing_pct(void) { return 100; }
+float gfx_scale_line_pitch(float pitch) { return pitch; }
+int gfx_overflow_guard_enabled(void) { return 1; }
+void gfx_register_font_scale_refresh_callback(void (*cb)(void)) { (void)cb; }
 float gfx_get_actual_font_size(unsigned f, float s) { (void)f; return s; }
 float gfx_get_actual_font_size_round_down(unsigned f, float s) { (void)f; return s; }
 void gfx_init_texture_rgba(struct texture *t, int w, int h, SDL_Color c) { (void)t; (void)w; (void)h; (void)c; }
@@ -1632,6 +1641,11 @@ int SDL_UnlockMutex(SDL_mutex *m) { (void)m; return 0; }
 Uint32 SDL_GetTicks(void) { return 0; }
 void SDL_Delay(Uint32 ms) { (void)ms; }
 
+int vm_time(void) { return SDL_GetTicks(); }
+void vm_sleep(int ms) { SDL_Delay(ms); }
+void glTexSubImage2D(GLenum t, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *pixels) {}
+void gfx_copy_stretch_blend_amap(Texture *dst, int dx, int dy, int dw, int dh, Texture *src, int sx, int sy, int sw, int sh) {}
+
 const char *display_utf0(const char *s) { return s; }
 char *gamedir_path_icase(const char *p) { (void)p; return NULL; }
 int gfx_init(void) { g_gfx_init_calls++; return 0; }
@@ -1669,6 +1683,14 @@ void gfx_copy_reverse_amap_LR(Texture *d, int dx, int dy, Texture *s, int sx, in
 void gfx_draw_text_to_pmap(Texture *d, int x, int y, char *m) { (void)d; (void)x; (void)y; (void)m; }
 void gfx_draw_text_to_amap(Texture *d, int x, int y, char *m) { (void)d; (void)x; (void)y; (void)m; }
 int gfx_render_text(Texture *d, float x, int y, char *m, struct text_style *ts, bool b) { (void)d; (void)x; (void)y; (void)m; (void)ts; (void)b; return 0; }
+float gfx_size_text(struct text_style *ts, const char *s) { (void)ts; (void)s; return 0.f; }
+float gfx_size_char(struct text_style *ts, const char *c) { (void)ts; (void)c; return 8.f; }
+int gfx_get_modifier_font_scale(void) { return 100; }
+int gfx_get_letter_spacing_pct(void) { return 100; }
+int gfx_get_line_spacing_pct(void) { return 100; }
+float gfx_scale_line_pitch(float pitch) { return pitch; }
+int gfx_overflow_guard_enabled(void) { return 1; }
+void gfx_register_font_scale_refresh_callback(void (*cb)(void)) { (void)cb; }
 bool gfx_set_font_size(unsigned int s) { (void)s; return true; }
 int gfx_get_font_size(void) { return 16; }
 bool gfx_set_font_face(enum font_face f) { (void)f; return true; }
@@ -1740,7 +1762,8 @@ int movie_get_position(struct movie_context *mc) { (void)mc; return 0; }
     def test_video_ios_movie_end_session_wiring_and_syntax_compile(self):
         video_src = (ROOT / "src/video.c").read_text(encoding="utf-8", errors="ignore")
         self.assertIn("void movie_end_session(void);", video_src)
-        self.assertGreaterEqual(video_src.count("movie_end_session();"), 2)
+        self.assertGreaterEqual(video_src.count("movie_end_session();"), 1)
+        self.assertNotIn("goto close_sdl;", video_src)
 
         movie_h = (ROOT / "include/movie.h").read_text(encoding="utf-8", errors="ignore")
         self.assertIn("void movie_end_session(void);", movie_h)

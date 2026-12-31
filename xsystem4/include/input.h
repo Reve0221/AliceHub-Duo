@@ -160,6 +160,9 @@ enum input_emu_cmd {
 	INPUT_EMU_TOGGLE_CURSOR = 3,
 	INPUT_EMU_SCREENSHOT = 4,
 	INPUT_EMU_OPEN_EDITOR = 5,
+	INPUT_EMU_QUICKSAVE = 6,
+	INPUT_EMU_QUICKLOAD = 7,
+	INPUT_EMU_TOGGLE_ABXY_SWAP = 8,
 };
 
 enum input_pad_slot {
@@ -188,18 +191,28 @@ extern bool keyboard_focus;
 
 void input_parts_poll_begin(bool allow_press);
 void input_notify_parts_poll(bool allow_press, bool clicking);
+void input_clear_idle_touch_hover(void);
+void input_suppress_idle_touch_parts_hover(void);
+bool input_is_touch_hover_suppressed(void);
 void input_cancel_long_touch(void);
 void input_end_session(void);
 void input_reset_close_hook(void);
 void input_set_close_hook(bool enabled);
 bool input_get_close_hook(void);
+void input_request_force_quit(void);
+bool input_is_force_quit_requested(void);
+void input_clear_force_quit_request(void);
 bool input_has_system_message(void);
 bool input_pop_system_message(int *message);
 void input_set_touch_ctrl_skip(bool enabled);
 bool input_get_touch_ctrl_skip(void);
+bool input_is_movie_playing(void);
+uint32_t input_get_movie_playback_seq(void);
+bool input_request_movie_skip(void);
 void input_set_long_press_ctrl(bool enabled);
 uint64_t input_get_touch_press_id(void);
 uint64_t input_take_long_touch_click_cancel(void);
+bool input_take_pointer_focus_loss(void);
 
 void handle_window_events(void);
 void handle_events(void);
@@ -230,7 +243,7 @@ void input_set_android_pad_motion(int device_id, float lx, float ly, float rx, f
 		float lt, float rt, float hat_x, float hat_y);
 char *input_get_controller_status_json(void);
 void input_reset_gamepad_cursor(bool visible);
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 bool input_get_switch_cursor(float *norm_x, float *norm_y, bool *clicking);
 #endif
 void mouse_get_pos(int *x, int *y);

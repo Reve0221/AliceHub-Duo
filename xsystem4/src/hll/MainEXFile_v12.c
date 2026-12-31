@@ -22,6 +22,17 @@
 static struct ex **readers;
 static char **reader_paths;
 static int nr_readers;
+static uint64_t mainex_v12_gen = 0;
+
+const struct ex *mainex_v12_get_file(void)
+{
+	return (readers && nr_readers > 1) ? readers[1] : NULL;
+}
+
+uint64_t mainex_v12_get_generation(void)
+{
+	return mainex_v12_gen;
+}
 static char **added_ex_files;
 static int nr_added_ex_files;
 static char **added_ex_texts;
@@ -190,10 +201,12 @@ static void mainex_init(void)
 	if (!config.ex_path) {
 		WARNING("No .ex file found; initializing empty MainEXFile");
 		readers[1] = xcalloc(1, sizeof(struct ex));
+		mainex_v12_gen++;
 		return;
 	}
 	if (!(readers[1] = ex_read_file(config.ex_path)))
 		ERROR("Failed to load main EX file: %s", config.ex_path);
+	mainex_v12_gen++;
 }
 
 static void mainex_fini(void)
@@ -212,6 +225,7 @@ static void mainex_fini(void)
 	nr_readers = 0;
 	free_string_list(&added_ex_files, &nr_added_ex_files);
 	free_string_list(&added_ex_texts, &nr_added_ex_texts);
+	mainex_v12_gen++;
 }
 
 static struct ex *reader(int id)
@@ -518,6 +532,7 @@ static bool mainex_add_cstr(const char *filename)
 	ex_append(readers[1], ex);
 	ex_free(ex);
 	append_string_entry(&added_ex_files, &nr_added_ex_files, filename);
+	mainex_v12_gen++;
 	return true;
 }
 
@@ -537,6 +552,7 @@ static bool mainex_add_text_cstr(const char *filename)
 	ex_append(readers[1], ex);
 	ex_free(ex);
 	append_string_entry(&added_ex_texts, &nr_added_ex_texts, filename);
+	mainex_v12_gen++;
 	return true;
 }
 

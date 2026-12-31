@@ -16,10 +16,17 @@
 
 #include <SDL.h>
 
+#include "system4.h"
 #include "system4/string.h"
 #include "system4/utfsjis.h"
 
 #include "hll.h"
+#if defined(__SWITCH__) || defined(__vita__)
+#include "gfx/gfx.h"
+#include "input.h"
+#include "hub/runtime_menu.h"
+#include "hub/runtime_menu_engines.h"
+#endif
 
 HLL_QUIET_UNIMPLEMENTED( , void, vmDialog, Init, void *imainsystem);
 
@@ -28,7 +35,18 @@ static int vmDialog_MsgBox(struct string *t_string, struct string *string, int t
 	uint32_t flags = (type == 4) ? SDL_MESSAGEBOX_ERROR : 0;
 	char *title = cjk_dialog_text_to_utf8(t_string ? t_string->text : "", t_string ? t_string->size : 0);
 	char *message = cjk_dialog_text_to_utf8(string ? string->text : "", string ? string->size : 0);
+#if defined(__SWITCH__) || defined(__vita__)
+	(void)flags;
+	if (switch_menu4_info_dialog((title && *title) ? title : "xsystem4", message, "OK")) {
+		input_reset_after_runtime_menu();
+		if (!switch_menu_lifecycle_pending())
+			gfx_swap();
+	} else {
+		WARNING("Error displaying dialog overlay: %s", message);
+	}
+#else
 	SDL_ShowSimpleMessageBox(flags, title, message, NULL);
+#endif
 	free(message);
 	free(title);
 	return 1;

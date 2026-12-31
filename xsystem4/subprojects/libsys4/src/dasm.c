@@ -82,7 +82,18 @@ static void dasm_leave_function(struct dasm *dasm)
 
 static void dasm_update(struct dasm *dasm)
 {
-	dasm->instr = dasm_eof(dasm) ? &instructions[0] : dasm_get_instruction(dasm);
+	dasm->instr = &instructions[0];
+	if (!dasm_eof(dasm)) {
+		// An instruction that is cut off by the end of the code section ends
+		// the disassembly.
+		size_t left = dasm->ain->code_size - dasm->addr;
+		if (left >= 2)
+			dasm->instr = dasm_get_instruction(dasm);
+		if (left < 2 || left < 2 + (size_t)dasm->instr->nr_args * 4) {
+			dasm->instr = &instructions[0];
+			dasm->addr = dasm->ain->code_size;
+		}
+	}
 	if (dasm->instr->opcode == FUNC)
 		dasm_enter_function(dasm, dasm_arg(dasm, 0));
 	else if (dasm->instr->opcode == ENDFUNC)

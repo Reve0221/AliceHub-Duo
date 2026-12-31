@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:fillViewport="true">
@@ -64,25 +65,26 @@
                         android:textSize="22sp"
                         android:textStyle="bold" />
 
-                    <LinearLayout
+                    <io.github.kichikuou.xsystem4.ChipFlowLayout
                         android:id="@+id/hub_badge_row"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
+                        app:chipHorizontalSpacing="6dp"
+                        app:chipVerticalSpacing="4dp">
 
                         <TextView
                             android:id="@+id/hub_status"
-                            style="@style/Widget.Launcher.Chip"
-                            android:textSize="12sp" />
+                            style="@style/Widget.Launcher.Chip" />
 
                         <TextView
                             android:id="@+id/hub_translation_badge"
-                            style="@style/Widget.Launcher.Chip"
-                            android:layout_marginStart="6dp"
-                            android:textSize="12sp" />
-                    </LinearLayout>
+                            style="@style/Widget.Launcher.Chip" />
+
+                        <TextView
+                            android:id="@+id/hub_engine_badge"
+                            style="@style/Widget.Launcher.Chip" />
+                    </io.github.kichikuou.xsystem4.ChipFlowLayout>
                 </LinearLayout>
             </LinearLayout>
 
@@ -180,13 +182,14 @@
                     android:tint="@color/ui_text_secondary" />
 
                 <TextView
-                    android:id="@+id/hub_boot_entry_value"
+                    android:id="@+id/hub_boot_entry_label"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="10dp"
                     android:layout_weight="1"
-                    android:ellipsize="middle"
+                    android:ellipsize="end"
                     android:singleLine="true"
+                    android:text="@string/hub_boot_entry"
                     android:textAppearance="@style/TextAppearance.Launcher.Body" />
 
                 <Button
@@ -195,7 +198,8 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="12dp"
-                    android:text="@string/hub_boot_entry" />
+                    android:ellipsize="middle"
+                    android:maxWidth="160dp" />
             </LinearLayout>
 
             <!-- Shown for installed System 3.5 / System 4 games to override script text encoding when needed. -->
@@ -216,13 +220,14 @@
                     android:tint="@color/ui_text_secondary" />
 
                 <TextView
-                    android:id="@+id/hub_text_encoding_value"
+                    android:id="@+id/hub_text_encoding_label"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="10dp"
                     android:layout_weight="1"
                     android:ellipsize="end"
                     android:singleLine="true"
+                    android:text="@string/hub_text_encoding"
                     android:textAppearance="@style/TextAppearance.Launcher.Body" />
 
                 <Button
@@ -231,8 +236,10 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="12dp"
-                    android:text="@string/hub_text_encoding" />
+                    android:ellipsize="end"
+                    android:maxWidth="160dp" />
             </LinearLayout>
+
         </LinearLayout>
 
         <!-- Primary action. Accent background, icon and label are set in code. -->
@@ -250,10 +257,30 @@
             android:textStyle="bold" />
 
         <LinearLayout
-            android:id="@+id/hub_install_card"
+            android:id="@+id/hub_official_card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
+            android:background="@drawable/bg_card"
+            android:divider="@drawable/divider_line"
+            android:dividerPadding="16dp"
+            android:orientation="vertical"
+            android:showDividers="middle">
+
+            <Button
+                android:id="@+id/btn_hub_official_store"
+                style="@style/Widget.Launcher.ActionRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/action_official_store" />
+
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/hub_install_card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/ui_card_gap"
             android:background="@drawable/bg_card"
             android:divider="@drawable/divider_line"
             android:dividerPadding="16dp"
@@ -288,18 +315,6 @@
                 android:layout_height="wrap_content"
                 android:text="@string/uncensored_patch_title"
                 android:visibility="gone" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:id="@+id/hub_tools_card"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="@dimen/ui_card_gap"
-            android:background="@drawable/bg_card"
-            android:divider="@drawable/divider_line"
-            android:dividerPadding="16dp"
-            android:orientation="vertical"
-            android:showDividers="middle">
 
             <Button
                 android:id="@+id/btn_hub_save_manager"
@@ -314,6 +329,26 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:text="@string/action_font_settings" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/hub_tools_card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/ui_card_gap"
+            android:background="@drawable/bg_card"
+            android:divider="@drawable/divider_line"
+            android:dividerPadding="16dp"
+            android:orientation="vertical"
+            android:showDividers="middle">
+
+            <Button
+                android:id="@+id/btn_hub_upscaling"
+                style="@style/Widget.Launcher.ActionRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/hub_upscaling"
+                android:visibility="gone" />
 
             <Button
                 android:id="@+id/btn_hub_ai_translate"

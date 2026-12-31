@@ -47,14 +47,24 @@
 #if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 #include "hub/controller_runtime.h"
 #endif
+#ifdef ALICEHUB_VITA
+#include <math.h>
+#include "hub/platform.h"
+#endif
 #if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 #include "hub/runtime_menu.h"
 #include "hub/runtime_menu_engines.h"
-#include "escalayer_modifier.h"
 #include "gfx_private.h"
+#endif
+#ifdef ALICEHUB_OHOS
+#include <dlfcn.h>
+#endif
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__) || defined(ALICEHUB_OHOS) || defined(__EMSCRIPTEN__)
+#include "escalayer_modifier.h"
 #endif
 
 static void get_event(void);
+static void publish_mouse_position(int x, int y);
 static void keyEventProsess(SDL_KeyboardEvent *e, bool pressed);
 static void reset_touch_input_state(bool emit_release);
 
@@ -241,7 +251,15 @@ static bool joy_open(int id) {
 }
 
 static bool joy_init(void) {
-#ifdef ALICEHUB_LINUX
+#ifdef ALICEHUB_OHOS
+	/* HarmonyOS NEXT SDL3 is built with -DSDL_JOYSTICK=OFF; avoid leaving a stale SDL error. */
+	return false;
+#endif
+#ifdef ALICEHUB_VITA
+	// Reopening a gamepad must not increase SDL's subsystem reference count.
+	if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER))
+		SDL_Init(SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER);
+#elif defined(ALICEHUB_LINUX)
 	SDL_Init(SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER);
 #else
 	SDL_Init(SDL_INIT_JOYSTICK);
@@ -292,10 +310,200 @@ static void joy_close(void) {
 	}
 }
 
+#ifdef ALICEHUB_VITA
+static bool vita_cursor_visible = false;
+static bool vita_cursor_initialized = false;
+static float vita_cursor_x = 0.0f;
+static float vita_cursor_y = 0.0f;
+static uint32_t vita_cursor_last_step_tick = 0;
+static uint32_t vita_cursor_last_move_tick = 0;
+static uint32_t vita_cursor_last_present_tick = 0;
+static bool vita_prev_cursor_visible = false;
+static int vita_prev_cursor_x = -1;
+static int vita_prev_cursor_y = -1;
+static bool vita_prev_cursor_clicking = false;
+static bool vita_prev_lmb = false;
+static bool vita_prev_rmb = false;
+static bool vita_prev_esc = false;
+static bool vita_prev_tab = false;
+static bool vita_prev_ret = false;
+static bool vita_prev_ctrl = false;
+static bool vita_prev_up = false;
+static bool vita_prev_down = false;
+static bool vita_prev_left = false;
+static bool vita_prev_right = false;
+static uint32_t vita_last_wheel_tick = 0;
+
+static uint32_t vita_effective_gc_mask(SDL_GameController *ctrl) {
+	if (!ctrl)
+		return 0;
+	uint32_t raw = switch_controls_gamecontroller(ctrl);
+	if (switch_controls_remapping())
+		return switch_controls_buttons(raw);
+	if (hub_vita_confirm_is_circle()) {
+		bool a = (raw & (1u << CP_A)) != 0;
+		bool b = (raw & (1u << CP_B)) != 0;
+		raw &= ~((1u << CP_A) | (1u << CP_B));
+		if (b) raw |= (1u << CP_A);
+		if (a) raw |= (1u << CP_B);
+	}
+	return raw;
+}
+
+static void vita_release_injected_inputs(void) {
+	vita_prev_lmb = false;
+	vita_prev_rmb = false;
+	vita_prev_esc = false;
+	vita_prev_tab = false;
+	vita_prev_ret = false;
+	vita_prev_ctrl = false;
+	vita_prev_up = false;
+	vita_prev_down = false;
+	vita_prev_left = false;
+	vita_prev_right = false;
+	vita_cursor_last_step_tick = 0;
+}
+
+bool event_get_vita_cursor(int *x, int *y, bool *clicking) {
+	if (!vita_cursor_visible)
+		return false;
+	if (x) *x = (int)vita_cursor_x;
+	if (y) *y = (int)vita_cursor_y;
+	if (clicking) *clicking = vita_prev_lmb || vita_prev_rmb;
+	return true;
+}
+
+static void vita_poll_sticks(uint32_t now) {
+	int vw = 640, vh = 480;
+	gfx_getViewSize(&vw, &vh);
+	if (vw <= 0) vw = 640;
+	if (vh <= 0) vh = 480;
+	if (!vita_cursor_initialized) {
+		vita_cursor_x = (float)vw * 0.5f;
+		vita_cursor_y = (float)vh * 0.5f;
+		vita_cursor_initialized = true;
+	}
+
+	float dz = switch_controls_deadzone();
+	if (dz < 0.05f) dz = 0.05f;
+	if (dz > 0.90f) dz = 0.90f;
+	float sens = switch_controls_sensitivity();
+	if (sens < 0.25f) sens = 0.25f;
+	if (sens > 3.0f) sens = 3.0f;
+
+	float lx = (float)SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX) / 32767.0f;
+	float ly = (float)SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f;
+	float mag = sqrtf(lx * lx + ly * ly);
+	if (mag > dz) {
+		float dt = vita_cursor_last_step_tick ? ((float)(now - vita_cursor_last_step_tick) / 1000.0f) : 0.016f;
+		if (dt > 0.05f) dt = 0.05f;
+		float scale = (mag - dz) / (1.0f - dz);
+		if (scale > 1.0f) scale = 1.0f;
+		float speed = 420.0f * sens * ((float)vw / 640.0f);
+		vita_cursor_x += (lx / mag) * scale * speed * dt;
+		vita_cursor_y += (ly / mag) * scale * speed * dt;
+		if (vita_cursor_x < 0.0f) vita_cursor_x = 0.0f;
+		if (vita_cursor_x > (float)(vw - 1)) vita_cursor_x = (float)(vw - 1);
+		if (vita_cursor_y < 0.0f) vita_cursor_y = 0.0f;
+		if (vita_cursor_y > (float)(vh - 1)) vita_cursor_y = (float)(vh - 1);
+		// Keep fractional stick movement across polls. Feeding the rounded
+		// position back through event_set_mouse_internal_location loses it.
+		int x = (int)vita_cursor_x, y = (int)vita_cursor_y;
+		if (x != mouse_pos.x || y != mouse_pos.y)
+			publish_mouse_position(x, y);
+		vita_cursor_visible = true;
+		vita_cursor_last_move_tick = now;
+	}
+	vita_cursor_last_step_tick = now;
+
+	float ry = (float)SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY) / 32767.0f;
+	if (fabsf(ry) > dz && (now - vita_last_wheel_tick) >= 110u) {
+		event_inject_mouse_wheel(ry < 0.0f ? 1 : -1);
+		vita_last_wheel_tick = now;
+	}
+}
+
+static void vita_poll_gamepad(void) {
+	static uint32_t last_probe = 0;
+	uint32_t now = (uint32_t)SDL_GetTicks();
+	if (gc && !SDL_GameControllerGetAttached(gc))
+		joy_close();
+	// SDL_JOYDEVICEADDED handles normal hotplug. Only rescan as a fallback.
+	if (!js && now - last_probe >= 1000u) {
+		last_probe = now;
+		joy_init();
+	}
+	if (gc) {
+		SDL_GameControllerUpdate();
+		vita_poll_sticks(now);
+	} else {
+		vita_cursor_last_step_tick = 0;
+	}
+
+	// A missing controller yields an empty mask, releasing held buttons/keys
+	// without resetting a simultaneous touchscreen gesture.
+	uint32_t mask = vita_effective_gc_mask(gc);
+	bool lmb = (mask & (1u << CP_A)) != 0;
+	bool rmb = (mask & (1u << CP_B)) != 0;
+	bool esc = (mask & (1u << CP_X)) != 0;
+	bool tab = (mask & (1u << CP_Y)) != 0;
+	bool ret = (mask & (1u << CP_PLUS)) != 0;
+	bool ctrl = (mask & (1u << CP_MINUS)) != 0;
+	bool up = (mask & (1u << CP_UP)) != 0;
+	bool down = (mask & (1u << CP_DOWN)) != 0;
+	bool left = (mask & (1u << CP_LEFT)) != 0;
+	bool right = (mask & (1u << CP_RIGHT)) != 0;
+
+	if (lmb || rmb) {
+		vita_cursor_visible = true;
+		vita_cursor_last_move_tick = now;
+	}
+	if (lmb != vita_prev_lmb) {
+		event_inject_mouse_button(SDL_BUTTON_LEFT, lmb, (int)vita_cursor_x, (int)vita_cursor_y);
+		vita_prev_lmb = lmb;
+	}
+	if (rmb != vita_prev_rmb) {
+		event_inject_mouse_button(SDL_BUTTON_RIGHT, rmb, (int)vita_cursor_x, (int)vita_cursor_y);
+		vita_prev_rmb = rmb;
+	}
+	if (esc != vita_prev_esc) { event_inject_rawkey(KEY_ESCAPE, esc); vita_prev_esc = esc; }
+	if (tab != vita_prev_tab) { event_inject_rawkey(KEY_TAB, tab); vita_prev_tab = tab; }
+	if (ret != vita_prev_ret) { event_inject_rawkey(KEY_RETURN, ret); vita_prev_ret = ret; }
+	if (ctrl != vita_prev_ctrl) { event_inject_rawkey(KEY_CTRL, ctrl); vita_prev_ctrl = ctrl; }
+	if (up != vita_prev_up) { event_inject_rawkey(KEY_UP, up); vita_prev_up = up; }
+	if (down != vita_prev_down) { event_inject_rawkey(KEY_DOWN, down); vita_prev_down = down; }
+	if (left != vita_prev_left) { event_inject_rawkey(KEY_LEFT, left); vita_prev_left = left; }
+	if (right != vita_prev_right) { event_inject_rawkey(KEY_RIGHT, right); vita_prev_right = right; }
+
+	if (vita_cursor_visible && vita_cursor_last_move_tick != 0 &&
+	    (now - vita_cursor_last_move_tick) > 5000u && !lmb && !rmb) {
+		vita_cursor_visible = false;
+	}
+
+	int cx = (int)vita_cursor_x;
+	int cy = (int)vita_cursor_y;
+	bool clicking = lmb || rmb;
+	bool changed = (vita_cursor_visible != vita_prev_cursor_visible) ||
+		(vita_cursor_visible && (cx != vita_prev_cursor_x || cy != vita_prev_cursor_y ||
+		                         clicking != vita_prev_cursor_clicking));
+	// Only acknowledge a change when presented, so the last movement or
+	// button release within a frame is still shown after the stick stops.
+	if (changed && (!vita_cursor_last_present_tick || (now - vita_cursor_last_present_tick) >= 16u)) {
+		vita_prev_cursor_visible = vita_cursor_visible;
+		vita_prev_cursor_x = cx;
+		vita_prev_cursor_y = cy;
+		vita_prev_cursor_clicking = clicking;
+		gfx_requestRedraw();
+		vita_cursor_last_present_tick = now;
+		gfx_updateScreen();
+	}
+}
+#endif
+
 void event_remove(void) {
 	joy_close();
 	reset_touch_input_state(false);
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	custom_event_type = (uint32_t)-1;
 	memset(RawKeyInfo, 0, sizeof(RawKeyInfo));
 	mouseb = 0;
@@ -344,10 +552,11 @@ void send_agsevent(enum agsevent_type type, int code) {
 	nact->ags.eventcb(&agse);  // Async in emscripten
 
 #ifdef __EMSCRIPTEN__
-	// HACK: this ensures that callers of this function are instrumented.
-	// This is necessary because ASYNCIFY_PROPAGATE_ADD does not work:
-	// https://github.com/emscripten-core/emscripten/issues/23015
-	emscripten_sleep(0);
+	// Keep callers instrumented for Asyncify without stalling every mouse/key event
+	// with a 4 ms setTimeout(0) clamp.
+	static volatile int asyncify_guard = 0;
+	if (asyncify_guard)
+		emscripten_sleep(0);
 #endif
 }
 
@@ -356,10 +565,19 @@ static void set_raw_key(int code, bool pressed) {
 	send_agsevent(pressed ? AGSEVENT_KEY_PRESS : AGSEVENT_KEY_RELEASE, code);
 }
 
-void event_set_mouse_internal_location(int x, int y) {
+static void publish_mouse_position(int x, int y) {
 	mouse_pos.x = x;
 	mouse_pos.y = y;
 	send_agsevent(AGSEVENT_MOUSE_MOTION, 0);
+}
+
+void event_set_mouse_internal_location(int x, int y) {
+#ifdef ALICEHUB_VITA
+	vita_cursor_x = (float)x;
+	vita_cursor_y = (float)y;
+	vita_cursor_initialized = true;
+#endif
+	publish_mouse_position(x, y);
 }
 
 SDL_Point event_get_touch_position(const SDL_TouchFingerEvent *e) {
@@ -466,8 +684,7 @@ static int track_touch_finger_up(SDL_TouchID touch_id, SDL_FingerID finger_id) {
 
 static void apply_touch_button_event(const struct queued_touch_btn *ev, uint32_t now) {
 	if (ev->has_pos) {
-		mouse_pos = ev->pos;
-		send_agsevent(AGSEVENT_MOUSE_MOTION, 0);
+		event_set_mouse_internal_location(ev->pos.x, ev->pos.y);
 	}
 	if (ev->pressed) {
 		if (touch_applied_button && touch_applied_button != ev->button) {
@@ -548,8 +765,7 @@ static bool has_queued_touch_left_press(void) {
 static void publish_pending_left_hover_pos(void) {
 	if (touch_pending_left && !touch_pending_left_pos_published) {
 		touch_pending_left_pos_published = true;
-		mouse_pos = touch_pending_left_pos;
-		send_agsevent(AGSEVENT_MOUSE_MOTION, 0);
+		event_set_mouse_internal_location(touch_pending_left_pos.x, touch_pending_left_pos.y);
 	}
 }
 
@@ -574,8 +790,7 @@ static void cancel_touch_left_click(void) {
 		}
 	}
 	if (!touch_left_dragged && touch_pending_left_pos_published) {
-		mouse_pos = touch_pending_left_prev_pos;
-		send_agsevent(AGSEVENT_MOUSE_MOTION, 0);
+		event_set_mouse_internal_location(touch_pending_left_prev_pos.x, touch_pending_left_prev_pos.y);
 	}
 	touch_pending_left = false;
 	touch_pending_left_pos_published = false;
@@ -656,8 +871,7 @@ static void advance_touch_events(void) {
 			pop_touch_btn_queue(now);
 			if (was_left_press && touch_drag_has_pending_pos && touch_gesture_left_down) {
 				touch_drag_has_pending_pos = false;
-				mouse_pos = touch_drag_pending_pos;
-				send_agsevent(AGSEVENT_MOUSE_MOTION, 0);
+				event_set_mouse_internal_location(touch_drag_pending_pos.x, touch_drag_pending_pos.y);
 			}
 		}
 	}
@@ -721,8 +935,50 @@ static void rance4v2_hack(void) {
 		cancel_yield();
 }
 
+#ifdef ALICEHUB_OHOS
+typedef bool (*ohos_sdl3_bool_fn)(void);
+static ohos_sdl3_bool_fn s_ohos_sdl3_is_in_background = NULL;
+static ohos_sdl3_bool_fn s_ohos_sdl3_has_valid_surface = NULL;
+static bool s_ohos_sdl3_fns_resolved = false;
+
+static void ohos_resolve_sdl3_lifecycle_fns(void) {
+	if (s_ohos_sdl3_fns_resolved)
+		return;
+	void *h = dlopen("libSDL3.so", RTLD_NOW | RTLD_NOLOAD);
+	if (!h)
+		return;
+	s_ohos_sdl3_is_in_background = (ohos_sdl3_bool_fn)dlsym(h, "SDL_OpenHarmonyIsInBackground");
+	s_ohos_sdl3_has_valid_surface = (ohos_sdl3_bool_fn)dlsym(h, "SDL_OpenHarmonyHasValidSurface");
+	dlclose(h);
+	if (s_ohos_sdl3_is_in_background || s_ohos_sdl3_has_valid_surface)
+		s_ohos_sdl3_fns_resolved = true;
+}
+
+static bool ohos_should_park_engine(void) {
+	ohos_resolve_sdl3_lifecycle_fns();
+	bool in_bg = s_ohos_sdl3_is_in_background ? s_ohos_sdl3_is_in_background() : false;
+	bool valid_surf = s_ohos_sdl3_has_valid_surface ? s_ohos_sdl3_has_valid_surface() : true;
+	return in_bg || !valid_surf;
+}
+
+static void ohos_park_while_backgrounded(void) {
+	SDL_PumpEvents();
+	while (ohos_should_park_engine()) {
+		escalayer_modifier_tick();
+		if (sys_is_quit_requested() || nact->is_quit ||
+		    SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_EVENT_QUIT, SDL_EVENT_QUIT) > 0 ||
+		    SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_EVENT_TERMINATING, SDL_EVENT_TERMINATING) > 0) {
+			break;
+		}
+		SDL_Delay(20);
+		SDL_PumpEvents();
+	}
+	SDL_PumpEvents();
+}
+#endif
+
 static void handle_render_event(SDL_Event *e, bool virtual_input) {
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_OHOS)
 	if (e->type == SDL_EVENT_QUIT) {
 		nact_quit(false);
 		return;
@@ -775,6 +1031,7 @@ static void handle_render_event(SDL_Event *e, bool virtual_input) {
 	case SDL_RENDER_TARGETS_RESET:
 		gfx_handleRenderReset();
 		break;
+#ifndef __EMSCRIPTEN__
 	case SDL_AUDIODEVICEREMOVED:
 		if (!e->adevice.iscapture)
 			mixer_handle_device_removed();
@@ -783,6 +1040,7 @@ static void handle_render_event(SDL_Event *e, bool virtual_input) {
 		if (!e->adevice.iscapture)
 			mixer_retry_audio_device();
 		break;
+#endif
 #ifdef _WIN32
 	case SDL_SYSWMEVENT:
 		win_menu_onSysWMEvent(e->syswm.msg);
@@ -814,6 +1072,7 @@ static void handle_render_event(SDL_Event *e, bool virtual_input) {
 	case SDL_EVENT_RENDER_TARGETS_RESET:
 		gfx_handleRenderReset();
 		break;
+#ifndef __EMSCRIPTEN__
 	case SDL_EVENT_AUDIO_DEVICE_REMOVED:
 		if (!e->adevice.recording)
 			mixer_handle_device_removed();
@@ -823,6 +1082,7 @@ static void handle_render_event(SDL_Event *e, bool virtual_input) {
 			mixer_retry_audio_device();
 		break;
 #endif
+#endif
 	case SDL_EVENT_WILL_ENTER_BACKGROUND:
 #if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 		switch_menu35_release_skip();
@@ -830,11 +1090,15 @@ static void handle_render_event(SDL_Event *e, bool virtual_input) {
 		event_reset_input_state();
 #ifdef __ANDROID__
 		gfx_android_on_background();
+#elif defined(ALICEHUB_OHOS)
+		gfx_ohos_on_background();
 #endif
-#if defined(__ANDROID__) || defined(__SWITCH__)
+#if defined(__ANDROID__) || defined(__SWITCH__) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_VITA)
 		msgskip_syncFile();
 #endif
+#ifndef __EMSCRIPTEN__
 		mixer_pause_all(true);
+#endif
 		break;
 #ifdef __ANDROID__
 	case SDL_APP_DIDENTERBACKGROUND:
@@ -845,13 +1109,25 @@ static void handle_render_event(SDL_Event *e, bool virtual_input) {
 			SDL_PumpEvents();
 		}
 		break;
+#elif defined(ALICEHUB_OHOS)
+#if XSYSTEM35_SDL_VERSION == 2
+	case SDL_APP_DIDENTERBACKGROUND:
+#else
+	case SDL_EVENT_DID_ENTER_BACKGROUND:
+#endif
+		ohos_park_while_backgrounded();
+		break;
 #endif
 	case SDL_EVENT_DID_ENTER_FOREGROUND:
 #ifdef __ANDROID__
 		gfx_android_on_foreground();
+#elif defined(ALICEHUB_OHOS)
+		SDL_PumpEvents();
 #endif
+#ifndef __EMSCRIPTEN__
 		mixer_pause_all(false);
 		mixer_retry_audio_device();
+#endif
 		gfx_requestRedraw();
 		break;
 	case SDL_EVENT_KEY_DOWN:
@@ -927,6 +1203,17 @@ static void handle_render_event(SDL_Event *e, bool virtual_input) {
 
 	case SDL_EVENT_FINGER_DOWN: {
 		SDL_TouchID tid = sdl_TouchFingerTouchID(&e->tfinger);
+#ifdef ALICEHUB_VITA
+		if (tid == 2)
+			break;
+		// Let the gesture state machine commit the position. Edge taps and
+		// two-finger clicks must not move the next gamepad click.
+		if (vita_cursor_visible) {
+			vita_cursor_visible = false;
+			vita_prev_cursor_visible = false;
+			gfx_requestRedraw();
+		}
+#endif
 		SDL_FingerID fid = sdl_TouchFingerID(&e->tfinger);
 		int fingers = track_touch_finger_down(tid, fid);
 		uint32_t now = (uint32_t)SDL_GetTicks();
@@ -979,6 +1266,10 @@ static void handle_render_event(SDL_Event *e, bool virtual_input) {
 
 	case SDL_EVENT_FINGER_UP: {
 		SDL_TouchID tid = sdl_TouchFingerTouchID(&e->tfinger);
+#ifdef ALICEHUB_VITA
+		if (tid == 2)
+			break;
+#endif
 		SDL_FingerID fid = sdl_TouchFingerID(&e->tfinger);
 		int rem = track_touch_finger_up(tid, fid);
 		uint32_t now = (uint32_t)SDL_GetTicks();
@@ -1009,8 +1300,7 @@ static void handle_render_event(SDL_Event *e, bool virtual_input) {
 					enqueue_touch_btn(SDL_BUTTON_LEFT, false, has_drop_pos, drop_pos, 0);
 				} else {
 					if (has_drop_pos) {
-						mouse_pos = drop_pos;
-						send_agsevent(AGSEVENT_MOUSE_MOTION, 0);
+						event_set_mouse_internal_location(drop_pos.x, drop_pos.y);
 					}
 					enqueue_touch_btn(SDL_BUTTON_LEFT, false, has_drop_pos, drop_pos, 0);
 				}
@@ -1024,6 +1314,10 @@ static void handle_render_event(SDL_Event *e, bool virtual_input) {
 	}
 
 	case SDL_EVENT_FINGER_MOTION: {
+#ifdef ALICEHUB_VITA
+		if (sdl_TouchFingerTouchID(&e->tfinger) == 2)
+			break;
+#endif
 		alicehub_on_touch_input();
 		if (touch_gesture_multi || touch_gesture_edge_right ||
 		    touch_gesture_right_down || touch_pending_right) {
@@ -1045,8 +1339,7 @@ static void handle_render_event(SDL_Event *e, bool virtual_input) {
 							touch_drag_has_pending_pos = true;
 							touch_drag_pending_pos = cur_pos;
 						} else {
-							mouse_pos = cur_pos;
-							send_agsevent(AGSEVENT_MOUSE_MOTION, 0);
+							event_set_mouse_internal_location(cur_pos.x, cur_pos.y);
 						}
 					}
 				}
@@ -1059,8 +1352,7 @@ static void handle_render_event(SDL_Event *e, bool virtual_input) {
 				touch_drag_has_pending_pos = true;
 				touch_drag_pending_pos = cur_pos;
 			} else {
-				mouse_pos = cur_pos;
-				send_agsevent(AGSEVENT_MOUSE_MOTION, 0);
+				event_set_mouse_internal_location(cur_pos.x, cur_pos.y);
 			}
 		}
 		break;
@@ -1082,6 +1374,10 @@ static void handle_render_event(SDL_Event *e, bool virtual_input) {
 #endif
 
 	case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+#ifdef ALICEHUB_VITA
+		/* Left Stick drives the virtual mouse cursor via vita_poll_gamepad(). */
+		break;
+#endif
 #if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 		if (e->jaxis.axis > 1)
 			break;
@@ -1215,15 +1511,31 @@ static void get_event(void) {
 		}
 	}
 	escalayer_modifier_tick();
+#elif defined(__EMSCRIPTEN__)
+	escalayer_modifier_tick();
 #endif
 	advance_touch_events();
 	alicehub_pump_events();
+	gfx_servicePendingScreenshot();
 
 	SDL_Event e;
 	while (SDL_PollEvent(&e)) {
 		scheduler_event = SCHEDULER_EVENT_INPUT_CHECK_HIT;
 		event_handle_event(&e);
 	}
+#ifdef ALICEHUB_OHOS
+	if (ohos_should_park_engine() &&
+	    !sys_is_quit_requested() && !nact->is_quit &&
+	    SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_EVENT_QUIT, SDL_EVENT_QUIT) == 0 &&
+	    SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_EVENT_TERMINATING, SDL_EVENT_TERMINATING) == 0) {
+		ohos_park_while_backgrounded();
+		if (!sys_is_quit_requested() && !nact->is_quit)
+			gfx_requestRedraw();
+	}
+#endif
+#ifdef ALICEHUB_VITA
+	vita_poll_gamepad();
+#endif
 	reconcile_stale_touch_fingers();
 	advance_touch_events();
 	if (sys_is_quit_requested())
@@ -1259,6 +1571,9 @@ bool event_rawkey_down(unsigned code) {
 #if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 	if (code == KEY_CTRL && switch_menu35_ctrl_skip())
 		return true;
+#elif defined(__EMSCRIPTEN__)
+	if (code == KEY_CTRL && msgskip_isSkipping())
+		return true;
 #endif
 	bool down = code < NUM_KEYCODES && RawKeyInfo[code];
 	if (touch_phase_active && touch_applied_button &&
@@ -1276,11 +1591,22 @@ void event_reset_input_state(void) {
 #if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 	switch_joy_buttons = 0;
 #endif
+#ifdef ALICEHUB_VITA
+	vita_release_injected_inputs();
+#endif
 }
 
 bool event_is_touch_button_active(void) {
 	return touch_applied_button != 0 || touch_gesture_left_down ||
 	       touch_gesture_right_down || nr_touch_btn_queue > 0;
+}
+
+bool event_has_pending_touch_timers(void) {
+	return nr_active_touch_fingers > 0 ||
+	       touch_pending_left ||
+	       touch_pending_right ||
+	       touch_phase_active ||
+	       nr_touch_btn_queue > 0;
 }
 
 void event_drain_stale_input_after_wait(void) {
@@ -1331,13 +1657,46 @@ void event_clear_wheel(void) {
 }
 
 static int event_get_joy_nopump(void) {
+#ifdef ALICEHUB_WINDOWS
+	if (windows_controls_profile()) {
+		uint32_t physical = 0;
+		if (gc) {
+			physical = switch_controls_gamecontroller(gc);
+			physical |= windows_controls_stick(
+				SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX),
+				SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
+		} else if (js && SDL_JoystickGetAttached(js)) {
+			physical = switch_joy_buttons;
+			if (SDL_JoystickNumAxes(js) >= 2)
+				physical |= windows_controls_stick(SDL_JoystickGetAxis(js, 0), SDL_JoystickGetAxis(js, 1));
+			if (SDL_JoystickNumHats(js) > 0) {
+				Uint8 hat = SDL_JoystickGetHat(js, 0);
+				if (hat & SDL_HAT_UP) physical |= 1u << CP_UP;
+				if (hat & SDL_HAT_DOWN) physical |= 1u << CP_DOWN;
+				if (hat & SDL_HAT_LEFT) physical |= 1u << CP_LEFT;
+				if (hat & SDL_HAT_RIGHT) physical |= 1u << CP_RIGHT;
+			}
+		}
+		return switch_controls_buttons(physical) & 0xff;
+	}
+#endif
 #ifdef ALICEHUB_LINUX
 	if (gc) {
+#ifdef ALICEHUB_VITA
+		uint32_t mapped = vita_effective_gc_mask(gc);
+		return joyinfo | (mapped & 0xff);
+#else
 		uint32_t physical = switch_controls_gamecontroller(gc);
+		if (switch_controls_has_tuning()) {
+			physical |= switch_controls_stick(
+				SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX),
+				SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
+		}
 		uint32_t mapped = switch_controls_remapping()
 			? switch_controls_buttons(physical)
 			: physical;
 		return joyinfo | (mapped & 0xff);
+#endif
 	}
 #endif
 #if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
@@ -1358,7 +1717,7 @@ int event_get_input_info(void) {
 }
 
 void event_inject_mouse_motion(int x, int y) {
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	SDL_Event e = { .motion = { .type = SDL_EVENT_MOUSE_MOTION, .x = x, .y = y } };
 	handle_render_event(&e, true);
 #else
@@ -1367,7 +1726,7 @@ void event_inject_mouse_motion(int x, int y) {
 }
 
 void event_inject_mouse_button(int sdl_button, bool pressed, int x, int y) {
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	SDL_Event e = { .button = {
 		.type = pressed ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP,
 		.button = sdl_button, .x = x >= 0 ? x : mouse_pos.x, .y = y >= 0 ? y : mouse_pos.y,
@@ -1392,7 +1751,7 @@ void event_inject_mouse_button(int sdl_button, bool pressed, int x, int y) {
 }
 
 void event_inject_mouse_wheel(int dir) {
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	SDL_Event e = { .wheel = { .type = SDL_EVENT_MOUSE_WHEEL, .y = dir,
 #if XSYSTEM35_SDL_VERSION >= 3
 		.integer_y = dir,
@@ -1412,7 +1771,7 @@ void event_inject_mouse_wheel(int dir) {
 void event_inject_rawkey(int keycode, bool pressed) {
 	if (keycode <= 0 || keycode >= 256)
 		return;
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	for (int i = 1; i < SDL_SCANCODE_COUNT; i++) {
 		if (keytable[i] != keycode)
 			continue;

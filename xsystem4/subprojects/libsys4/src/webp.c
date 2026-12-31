@@ -20,8 +20,10 @@
 
 #include "system4.h"
 #include "system4/ald.h"
+#include "system4/archive.h"
 #include "system4/cg.h"
 #include "system4/file.h"
+#include "system4/string.h"
 #include "system4/webp.h"
 
 #include "little_endian.h"
@@ -60,7 +62,7 @@ void webp_get_metrics(uint8_t *data, size_t size, struct cg_metrics *m)
 	webp_init_metrics(m);
 }
 
-static int get_base_cg(uint8_t *data, size_t size)
+static int get_base_cg_no(uint8_t *data, size_t size)
 {
 	if (size >= 20 && data[size-12] == 'O' && data[size-11] == 'V'
 			&& data[size-10] == 'E' && data[size-9] == 'R') {
@@ -79,10 +81,89 @@ static int get_base_cg(uint8_t *data, size_t size)
 	return LittleEndian_getDW(data, 8);
 }
 
-void webp_extract(uint8_t *data, size_t size, struct cg *cg, struct archive *ar)
+static char *get_base_cg_name(uint8_t *data, size_t data_size)
+{
+	if (data_size < 12)
+		return NULL;
+	size_t p = (size_t)LittleEndian_getDW(data, 4) + 4;
+	if (p < 8 || p + 4 >= data_size)
+		return NULL;
+
+	if (memcmp(data + p - 8, "OVER", 4)) {
+		// XXX: sometimes there's a "NULL" block at the end of file (size 12 bytes)
+		if (p >= 20 && !memcmp(data + p - 20, "OVER", 4))
+			p -= 12;
+		else
+			return NULL;
+	}
+
+	size_t name_size = LittleEndian_getDW(data, p - 4);
+	if (name_size == 0 || name_size > data_size - p)
+		return NULL;
+	char *name = xmalloc(name_size + 1);
+	memcpy(name, data + p, name_size);
+	name[name_size] = '\0';
+	return name;
+}
+
+static struct cg *get_base_cg(uint8_t *data, size_t size, struct archive *ar)
 {
 	static _Thread_local int over_depth = 0;
 
+	if (ar->type == ARCHIVE_AFA) {
+		char *base = get_base_cg_name(data, size);
+		if (base) {
+			if (over_depth >= 8) {
+				WARNING("webp base CG recursion depth exceeded (%d)", over_depth);
+				free(base);
+				return NULL;
+			}
+			struct string *tmp = (ar->conv ? ar->conv : make_string)(base, strlen(base));
+			free(base);
+			over_depth++;
+			struct cg *cg = NULL;
+			if (cg_has_base_loader_by_name()) {
+				cg = cg_load_base_by_name(ar, tmp->text);
+			} else {
+				cg = cg_load_by_name(ar, tmp->text);
+				if (!cg) {
+					char *basename = archive_basename(tmp->text);
+					struct archive_data *dfile = archive_get_by_basename(ar, basename);
+					free(basename);
+					if (dfile) {
+						cg = cg_load_data(dfile);
+						archive_free_data(dfile);
+					}
+				}
+			}
+			over_depth--;
+			if (!cg)
+				WARNING("failed to load webp base CG \"%s\"", tmp->text);
+			free_string(tmp);
+			return cg;
+		}
+	}
+
+	int base = get_base_cg_no(data, size);
+	if (base <= 0)
+		return NULL;
+
+	if (over_depth >= 8) {
+		WARNING("webp base CG recursion depth exceeded (%d)", over_depth);
+		return NULL;
+	}
+	over_depth++;
+	struct cg *base_cg = cg_has_base_loader_by_id()
+		? cg_load_base_by_id(ar, base)
+		: cg_load(ar, base - 1);
+	over_depth--;
+	if (!base_cg)
+		WARNING("failed to load webp base CG");
+	return base_cg;
+}
+
+void webp_extract(uint8_t *data, size_t size, struct cg *cg, struct archive *ar)
+{
 	int info_w = 0, info_h = 0;
 	if (!data || !WebPGetInfo(data, size, &info_w, &info_h) ||
 	    info_w <= 0 || info_h <= 0 || info_w > 32768 || info_h > 32768) {
@@ -104,21 +185,9 @@ void webp_extract(uint8_t *data, size_t size, struct cg *cg, struct archive *ar)
 	if (!ar)
 		return;
 
-	int base = get_base_cg(data, size);
-	if (base <= 0)
-		return;
-
-	if (over_depth >= 8) {
-		WARNING("webp base CG recursion depth exceeded (%d)", over_depth);
-		return;
-	}
-	over_depth++;
-	struct cg *base_cg = cg_has_base_loader_by_id()
-		? cg_load_base_by_id(ar, base)
-		: cg_load(ar, base - 1);
-	over_depth--;
-	if (!base_cg) {
-		WARNING("failed to load webp base CG");
+	struct cg *base_cg = get_base_cg(data, size, ar);
+	if (!base_cg || !base_cg->pixels) {
+		cg_free(base_cg);
 		return;
 	}
 	if (base_cg->metrics.w != cg->metrics.w || base_cg->metrics.h != cg->metrics.h) {

@@ -123,7 +123,7 @@ public class LauncherCategoryFilterTest {
     }
 
     @Test
-    public void launcherChipsFilterAllSixCategoriesAndEmptyStates() {
+    public void launcherChipsCombinePrimaryAndEngineFiltersAndEmptyStates() {
         try (ActivityController<LauncherActivity> controller =
                      Robolectric.buildActivity(LauncherActivity.class).setup()) {
             LauncherActivity launcher = controller.get();
@@ -135,11 +135,23 @@ public class LauncherCategoryFilterTest {
             TextView chipAll = launcher.findViewById(R.id.filter_chip_all);
             TextView chipFav = launcher.findViewById(R.id.filter_chip_favorites);
             TextView chipInstalled = launcher.findViewById(R.id.filter_chip_installed);
+            TextView engine = launcher.findViewById(R.id.filter_chip_engine);
             TextView chipSys4 = launcher.findViewById(R.id.filter_chip_system4);
             TextView chipSys35 = launcher.findViewById(R.id.filter_chip_system35);
             TextView chipSys13 = launcher.findViewById(R.id.filter_chip_system13);
 
             assertTrue(chipAll.isSelected());
+            assertFalse(engine.isSelected());
+            assertEquals(View.GONE, chipSys4.getVisibility());
+            assertEquals(View.GONE, chipSys35.getVisibility());
+            assertEquals(View.GONE, chipSys13.getVisibility());
+            engine.performClick();
+            assertTrue(chipAll.isSelected());
+            assertEquals(View.VISIBLE, chipSys4.getVisibility());
+            assertEquals(View.VISIBLE, chipSys35.getVisibility());
+            assertEquals(View.VISIBLE, chipSys13.getVisibility());
+            engine.performClick();
+            assertEquals(View.GONE, chipSys4.getVisibility());
             assertEquals(173, adapter.getCount());
             assertEquals(View.GONE, emptyView.getVisibility());
 
@@ -148,6 +160,9 @@ public class LauncherCategoryFilterTest {
             assertTrue(chipFav.isSelected());
             assertFalse(chipAll.isSelected());
             assertEquals(0, adapter.getCount());
+            // ListView.setSelection(0) can query getItemId(0) on an empty
+            // adapter; it must return the invalid id instead of indexing an empty list.
+            assertEquals(android.widget.AdapterView.INVALID_ROW_ID, adapter.getItemId(0));
             assertEquals(View.VISIBLE, emptyView.getVisibility());
             assertEquals(View.GONE, listView.getVisibility());
             assertEquals(launcher.getString(R.string.launcher_empty_favorites), emptyView.getText().toString());
@@ -173,43 +188,113 @@ public class LauncherCategoryFilterTest {
             assertTrue(adapter.getItem(0) instanceof GameSelectEntry);
             assertTrue(adapter.getItem(1) instanceof GameSelectEntry);
 
-            // System 4 tab shows only the 81 System 4 games (with 2 headers for starred rance10).
+            // Engine is a refinement: All stays selected while an engine sub-chip is chosen.
+            chipAll.performClick();
+            engine.performClick();
+            assertEngineControl(engine, true);
+            assertTrue(chipAll.isSelected());
+            assertFalse(chipSys4.isSelected());
+
             chipSys4.performClick();
+            assertTrue(chipAll.isSelected());
+            assertTrue(chipSys4.isSelected());
+            assertFalse(chipSys35.isSelected());
+            assertFalse(chipSys13.isSelected());
+            assertEngineControl(engine, true);
+            assertEquals(View.VISIBLE, launcher.findViewById(R.id.engine_subfilter_scroll).getVisibility());
             List<String> sys4Ids = collectGameIds(adapter);
             assertEquals(81, sys4Ids.size());
             assertTrue(sys4Ids.contains(GameCatalog.ID_RANCE10));
             assertFalse(sys4Ids.contains(GameCatalog.ID_KICHIKUOU));
             assertFalse(sys4Ids.contains(GameCatalog.ID_RANCE41));
 
-            // System 3.5 tab shows only the 53 System 3.5 games.
+            // Switching engine keeps the primary category highlighted as well.
             chipSys35.performClick();
+            assertTrue(chipAll.isSelected());
+            assertFalse(chipSys4.isSelected());
+            assertTrue(chipSys35.isSelected());
+            assertFalse(engine.isSelected());
             List<String> sys35Ids = collectGameIds(adapter);
             assertEquals(53, sys35Ids.size());
             assertTrue(sys35Ids.contains(GameCatalog.ID_KICHIKUOU));
             assertFalse(sys35Ids.contains(GameCatalog.ID_RANCE10));
             assertFalse(sys35Ids.contains(GameCatalog.ID_RANCE41));
 
-            // System 1-3 tab shows only the 39 System 1-3 games (flat, no starred System 1-3 games).
             chipSys13.performClick();
-            assertEquals(39, adapter.getCount());
+            assertTrue(chipAll.isSelected());
+            assertTrue(chipSys13.isSelected());
+            assertFalse(chipSys35.isSelected());
             List<String> sys13Ids = collectGameIds(adapter);
             assertEquals(39, sys13Ids.size());
             assertTrue(sys13Ids.contains(GameCatalog.ID_RANCE41));
             assertFalse(sys13Ids.contains(GameCatalog.ID_RANCE10));
 
-            // Search combines with the active engine category filter.
+            // Search combines with both the primary filter and the engine refinement.
             EditText searchInput = launcher.findViewById(R.id.search_input);
             searchInput.setText("rance10");
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(150, java.util.concurrent.TimeUnit.MILLISECONDS);
             assertEquals(0, adapter.getCount());
             assertEquals(View.VISIBLE, emptyView.getVisibility());
             assertEquals(launcher.getString(R.string.search_empty), emptyView.getText().toString());
-
             searchInput.setText("rance41");
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(150, java.util.concurrent.TimeUnit.MILLISECONDS);
             assertEquals(1, adapter.getCount());
             assertEquals(GameCatalog.ID_RANCE41,
                     ((GameSelectEntry) adapter.getItem(0)).getDescriptor().getId());
+            searchInput.setText("");
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(150, java.util.concurrent.TimeUnit.MILLISECONDS);
+
+            // Favorites and Installed intersect with the still-selected System 1-3 refinement.
+            chipFav.performClick();
+            assertTrue(chipFav.isSelected());
+            assertFalse(chipAll.isSelected());
+            assertTrue(chipSys13.isSelected());
+            assertEquals(View.VISIBLE, launcher.findViewById(R.id.engine_subfilter_scroll).getVisibility());
+            assertEquals(0, adapter.getCount());
+            assertEquals(View.VISIBLE, emptyView.getVisibility());
+            assertEquals(launcher.getString(R.string.launcher_empty_engine), emptyView.getText().toString());
+
+            chipAll.performClick();
+            chipSys35.performClick();
+            chipFav.performClick();
+            List<String> favoriteSys35 = collectGameIds(adapter);
+            assertEquals(1, favoriteSys35.size());
+            assertEquals(GameCatalog.ID_KICHIKUOU, favoriteSys35.get(0));
+            assertTrue(chipFav.isSelected());
+            assertFalse(chipAll.isSelected());
+            assertTrue(chipSys35.isSelected());
+            assertEngineControl(engine, true);
+
+            chipInstalled.performClick();
+            assertTrue(chipInstalled.isSelected());
+            assertFalse(chipFav.isSelected());
+            assertTrue(chipSys35.isSelected());
+            assertEquals(View.VISIBLE, launcher.findViewById(R.id.engine_subfilter_scroll).getVisibility());
+            assertEquals(View.VISIBLE, emptyView.getVisibility());
+            assertEquals(launcher.getString(R.string.launcher_empty_engine), emptyView.getText().toString());
+
+            // Collapsing only flips the disclosure arrow. It neither changes the primary
+            // highlight nor clears/promotes the selected engine or changes the result set.
+            chipAll.performClick();
+            assertEquals(53, collectGameIds(adapter).size());
+            engine.performClick();
+            assertEngineControl(engine, false);
+            assertTrue(chipAll.isSelected());
+            assertFalse(engine.isSelected());
+            assertTrue(chipSys35.isSelected());
+            assertEquals(View.GONE, chipSys35.getVisibility());
+            assertEquals(53, collectGameIds(adapter).size());
+
+            // Expanding again reveals the same highlighted engine; tapping the active
+            // engine a second time clears the optional refinement without changing primary.
+            engine.performClick();
+            assertEngineControl(engine, true);
+            assertTrue(chipSys35.isSelected());
+            chipSys35.performClick();
+            assertFalse(chipSys35.isSelected());
+            assertTrue(chipAll.isSelected());
+            assertEngineControl(engine, true);
+            assertEquals(173, collectGameIds(adapter).size());
         }
     }
 
@@ -249,18 +334,29 @@ public class LauncherCategoryFilterTest {
             LauncherActivity launcher = controller.get();
             ListView listView = launcher.findViewById(R.id.list);
             TextView chipSys35 = launcher.findViewById(R.id.filter_chip_system35);
+            TextView engine = launcher.findViewById(R.id.filter_chip_engine);
             TextView chipSys4 = launcher.findViewById(R.id.filter_chip_system4);
             TextView chipInstalled = launcher.findViewById(R.id.filter_chip_installed);
+            TextView chipAll = launcher.findViewById(R.id.filter_chip_all);
 
+            // A legacy engine default maps to All + that engine refinement and opens
+            // the engine row so both active highlights are visible.
+            assertTrue(chipAll.isSelected());
+            assertFalse(engine.isSelected());
+            assertEngineControl(engine, true);
             assertTrue(chipSys35.isSelected());
+            assertEquals(View.VISIBLE, chipSys35.getVisibility());
             assertEquals(53, collectGameIds(listView.getAdapter()).size());
 
             // Manual chip switch is preserved across pause/resume when Settings did not change.
             chipSys4.performClick();
-            assertTrue(chipSys4.isSelected());
             controller.pause().resume();
             Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertTrue(chipAll.isSelected());
+            assertFalse(engine.isSelected());
+            assertEngineControl(engine, true);
             assertTrue(chipSys4.isSelected());
+            assertFalse(chipSys35.isSelected());
             assertEquals(81, collectGameIds(listView.getAdapter()).size());
 
             // Changing default home in Settings applies on next resume.
@@ -268,7 +364,181 @@ public class LauncherCategoryFilterTest {
             controller.pause().resume();
             Shadows.shadowOf(Looper.getMainLooper()).idle();
             assertTrue(chipInstalled.isSelected());
+            assertFalse(chipAll.isSelected());
+            assertFalse(engine.isSelected());
+            assertEngineControl(engine, false);
+            assertFalse(chipSys4.isSelected());
+            assertEquals(View.GONE, chipSys4.getVisibility());
             assertEquals(0, listView.getAdapter().getCount());
+        }
+    }
+
+    @Test
+    public void engineSelectionSurvivesReopeningTheChoicesAndActivityRecreation() {
+        try (ActivityController<LauncherActivity> controller =
+                     Robolectric.buildActivity(LauncherActivity.class).setup()) {
+            LauncherActivity launcher = controller.get();
+            TextView engine = launcher.findViewById(R.id.filter_chip_engine);
+            TextView all = launcher.findViewById(R.id.filter_chip_all);
+            TextView system35 = launcher.findViewById(R.id.filter_chip_system35);
+            chooseEngine(engine, system35);
+            assertTrue(all.isSelected());
+            assertFalse(engine.isSelected());
+            assertTrue(system35.isSelected());
+            assertEquals(View.GONE, system35.getVisibility());
+            assertEngineControl(engine, false);
+            assertEquals(53, collectGameIds(((ListView) launcher.findViewById(R.id.list)).getAdapter()).size());
+
+            controller.recreate();
+            LauncherActivity recreated = controller.get();
+            TextView restored = recreated.findViewById(R.id.filter_chip_engine);
+            TextView restoredAll = recreated.findViewById(R.id.filter_chip_all);
+            assertTrue(restoredAll.isSelected());
+            assertFalse(restored.isSelected());
+            assertEngineControl(restored, false);
+            assertEquals(View.GONE, recreated.findViewById(R.id.filter_chip_system35).getVisibility());
+            ListView list = recreated.findViewById(R.id.list);
+            assertEquals(53, collectGameIds(list.getAdapter()).size());
+
+            // The active engine refinement is still selected when its row is reopened,
+            // while All remains the independently highlighted primary filter.
+            restored.performClick();
+            assertEngineControl(restored, true);
+            assertTrue(restoredAll.isSelected());
+            TextView reopenedSystem35 = recreated.findViewById(R.id.filter_chip_system35);
+            assertEquals(View.VISIBLE, reopenedSystem35.getVisibility());
+            assertTrue(reopenedSystem35.isSelected());
+            assertEquals(53, collectGameIds(list.getAdapter()).size());
+
+            controller.recreate();
+            LauncherActivity recreatedExpanded = controller.get();
+            TextView restoredExpandedEngine = recreatedExpanded.findViewById(R.id.filter_chip_engine);
+            assertEngineControl(restoredExpandedEngine, true);
+            assertTrue(recreatedExpanded.findViewById(R.id.filter_chip_all).isSelected());
+            assertFalse(restoredExpandedEngine.isSelected());
+            TextView restoredSystem35 = recreatedExpanded.findViewById(R.id.filter_chip_system35);
+            assertEquals(View.VISIBLE, restoredSystem35.getVisibility());
+            assertTrue(restoredSystem35.isSelected());
+            assertEquals(53, collectGameIds(((ListView) recreatedExpanded.findViewById(R.id.list)).getAdapter()).size());
+        }
+    }
+
+    private static void chooseEngine(TextView engine, TextView option) {
+        assertEquals(View.GONE, option.getVisibility());
+        engine.performClick();
+        assertEngineControl(engine, true);
+        assertFalse(engine.isSelected());
+        assertEquals(View.VISIBLE, option.getVisibility());
+        option.performClick();
+        // Choosing an engine keeps the row open and highlights the chosen option
+        // without taking over the Engine disclosure or the primary highlight.
+        assertEquals(View.VISIBLE, option.getVisibility());
+        assertTrue(option.isSelected());
+        assertFalse(engine.isSelected());
+        assertEngineControl(engine, true);
+        // Clicking Engine again only collapses the row; selection remains active.
+        engine.performClick();
+        assertEquals(View.GONE, option.getVisibility());
+        assertTrue(option.isSelected());
+        assertEngineControl(engine, false);
+    }
+
+    private static void assertEngineControl(TextView engine, boolean expanded) {
+        String label = engine.getContext().getString(R.string.launcher_filter_engine);
+        assertEquals(label + (expanded ? "  ▴" : "  ▾"), engine.getText().toString());
+        assertFalse(engine.isSelected());
+        View subRow = engine.getRootView().findViewById(R.id.engine_subfilter_scroll);
+        assertEquals(expanded ? View.VISIBLE : View.GONE, subRow.getVisibility());
+    }
+
+    @Test
+    public void primaryFiltersStayIndependentFromEngineExpansionAndSelection() {
+        try (ActivityController<LauncherActivity> controller =
+                     Robolectric.buildActivity(LauncherActivity.class).setup()) {
+            LauncherActivity launcher = controller.get();
+            TextView engine = launcher.findViewById(R.id.filter_chip_engine);
+            TextView all = launcher.findViewById(R.id.filter_chip_all);
+            TextView favorites = launcher.findViewById(R.id.filter_chip_favorites);
+            TextView installed = launcher.findViewById(R.id.filter_chip_installed);
+            TextView chipSys4 = launcher.findViewById(R.id.filter_chip_system4);
+            TextView chipSys35 = launcher.findViewById(R.id.filter_chip_system35);
+            TextView chipSys13 = launcher.findViewById(R.id.filter_chip_system13);
+            View secondRow = launcher.findViewById(R.id.engine_subfilter_scroll);
+            ListView listView = launcher.findViewById(R.id.list);
+
+            assertTrue(all.isSelected());
+            assertEngineControl(engine, false);
+            assertEquals(View.GONE, secondRow.getVisibility());
+            engine.performClick();
+            assertEngineControl(engine, true);
+            assertEquals(View.VISIBLE, secondRow.getVisibility());
+            assertTrue(all.isSelected());
+            assertEquals(launcher.findViewById(R.id.engine_subfilter_container), chipSys4.getParent());
+            assertEquals(launcher.findViewById(R.id.engine_subfilter_container), chipSys35.getParent());
+            assertEquals(launcher.findViewById(R.id.engine_subfilter_container), chipSys13.getParent());
+            assertFalse(engine.isSelected());
+
+            // Selecting an engine keeps All highlighted and adds a second highlight
+            // on the selected engine chip. The disclosure stays neutral.
+            chipSys4.performClick();
+            assertEquals(View.VISIBLE, secondRow.getVisibility());
+            assertTrue(all.isSelected());
+            assertFalse(favorites.isSelected());
+            assertFalse(installed.isSelected());
+            assertTrue(chipSys4.isSelected());
+            assertFalse(chipSys35.isSelected());
+            assertEngineControl(engine, true);
+            assertEquals(81, collectGameIds(listView.getAdapter()).size());
+
+            // Another engine can be selected directly without reopening the row.
+            chipSys35.performClick();
+            assertEquals(View.VISIBLE, secondRow.getVisibility());
+            assertTrue(all.isSelected());
+            assertFalse(chipSys4.isSelected());
+            assertTrue(chipSys35.isSelected());
+            assertEquals(53, collectGameIds(listView.getAdapter()).size());
+
+            // Engine disclosure collapse is purely visual: it does not promote the
+            // engine name, highlight the button, or drop the active refinement.
+            engine.performClick();
+            assertEquals(View.GONE, secondRow.getVisibility());
+            assertEngineControl(engine, false);
+            assertTrue(all.isSelected());
+            assertTrue(chipSys35.isSelected());
+            assertEquals(53, collectGameIds(listView.getAdapter()).size());
+
+            // Expanding again shows the same engine highlight; primary clicks neither
+            // collapse the row nor clear the engine refinement. The three primary
+            // categories remain mutually exclusive with exactly one highlighted.
+            engine.performClick();
+            for (TextView nonEngineChip : new TextView[]{all, favorites, installed}) {
+                assertEquals(View.VISIBLE, secondRow.getVisibility());
+                nonEngineChip.performClick();
+                assertEquals(View.VISIBLE, secondRow.getVisibility());
+                assertTrue(nonEngineChip.isSelected());
+                for (TextView other : new TextView[]{all, favorites, installed}) {
+                    assertEquals(other == nonEngineChip, other.isSelected());
+                }
+                assertTrue(chipSys35.isSelected());
+                assertFalse(chipSys4.isSelected());
+                assertFalse(chipSys13.isSelected());
+                assertEngineControl(engine, true);
+            }
+
+            // Favorites ∩ System 3.5 has no rows in the clean test profile; the empty
+            // state message must refer to the engine refinement rather than claim that
+            // the user's favorites are globally empty.
+            favorites.performClick();
+            TextView emptyView = launcher.findViewById(R.id.search_empty_view);
+            assertEquals(View.VISIBLE, emptyView.getVisibility());
+            assertEquals(launcher.getString(R.string.launcher_empty_engine), emptyView.getText().toString());
+
+            // Tapping the selected engine removes only the refinement.
+            chipSys35.performClick();
+            assertEquals(View.VISIBLE, secondRow.getVisibility());
+            assertFalse(chipSys35.isSelected());
+            assertTrue(favorites.isSelected());
+            assertEngineControl(engine, true);
         }
     }
 

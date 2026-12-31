@@ -2,21 +2,35 @@ package io.github.kichikuou.xsystem4
 
 import android.app.AlertDialog
 import android.app.Dialog
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -87,6 +101,40 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
     private var skipInitialResumeRefresh: Boolean = false
     private var pendingCreatedInstanceName: String? = null
     private var pendingLinkAfterStoragePermission: Boolean = false
+
+    private var gameProcessExitReceiverRegistered: Boolean = false
+    private val gameProcessExitReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == GameCatalog.ACTION_GAME_PROCESS_EXITED &&
+                !isFinishing && !isDestroyed && ::gameList.isInitialized && ::descriptor.isInitialized
+            ) {
+                refreshUi()
+            }
+        }
+    }
+
+    private fun registerGameProcessExitReceiver() {
+        if (gameProcessExitReceiverRegistered) return
+        try {
+            val filter = IntentFilter(GameCatalog.ACTION_GAME_PROCESS_EXITED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(gameProcessExitReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(gameProcessExitReceiver, filter)
+            }
+            gameProcessExitReceiverRegistered = true
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterGameProcessExitReceiver() {
+        if (!gameProcessExitReceiverRegistered) return
+        gameProcessExitReceiverRegistered = false
+        try {
+            unregisterReceiver(gameProcessExitReceiver)
+        } catch (_: Throwable) {
+        }
+    }
     private val uncensoredListener: (UncensoredInstallState) -> Unit = { st ->
         renderUncensoredInstallState(st)
     }
@@ -128,6 +176,7 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         setContentView(R.layout.activity_game_hub)
         actionBar?.setDisplayHomeAsUpEnabled(true)
         // Keeps the row ripples inside the cards' rounded corners.
+        findViewById<View>(R.id.hub_official_card).clipToOutline = true
         findViewById<View>(R.id.hub_install_card).clipToOutline = true
         findViewById<View>(R.id.hub_tools_card).clipToOutline = true
 
@@ -138,7 +187,7 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
             ?: intent.getStringExtra(EXTRA_GAME_PATH)?.takeIf { it.isNotBlank() }
         pendingLinkAfterStoragePermission = savedInstanceState?.getBoolean(STATE_PENDING_LINK_PERMISSION) == true
 
-        gameList = LauncherActivity.obtainGameList(this, refresh = false)
+        gameList = LauncherActivity.obtainGameList(this, refresh = false, allowAsyncInit = true)
         rebindGameState()
 
         findViewById<View>(R.id.btn_hub_switch_instance).setOnClickListener { showSwitchInstanceDialog() }
@@ -154,8 +203,10 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         findViewById<View>(R.id.btn_hub_local_install).setOnClickListener { openLocalInstall() }
         findViewById<View>(R.id.btn_hub_mod_manager).setOnClickListener { openModManager() }
         findViewById<View>(R.id.btn_hub_uncensored_patch).setOnClickListener { openUncensoredPatchDialog() }
+        findViewById<View>(R.id.btn_hub_official_store).setOnClickListener { showOfficialStoreDialog() }
         findViewById<View>(R.id.btn_hub_save_manager).setOnClickListener { openSaveManager() }
         findViewById<View>(R.id.btn_hub_font_settings).setOnClickListener { openFontSettings() }
+        findViewById<View>(R.id.btn_hub_upscaling).setOnClickListener { openUpscalingSettings() }
         findViewById<View>(R.id.btn_hub_ai_translate).setOnClickListener { openAiTranslateSettings() }
         findViewById<View>(R.id.btn_hub_game_modifier).setOnClickListener { openGameModifier() }
         findViewById<View>(R.id.btn_hub_gamepad_settings).setOnClickListener { openGamepadSettings() }
@@ -236,9 +287,14 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        registerGameProcessExitReceiver()
+    }
+
     override fun onResume() {
         super.onResume()
-        val latestList = LauncherActivity.obtainGameList(this, refresh = false)
+        val latestList = LauncherActivity.obtainGameList(this, refresh = false, allowAsyncInit = true)
         val listChanged = latestList !== gameList
         gameList = latestList
         gameList.observer = this
@@ -286,6 +342,11 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         super.onPause()
     }
 
+    override fun onStop() {
+        unregisterGameProcessExitReceiver()
+        super.onStop()
+    }
+
     override fun onDestroy() {
         UncensoredPatchManager.removeListener(uncensoredListener)
         if (::gameList.isInitialized && gameList.observer === this) {
@@ -296,6 +357,7 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         dismissRestoreModProgress()
         dismissUninstallDialog()
         dismissTrackedDialogs()
+        unregisterGameProcessExitReceiver()
         scope.cancel()
         super.onDestroy()
     }
@@ -506,15 +568,16 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         currentBootEntries = bootEntries
         currentBootEntriesPath = curItem?.path?.path
         val bootEntryRow = findViewById<View>(R.id.hub_boot_entry_row)
-        val bootEntryValue = findViewById<TextView>(R.id.hub_boot_entry_value)
+        val bootEntryButton = findViewById<Button>(R.id.btn_hub_switch_boot_entry)
         if (curItem != null && bootEntries.isNotEmpty()) {
             val selected = System4BootEntry.getSelectedEntry(this, curItem.path)
             val effective = selected.takeIf { it.isNotEmpty() && it in bootEntries }
             bootEntryRow.visibility = View.VISIBLE
-            bootEntryValue.text = effective ?: getString(R.string.hub_boot_entry_default)
+            // The label on the left is the setting name; the right-hand pill shows its value.
+            bootEntryButton.text = effective ?: getString(R.string.hub_boot_entry_default)
         } else {
             bootEntryRow.visibility = View.GONE
-            bootEntryValue.text = ""
+            bootEntryButton.text = ""
         }
     }
 
@@ -525,7 +588,11 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         uncBtn.setText(if (uncensoredInstalled) R.string.uncensored_patch_row_installed else R.string.uncensored_patch_title)
     }
 
-    private fun applyRunningStatusUi(curItem: Item?, isRunning: Boolean, isInstallingHere: Boolean) {
+    private fun applyRunningStatusUi(
+        curItem: Item?,
+        isRunning: Boolean,
+        isInstallingHere: Boolean
+    ) {
         val statusView = findViewById<TextView>(R.id.hub_status)
         val statusText: String
         val statusTone: UiKit.Tone
@@ -555,22 +622,29 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         UiKit.styleChip(statusView, statusTone, dot = true)
 
         val playBtn = findViewById<Button>(R.id.btn_hub_play)
-        playBtn.setTextColor(Color.WHITE)
+        val playBgColor = if (curItem != null) {
+            descriptor.accentColor
+        } else {
+            UiKit.blend(UiKit.bgColor(this), descriptor.accentColor, 0.85f)
+        }
+        val playFgColor = UiKit.contrastOn(playBgColor)
+        playBtn.setTextColor(playFgColor)
         if (curItem != null) {
+            val labelRes = if (isRunning) {
+                R.string.hub_btn_resume_game
+            } else {
+                R.string.hub_btn_start_game
+            }
             playBtn.text = UiKit.iconLabel(
-                this, R.drawable.ic_play_arrow, Color.WHITE,
-                getString(if (isRunning) R.string.hub_btn_resume_game else R.string.hub_btn_start_game)
+                this, R.drawable.ic_play_arrow, playFgColor, getString(labelRes)
             )
-            playBtn.background = UiKit.accentButtonBackground(this, descriptor.accentColor, 18f)
         } else {
             playBtn.text = UiKit.iconLabel(
-                this, R.drawable.ic_download, Color.WHITE,
+                this, R.drawable.ic_download, playFgColor,
                 getString(R.string.hub_btn_install_first)
             )
-            playBtn.background = UiKit.accentButtonBackground(
-                this, UiKit.withAlpha(descriptor.accentColor, 215), 18f
-            )
         }
+        playBtn.background = UiKit.accentButtonBackground(this, playBgColor, 18f)
     }
 
     private fun refreshUi() {
@@ -580,6 +654,13 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         findViewById<View>(R.id.hub_hero_card).background = UiKit.accentCard(
             this, descriptor.accentColor, R.dimen.ui_radius_card, clickable = false
         )
+        for (id in intArrayOf(
+            R.id.btn_hub_switch_instance,
+            R.id.btn_hub_switch_boot_entry,
+            R.id.btn_hub_text_encoding
+        )) {
+            findViewById<Button>(id)?.let { UiKit.styleTonalAccentButton(it, descriptor.accentColor) }
+        }
 
         val curItem = selectedItem
         UiKit.bindGameIcon(
@@ -600,6 +681,8 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         val touchEngine = resolveHubTouchEngine(curItem)
         val isLegacySystem3 = touchEngine == TouchGuideEngine.LEGACY_SYSTEM_3
         val isSys3x = isLegacySystem3 || touchEngine == TouchGuideEngine.SYSTEM_35
+        val upscalingConfig = curItem?.takeIf { it.error == null }
+            ?.let { GameUpscaling.getConfig(this, it.path) }
 
         // Coalesce running-process IPC into a single call and avoid sync disk probes when not running.
         val runningState = GameCatalog.getRunningGameState(this)
@@ -619,16 +702,25 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         applyRunningStatusUi(curItem, initialIsRunning, isInstallingHere)
 
         val translationView = findViewById<TextView>(R.id.hub_translation_badge)
-        val modInfo = if (curItem != null) gameList.getInstalledModInfo(curItem) else null
-        val hasChinese = GameCatalog.hasChineseTranslation(descriptor, curItem, modInfo)
-        translationView.text = getString(
-            if (hasChinese) R.string.game_translation_cn else R.string.game_translation_raw
-        )
-        UiKit.styleChip(
-            translationView,
-            if (hasChinese) UiKit.Tone.PRIMARY else UiKit.Tone.WARNING,
-            dot = false
-        )
+        if (AppSettings.isOnlineInstallEnabled(this)) {
+            val modInfo = if (curItem != null) gameList.getInstalledModInfo(curItem) else null
+            val hasChinese = GameCatalog.hasChineseTranslation(descriptor, curItem, modInfo)
+            translationView.visibility = View.VISIBLE
+            translationView.text = getString(
+                if (hasChinese) R.string.game_translation_cn else R.string.game_translation_raw
+            )
+            UiKit.styleChip(
+                translationView,
+                if (hasChinese) UiKit.Tone.PRIMARY else UiKit.Tone.WARNING,
+                dot = false
+            )
+        } else {
+            translationView.visibility = View.GONE
+        }
+        val engineBadgeView = findViewById<TextView>(R.id.hub_engine_badge)
+        val engineBadge = GameCatalog.resolveEngine(descriptor, curItem)
+        engineBadgeView.text = engineBadge.versionBadgeLabel()
+        UiKit.styleChip(engineBadgeView, engineBadge.versionBadgeTone(), dot = false)
 
         // Show the directory switch row when multiple copies exist, and keep it permanently
         // visible for multi-instance MOD games (Rance 10, Sengoku Rance) so players can
@@ -660,13 +752,14 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         applyBootEntryUi(curItem, cachedBootEntries ?: emptyList())
 
         val encodingRow = findViewById<View>(R.id.hub_text_encoding_row)
-        val encodingValue = findViewById<TextView>(R.id.hub_text_encoding_value)
+        val encodingButton = findViewById<Button>(R.id.btn_hub_text_encoding)
         if (curItem != null && curItem.error == null && !isLegacySystem3) {
             encodingRow.visibility = View.VISIBLE
-            encodingValue.text = getString(GameTextEncoding.labelRes(GameTextEncoding.get(this, curItem.path)))
+            // The label on the left is the setting name; the right-hand pill shows its value.
+            encodingButton.text = getString(GameTextEncoding.labelRes(GameTextEncoding.get(this, curItem.path)))
         } else {
             encodingRow.visibility = View.GONE
-            encodingValue.text = ""
+            encodingButton.text = ""
         }
 
         val onlineBtn = findViewById<Button>(R.id.btn_hub_online_install)
@@ -689,7 +782,7 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         }
         applyUncensoredRowUi(onlineEnabled, initialUncensored)
 
-        val rowAccent = UiKit.accentOnSurface(this, descriptor.accentColor)
+        val rowAccent = descriptor.accentColor
         UiKit.styleActionRow(onlineBtn, R.drawable.ic_cloud_download, rowAccent)
         UiKit.styleActionRow(localBtn, R.drawable.ic_folder_open, rowAccent)
         UiKit.styleActionRow(
@@ -698,17 +791,24 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
             rowAccent
         )
         UiKit.styleActionRow(uncBtn, R.drawable.ic_extension, rowAccent)
+        val officialStoreBtn = findViewById<Button>(R.id.btn_hub_official_store)
+        officialStoreBtn.visibility = View.VISIBLE
+        UiKit.styleActionRow(officialStoreBtn, R.drawable.ic_hub_official_store, rowAccent)
         val modBtn = findViewById<Button>(R.id.btn_hub_game_modifier)
         val padBtn = findViewById<Button>(R.id.btn_hub_gamepad_settings)
         val fontBtn = findViewById<Button>(R.id.btn_hub_font_settings)
+        val upscalingBtn = findViewById<Button>(R.id.btn_hub_upscaling)
         val aiTranslateBtn = findViewById<Button>(R.id.btn_hub_ai_translate)
         modBtn.visibility = if (isLegacySystem3) View.GONE else View.VISIBLE
         padBtn.visibility = if (isLegacySystem3) View.GONE else View.VISIBLE
         fontBtn.visibility = if (isLegacySystem3) View.GONE else View.VISIBLE
+        upscalingBtn.visibility = if (upscalingConfig == null) View.GONE else View.VISIBLE
+        upscalingBtn.text = getString(R.string.hub_upscaling)
         aiTranslateBtn.visibility = View.VISIBLE
         aiTranslateBtn.text = getString(R.string.action_ai_translate)
         UiKit.styleActionRow(findViewById(R.id.btn_hub_save_manager), R.drawable.ic_save, rowAccent)
         UiKit.styleActionRow(fontBtn, R.drawable.ic_font, rowAccent)
+        UiKit.styleActionRow(upscalingBtn, R.drawable.ic_upscale, rowAccent)
         UiKit.styleActionRow(aiTranslateBtn, R.drawable.ic_language, rowAccent)
         UiKit.styleActionRow(modBtn, R.drawable.ic_tune, rowAccent)
         UiKit.styleActionRow(padBtn, R.drawable.ic_gamepad, rowAccent)
@@ -874,15 +974,18 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         }
         val selected = System4BootEntry.getSelectedEntry(this, item.path)
         val curIdx = entries.indexOf(selected).let { if (it >= 0) it + 1 else 0 }
+        val effectiveSelected = if (curIdx > 0) entries[curIdx - 1] else ""
         trackDialog(
             AlertDialog.Builder(this)
                 .setTitle(R.string.hub_boot_entry)
                 .setSingleChoiceItems(labels, curIdx) { dlg, which ->
                     val chosen = if (which > 0 && which <= entries.size) entries[which - 1] else ""
+                    val changed = chosen != effectiveSelected
                     System4BootEntry.setSelectedEntry(this, item.path, chosen)
                     gameList.refreshItemMetadata(item)
                     rebindGameState()
                     refreshUi()
+                    if (changed) GameRestartHint.showIfSameGameRunning(this, item.path.path)
                     dlg.dismiss()
                 }
                 .setNegativeButton(R.string.cancel, null)
@@ -912,13 +1015,27 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
                 .setTitle(R.string.hub_text_encoding)
                 .setSingleChoiceItems(labels, curIdx) { dlg, which ->
                     val chosen = values.getOrElse(which) { GameTextEncoding.AUTO }
+                    val changed = chosen != current
                     GameTextEncoding.set(this, item.path, chosen)
                     refreshUi()
+                    if (changed) GameRestartHint.showIfSameGameRunning(this, item.path.path)
                     dlg.dismiss()
                 }
                 .setNegativeButton(R.string.cancel, null)
                 .show()
         )
+    }
+
+    private fun openUpscalingSettings() {
+        val item = selectedItem ?: return
+        if (item.error != null) return
+        val displayTitle = findViewById<TextView>(R.id.hub_title).text?.toString()?.takeIf { it.isNotBlank() }
+            ?: descriptor.title
+        val intent = Intent(this, GameUpscalingActivity::class.java)
+            .putExtra(GameUpscalingActivity.EXTRA_GAME_PATH, item.path.path)
+            .putExtra(GameUpscalingActivity.EXTRA_GAME_ID, descriptor.id)
+            .putExtra(GameUpscalingActivity.EXTRA_GAME_TITLE, displayTitle)
+        startActivity(intent)
     }
 
     private fun showCreateInstanceDialog() {
@@ -1510,6 +1627,7 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
                     setOnClickListener { UncensoredPatchManager.cancelActiveInstall() }
                 }
                 show()
+                UiKit.tintProgressDialog(this, descriptor.accentColor)
             }
         }
         val dlg = uncensoredProgressDialog ?: return
@@ -1552,6 +1670,137 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         safeDismiss(dlg)
         if (progressDialog == null && uninstallDialog == null && restoreModDialog == null) {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun showOfficialStoreDialog() {
+        val links = OfficialStoreCatalog.linksFor(descriptor.id)
+        if (links.isEmpty()) return
+        val uiLang = AppSettings.resolveLocale(this).language
+        val padH = UiKit.dpInt(this, 24)
+        val rowPadV = UiKit.dpInt(this, 12)
+        val iconPx = UiKit.dpInt(this, 18)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val subtitleView = TextView(this).apply {
+            setText(R.string.official_store_dialog_subtitle)
+            setTextColor(getColor(R.color.ui_text_secondary))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(padH, UiKit.dpInt(this@GameHubActivity, 6), padH, UiKit.dpInt(this@GameHubActivity, 10))
+        }
+        root.addView(subtitleView)
+
+        val listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
+            dividerDrawable = getDrawable(R.drawable.divider_line)
+            dividerPadding = UiKit.dpInt(this@GameHubActivity, 20)
+        }
+
+        var dialog: AlertDialog? = null
+        for (link in links) {
+            val label = link.displayName(uiLang)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundResource(R.drawable.bg_row_action)
+                isClickable = true
+                isFocusable = true
+                minimumHeight = UiKit.dpInt(this@GameHubActivity, 56)
+                setPadding(padH, rowPadV, padH, rowPadV)
+                setOnClickListener {
+                    dialog?.dismiss()
+                    openOfficialStoreUrl(link, label)
+                }
+            }
+
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 0, UiKit.dpInt(this@GameHubActivity, 12), 0)
+            }
+            val primaryTv = TextView(this).apply {
+                text = label
+                setTextColor(getColor(R.color.ui_text_primary))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val hostText = link.host.ifEmpty { link.url }
+            val secondaryTv = TextView(this).apply {
+                text = hostText
+                setTextColor(getColor(R.color.ui_text_secondary))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            textCol.addView(primaryTv)
+            textCol.addView(
+                secondaryTv,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = UiKit.dpInt(this@GameHubActivity, 2)
+                }
+            )
+            row.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+            val arrow = ImageView(this).apply {
+                setImageResource(R.drawable.ic_open_in_new)
+                imageTintList = ColorStateList.valueOf(getColor(R.color.ui_text_tertiary))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            row.addView(arrow, LinearLayout.LayoutParams(iconPx, iconPx))
+            listContainer.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
+        val scrollView = ScrollView(this).apply {
+            addView(
+                listContainer,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        root.addView(
+            scrollView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val built = AlertDialog.Builder(this)
+            .setTitle(R.string.official_store_dialog_title)
+            .setView(root)
+            .setNegativeButton(R.string.error_report_btn_close, null)
+            .create()
+        dialog = built
+        built.show()
+        trackDialog(built)
+    }
+
+    private fun openOfficialStoreUrl(link: OfficialStoreLink, label: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link.url)))
+        } catch (_: Throwable) {
+            try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText(label, link.url))
+            } catch (_: Throwable) {
+            }
+            Toast.makeText(this, R.string.official_store_link_copied, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1748,6 +1997,7 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
                     "Restoring vanilla files…"
                 )
                 show()
+                UiKit.tintProgressDialog(this, descriptor.accentColor)
             }
             scope.launch {
                 while (gameList.isRestoringMod) {
@@ -1906,6 +2156,7 @@ class GameHubActivity : ThemedActivity(), GameListObserver, GameAccentHost {
                     gameList.cancelInstall()
                 }
                 show()
+                UiKit.tintProgressDialog(this, descriptor.accentColor)
             }
         }
         val dlg = progressDialog ?: return

@@ -404,14 +404,27 @@ class WebDavClient(
         return parsePropfindXml(resp.body, resp.effectivePath, parentRelPath)
     }
 
-    fun download(relativeFilePath: String): ByteArray {
+    @JvmOverloads
+    fun download(relativeFilePath: String, expected: WebDavEntry? = null): ByteArray {
         val encoded = buildEncodedPath(relativeFilePath, trailingSlash = false)
         val resp = request("GET", encoded, emptyMap(), null, MAX_FILE_BYTES)
         if (resp.statusCode == 401 || resp.statusCode == 403) {
             throw WebDavHttpException(resp.statusCode, "Authentication failed (HTTP ${resp.statusCode})")
         }
-        if (resp.statusCode !in 200..299) {
+        // Save sync never requests a range. Only a complete representation can
+        // replace the local save or become the basis for future comparisons.
+        if (resp.statusCode != 200) {
             throw WebDavHttpException(resp.statusCode, "GET $encoded failed (HTTP ${resp.statusCode})")
+        }
+        if (resp.firstHeader("content-range") != null) {
+            throw IOException("Unexpected partial GET response for $encoded")
+        }
+        if (expected != null && expected.size >= 0 && resp.body.size.toLong() != expected.size) {
+            throw IOException("GET $encoded returned ${resp.body.size} bytes, expected ${expected.size}")
+        }
+        val etag = resp.firstHeader("etag")
+        if (isStrongEtag(expected?.etag) && isStrongEtag(etag) && expected?.etag != etag) {
+            throw IOException("Remote save changed during GET: $encoded")
         }
         return resp.body
     }
@@ -555,8 +568,9 @@ class WebDavClient(
         var currentPath = encodedPath
         var authHeader = basicAuthHeader()
         var digestTried = false
+        var redirects = 0
 
-        for (hop in 0..MAX_REDIRECTS) {
+        while (true) {
             val resp = executeOnce(currentUri, method, currentPath, headers, authHeader, body, maxResponseBytes)
             if (resp.statusCode == 401 && !digestTried && (username.isNotEmpty() || password.isNotEmpty())) {
                 val wwwAuth = resp.headers["www-authenticate"]?.firstOrNull {
@@ -573,7 +587,7 @@ class WebDavClient(
             }
             if (resp.statusCode in listOf(301, 302, 307, 308)) {
                 val location = resp.firstHeader("location")?.trim()
-                if (!location.isNullOrEmpty() && hop < MAX_REDIRECTS) {
+                if (!location.isNullOrEmpty() && redirects < MAX_REDIRECTS) {
                     val target = try {
                         currentUri.resolve(location)
                     } catch (_: Throwable) {
@@ -585,13 +599,15 @@ class WebDavClient(
                         if (!target.rawQuery.isNullOrEmpty()) {
                             currentPath = "$currentPath?${target.rawQuery}"
                         }
+                        redirects++
+                        digestTried = false
+                        authHeader = basicAuthHeader()
                         continue
                     }
                 }
             }
             return resp
         }
-        throw IOException("Too many WebDAV redirects")
     }
 
     private fun isSameOrigin(a: URI, b: URI): Boolean {
@@ -786,7 +802,7 @@ class WebDavClient(
                 }
                 break
             }
-            if (out.size() + chunkSize > maxBytes) {
+            if (chunkSize > maxBytes - out.size()) {
                 throw IOException("Chunked response exceeds size limit ($maxBytes)")
             }
             var remaining = chunkSize

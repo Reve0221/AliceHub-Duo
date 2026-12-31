@@ -17,6 +17,8 @@
 #ifndef SYSTEM4_EFFECT_H
 #define SYSTEM4_EFFECT_H
 
+#include <stdbool.h>
+
 struct texture;
 
 enum effect {
@@ -80,6 +82,8 @@ enum effect {
 extern const char *effect_names[NR_EFFECTS];
 
 int effect_init(enum effect type);
+// Set the CG whose alpha channel orders the pixels of EFFECT_AMAP_CROSSFADE.
+bool effect_set_mask(int cg_no);
 void effect_update_texture(int type, struct texture *dst, struct texture *old, struct texture *new, float rate);
 int effect_update(float rate);
 int effect_fini(void);

@@ -17,6 +17,7 @@
 #ifndef SYSTEM4_VM_H
 #define SYSTEM4_VM_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include "system4.h"
@@ -56,6 +57,8 @@ extern struct ain *ain;
 extern union vm_value *stack;
 extern int32_t stack_ptr;
 void vm_stack_ensure(size_t needed);
+uint32_t math_entropy_seed(void);
+void math_seed_for_new_session(void);
 
 static inline union vm_value _vm_id(union vm_value v)
 {
@@ -126,6 +129,7 @@ void vm_sleep(int ms);
 int vm_scale_sleep_ms(int ms);
 int vm_set_game_speed_percent(int pct);
 int vm_get_game_speed_percent(void);
+void vm_clock_reset(bool reset_speed);
 
 void hll_call(int libno, int fno);
 bool library_exists(int libno);
@@ -152,7 +156,26 @@ _Noreturn void _vm_error(const char *fmt, ...);
 _Noreturn void vm_exit(int code);
 _Noreturn void vm_reset(void);
 void vm_request_reset(void);
+void vm_cancel_reset(void);
 bool vm_reset_requested(void);
+
+enum vm_irq_flag {
+	VM_IRQ_RESET      = 1u << 0,
+	VM_IRQ_QUICKSAVE  = 1u << 1,
+	VM_IRQ_SCREENSHOT = 1u << 2,
+};
+
+extern atomic_uint vm_interrupt_flags;
+
+static inline void vm_irq_set(unsigned mask)
+{
+	atomic_fetch_or_explicit(&vm_interrupt_flags, mask, memory_order_release);
+}
+
+static inline void vm_irq_clear(unsigned mask)
+{
+	atomic_fetch_and_explicit(&vm_interrupt_flags, ~mask, memory_order_acq_rel);
+}
 void vm_delegate_on_remove(struct page *page, int index);
 void vm_delegate_reset_call_stack(void);
 void vm_delegate_analyze_resumed_frames(uint32_t top_pause_ip);
@@ -214,6 +237,7 @@ static inline float get_argument_float(int n)
 
 uint32_t get_switch_address(int no, int val);
 uint32_t get_strswitch_address(int no, struct string *str);
+void vm_reset_switch_cache(void);
 
 int vm_save_image(const char *key, const char *path);
 void vm_load_image(const char *key, const char *path);

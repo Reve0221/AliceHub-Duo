@@ -3,7 +3,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#ifndef NOUSER
+#define NOUSER
+#endif
+#include <windows.h>
+#include <io.h>
+#else
 #include <strings.h>
 #include <unistd.h>
 #endif
@@ -37,12 +52,17 @@
 #define SJIS_DIFFICULTY   "\x81\x9f\x93\xef\x88\xd5\x93\x78"
 
 #ifndef MODIFIER_OFFLINE_ONLY
+#include <stdatomic.h>
+#include "system4/mt19937int.h"
 #include "vm.h"
 #include "vm/heap.h"
 #include "vm/page.h"
 #include "input.h"
+#include "mixer.h"
 #include "modifier.h"
+#include "gfx/font.h"
 #include "parts.h"
+#include "quicksave.h"
 #include "sact.h"
 #include "sprite.h"
 #include "xsystem4.h"
@@ -55,7 +75,46 @@ static bool s_wait_post_rcs_streamer_refresh = false;
 static bool s_pending_clear_card_cache = false;
 static bool s_pending_live_ui_refresh = false;
 static bool s_in_modifier_frame = false;
+static atomic_bool g_quit_requested = false;
+static atomic_uint_fast64_t g_mod_state_ver = 1;
+static uint64_t s_mod_seen_ver = 0;
+static atomic_uint_fast32_t g_cfg_path_ver = 1;
+static uint32_t s_seen_cfg_path_ver = 0;
+static bool s_vm_ready_published = false;
+#ifndef __ANDROID__
+static bool s_env_checked = false;
+static char *s_action_file = NULL;
+static char *s_state_file = NULL;
+#endif
+static struct {
+	bool initial_cfg_checked;
+	bool has_pending_sm;
+	int font_pct;
+	int sb_pct;
+	int r10_lock_mask;
+	int dd_lock_mask;
+	int ev_lock_mask;
+	int sr_lock_mask;
+	int r01_lock_mask;
+	int r02_lock_mask;
+	int r03_lock_mask;
+	int r08_lock_mask;
+	int r09_lock_mask;
+	int ex_lock_mask;
+	uint32_t req_seq;
+	uint32_t built_seq;
+} s_mod_snap = { .font_pct = 100, .sb_pct = 100 };
+
+static inline void modifier_bump_state_ver(void)
+{
+	atomic_fetch_add_explicit(&g_mod_state_ver, 1, memory_order_release);
+}
 static bool s_game_config_ready = false;
+
+bool modifier_api_is_quit_requested(void)
+{
+	return atomic_load(&g_quit_requested) || input_is_force_quit_requested();
+}
 static bool s_game_config_loaded = false;
 static int s_last_observed_summary_mode = -1;
 
@@ -136,6 +195,7 @@ static int s_last_observed_summary_mode = -1;
 #define LOCK_R02_NO_ENCOUNT       (1 << 4)
 
 extern const struct ex *main_ex_get_file(void);
+extern uint64_t main_ex_get_generation(void);
 
 /* Shift-JIS global/member names for Evenicle (Evenicle.ain v6) */
 /* NOTE: split hex escapes before [0-9a-fA-F] so C doesn't fold them into >0xFF. */
@@ -200,6 +260,10 @@ static pthread_cond_t g_mod_cond = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t g_cfg_io_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_cfg_tmp_seq = 0;
 static bool g_vm_ready_cached = false;
+#ifndef __EMSCRIPTEN__
+static pthread_t g_vm_thread;
+static bool g_vm_thread_valid = false;
+#endif
 static int g_live_lock_mask = 0;
 static bool g_has_lock_mask_init = false;
 static int g_dohna_lock_mask = 0;
@@ -235,6 +299,9 @@ static int g_scrollbar_scale_pct = 100;
 static bool g_has_ui_scale_init = false;
 static char *g_ui_scale_game_key = NULL;
 static int s_applied_font_scale_pct = 100;
+static int s_applied_letter_spacing_pct = 100;
+static int s_applied_line_spacing_pct = 100;
+static int s_applied_overflow_guard = 1;
 static int s_applied_scrollbar_scale_pct = 100;
 static int g_pending_lock_streamer_mode = -1;
 
@@ -301,11 +368,11 @@ static void modifier_enqueue_action_locked(char *owned_json)
 		free(g_pending_actions[g_pending_action_head]);
 		g_pending_actions[g_pending_action_head] = NULL;
 		g_pending_action_head = (g_pending_action_head + 1) % MOD_PENDING_ACTION_CAP;
-		g_pending_action_count--;
+		__atomic_fetch_sub(&g_pending_action_count, 1, __ATOMIC_RELEASE);
 	}
 	int tail = (g_pending_action_head + g_pending_action_count) % MOD_PENDING_ACTION_CAP;
 	g_pending_actions[tail] = owned_json;
-	g_pending_action_count++;
+	__atomic_fetch_add(&g_pending_action_count, 1, __ATOMIC_RELEASE);
 }
 
 static char *modifier_dequeue_action_locked(void)
@@ -315,7 +382,7 @@ static char *modifier_dequeue_action_locked(void)
 	char *item = g_pending_actions[g_pending_action_head];
 	g_pending_actions[g_pending_action_head] = NULL;
 	g_pending_action_head = (g_pending_action_head + 1) % MOD_PENDING_ACTION_CAP;
-	g_pending_action_count--;
+	__atomic_fetch_sub(&g_pending_action_count, 1, __ATOMIC_RELEASE);
 	return item;
 }
 
@@ -586,12 +653,31 @@ static void persist_streamer_mode_to_savedir(bool streamer_mode_enabled)
 	free(cfg_path);
 }
 
+#ifdef _WIN32
+static wchar_t *modifier_utf8_to_wide(const char *s)
+{
+	if (!s)
+		return NULL;
+	int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+	if (n <= 0)
+		return NULL;
+	wchar_t *w = malloc((size_t)n * sizeof(wchar_t));
+	if (!w)
+		return NULL;
+	if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) <= 0) {
+		free(w);
+		return NULL;
+	}
+	return w;
+}
+#endif
+
 static bool write_config_atomic_unique(const char *cfg_path, const char *data, size_t len, uint32_t seq)
 {
 	if (!cfg_path || !cfg_path[0] || !data)
 		return false;
 #ifdef _WIN32
-	unsigned long pid_v = 0;
+	unsigned long pid_v = (unsigned long)GetCurrentProcessId();
 #else
 	unsigned long pid_v = (unsigned long)getpid();
 #endif
@@ -602,19 +688,66 @@ static bool write_config_atomic_unique(const char *cfg_path, const char *data, s
 		return false;
 	snprintf(tmp_path, cap, "%s.%lu.%lu.%u.tmp", cfg_path, pid_v, tid_v, seq);
 
+#ifdef _WIN32
+	wchar_t *wtmp = modifier_utf8_to_wide(tmp_path);
+	wchar_t *wcfg = modifier_utf8_to_wide(cfg_path);
+	if (!wtmp || !wcfg) {
+		free(wtmp);
+		free(wcfg);
+		free(tmp_path);
+		return false;
+	}
+	FILE *fp = _wfopen(wtmp, L"wb");
+	if (!fp) {
+		free(wtmp);
+		free(wcfg);
+		free(tmp_path);
+		return false;
+	}
+	bool ok = (len == 0 || fwrite(data, 1, len, fp) == len) && fflush(fp) == 0;
+	if (ok) {
+		int fd = _fileno(fp);
+		if (fd >= 0 && _commit(fd) != 0)
+			ok = false;
+	}
+	if (fclose(fp) != 0)
+		ok = false;
+	if (ok) {
+		bool moved = false;
+		DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+		for (int attempt = 0; attempt < 5; attempt++) {
+			if (MoveFileExW(wtmp, wcfg, flags)) {
+				moved = true;
+				break;
+			}
+			DWORD err = GetLastError();
+			if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION)
+				break;
+			Sleep((DWORD)(10u * (unsigned)(attempt + 1)));
+		}
+		if (!moved)
+			ok = false;
+		else
+			file_note_fs_mutation();
+	}
+	if (!ok)
+		DeleteFileW(wtmp);
+	free(wtmp);
+	free(wcfg);
+	free(tmp_path);
+	return ok;
+#else
 	FILE *fp = fopen(tmp_path, "wb");
 	if (!fp) {
 		free(tmp_path);
 		return false;
 	}
 	bool ok = (len == 0 || fwrite(data, 1, len, fp) == len) && fflush(fp) == 0;
-#ifndef _WIN32
 	if (ok) {
 		int fd = fileno(fp);
 		if (fd >= 0)
 			(void)fsync(fd);
 	}
-#endif
 	if (fclose(fp) != 0)
 		ok = false;
 	if (ok) {
@@ -627,6 +760,7 @@ static bool write_config_atomic_unique(const char *cfg_path, const char *data, s
 		remove(tmp_path);
 	free(tmp_path);
 	return ok;
+#endif
 }
 
 static void persist_modifier_config_from_native(int lock_mask)
@@ -746,7 +880,15 @@ static void persist_modifier_config_from_native(int lock_mask)
 	int disk_r01_mask = (j_r01_mask && cJSON_IsNumber(j_r01_mask)) ? j_r01_mask->valueint : 0;
 	int disk_r02_mask = (j_r02_mask && cJSON_IsNumber(j_r02_mask)) ? j_r02_mask->valueint : 0;
 	bool persist_per_game_ui = has_ui_init && ui_game_key && ui_game_key[0];
-	int disk_font = persist_per_game_ui
+#ifdef __ANDROID__
+	/* On Android, FontAdjustments owns per-font sizes while nativeSetUiScale
+	 * pushes the active font's effective percentage. Never overwrite the legacy
+	 * per-game game_font_scale_pct fallback map from native persistence. */
+	bool persist_per_game_font = false;
+#else
+	bool persist_per_game_font = persist_per_game_ui;
+#endif
+	int disk_font = persist_per_game_font
 		? cjson_get_per_game_scale(root, "game_font_scale_pct", ui_game_key, 100, clamp_font_scale_pct)
 		: cur_font_pct;
 	int disk_sb = persist_per_game_ui
@@ -816,10 +958,10 @@ static void persist_modifier_config_from_native(int lock_mask)
 	ex_save_locks_to_json(root, cur_ex_masks, has_ex_init);
 	cJSON_DeleteItemFromObject(root, "font_scale_pct");
 	cJSON_DeleteItemFromObject(root, "scrollbar_scale_pct");
-	if (persist_per_game_ui) {
+	if (persist_per_game_font)
 		cjson_set_per_game_scale(root, "game_font_scale_pct", ui_game_key, cur_font_pct, 100);
+	if (persist_per_game_ui)
 		cjson_set_per_game_scale(root, "game_scrollbar_scale_pct", ui_game_key, cur_sb_pct, 100);
-	}
 	cJSON_DeleteItemFromObject(root, "config_seq");
 	cJSON_AddNumberToObject(root, "config_seq", next_seq);
 	if (!cJSON_GetObjectItem(root, "floating_default_on_v1"))
@@ -849,7 +991,7 @@ static void persist_modifier_config_from_native(int lock_mask)
 
 #endif
 
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(MODIFIER_STANDALONE_TEST) || defined(MODIFIER_OFFLINE_ONLY)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(ALICEHUB_WINDOWS) || defined(MODIFIER_STANDALONE_TEST) || defined(MODIFIER_OFFLINE_ONLY) || defined(ALICEHUB_OHOS) || defined(__EMSCRIPTEN__)
 
 static int32_t gs_get_field_int(struct gsave *gs, int32_t rec_idx, const char *name1, const char *name2, int32_t def_val)
 {
@@ -999,6 +1141,13 @@ static char *read_local_save_summary_str(const char *path)
 	enum savefile_error serr;
 	struct gsave *gs = gsave_read(path, &serr);
 	cJSON *root = cJSON_CreateObject();
+#if defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX)
+	if (gs && !gs_find_global(gs, "g_gameContext", NULL) && !gs_find_global(gs, GBK_BATTLE_COUNT, SJIS_BATTLE_COUNT)) {
+		gsave_free(gs);
+		gs = NULL;
+		serr = SAVEFILE_UNSUPPORTED_FORMAT;
+	}
+#endif
 	if (!gs) {
 		cJSON_AddBoolToObject(root, "valid", false);
 		cJSON_AddStringToObject(root, "error", savefile_strerror(serr));
@@ -1112,6 +1261,12 @@ static bool write_local_save_mod_str(const char *path, const char *mod_json_str)
 
 	enum savefile_error serr;
 	struct gsave *gs = gsave_read(path, &serr);
+#if defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX)
+	if (gs && !gs_find_global(gs, "g_gameContext", NULL) && !gs_find_global(gs, GBK_BATTLE_COUNT, SJIS_BATTLE_COUNT)) {
+		gsave_free(gs);
+		gs = NULL;
+	}
+#endif
 	if (!gs) {
 		cJSON_Delete(mod);
 		return false;
@@ -3607,6 +3762,9 @@ static void maybe_load_initial_modifier_config(void)
 	char *raw = file_read(cfg_path, &sz);
 	free(cfg_path);
 	if (!raw) {
+		pthread_mutex_lock(&g_mod_mutex);
+		g_initial_cfg_checked = true;
+		pthread_mutex_unlock(&g_mod_mutex);
 		free(ui_game_key);
 		return;
 	}
@@ -3614,6 +3772,9 @@ static void maybe_load_initial_modifier_config(void)
 	free(raw);
 	if (!root || !cJSON_IsObject(root)) {
 		cJSON_Delete(root);
+		pthread_mutex_lock(&g_mod_mutex);
+		g_initial_cfg_checked = true;
+		pthread_mutex_unlock(&g_mod_mutex);
 		free(ui_game_key);
 		return;
 	}
@@ -3640,6 +3801,15 @@ static void maybe_load_initial_modifier_config(void)
 		mask |= LOCK_DISABLE_STREAMER_MODE;
 	int font_pct = cjson_get_per_game_scale(root, "game_font_scale_pct", ui_game_key, 100, clamp_font_scale_pct);
 	int sb_pct   = cjson_get_per_game_scale(root, "game_scrollbar_scale_pct", ui_game_key, 100, clamp_scrollbar_scale_pct);
+	{
+		const char *env_font = getenv("XSYS4_FONT_SCALE");
+		if (env_font && env_font[0]) {
+			char *end = NULL;
+			long v = strtol(env_font, &end, 10);
+			if (end != env_font && v > 0 && v <= 1000)
+				font_pct = clamp_font_scale_pct((int)v);
+		}
+	}
 	free(ui_game_key);
 
 	bool apply_initial_scale = false;
@@ -3696,6 +3866,7 @@ static void maybe_load_initial_modifier_config(void)
 		s_applied_font_scale_pct = font_pct;
 		s_applied_scrollbar_scale_pct = sb_pct;
 		parts_set_modifier_font_scale(font_pct);
+		gfx_set_modifier_font_scale(font_pct);
 		parts_set_modifier_scrollbar_scale(sb_pct);
 	}
 }
@@ -3705,6 +3876,8 @@ static void modifier_mark_config_ready(void)
 	if (!vm_globals_ready())
 		return;
 	maybe_load_initial_modifier_config();
+	s_mod_seen_ver = 0;
+	modifier_bump_state_ver();
 	if (!game_rance10) {
 		s_game_config_ready = true;
 		return;
@@ -3755,13 +3928,92 @@ void modifier_on_config_loaded(void)
 }
 
 static void ex_hhr_reset_assists(void);
+static void ex_dt_on_battle_damage(void);
+static int ex_r06_heal_corrupted_items(void);
+
+static uint32_t mod_entropy_seed(void)
+{
+	static atomic_uint_fast32_t seq = 0;
+	uint64_t t = (uint64_t)time(NULL);
+#ifdef _MSC_VER
+	t ^= ((uint64_t)clock() << 16);
+	struct timespec ts;
+	if (timespec_get(&ts, TIME_UTC) == TIME_UTC)
+		t ^= ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec;
+#else
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+		t ^= ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec;
+	if (clock_gettime(CLOCK_REALTIME, &ts) == 0)
+		t ^= ((uint64_t)ts.tv_nsec << 11) ^ (uint64_t)ts.tv_sec;
+#endif
+	uint32_t s = (uint32_t)(t ^ (t >> 32));
+	uint32_t n = (uint32_t)atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed) + 1u;
+	s ^= n * 2654435761u;
+	s ^= (uint32_t)((uintptr_t)&seq >> 4);
+	s ^= s >> 16;
+	s *= 0x85ebca6bu;
+	s ^= s >> 13;
+	s *= 0xc2b2ae35u;
+	s ^= s >> 16;
+	return s;
+}
+
+/*
+ * Legacy AliceHub builds ran FixedRandomDigit@0 before main()/initLibrary() while
+ * Math.c still fell back to hardcoded seed 4357, writing the identical 32767-float
+ * g_randomDigit.m_rand table into every Rance 10 / Never-Setting Sun savefile.
+ * Detect that exact 8-float mt19937(4357) fingerprint on save load and heal the
+ * table with fresh entropy without touching PC saves or already-random tables.
+ */
+static bool vm_heal_rance10_legacy_fixed_rng(void)
+{
+	if (!vm_globals_ready())
+		return false;
+	struct page *rd = vm_get_global_page("g_randomDigit", NULL);
+	if (!rd || rd->type != STRUCT_PAGE)
+		return false;
+	struct page *m_rand = vm_get_field_page(rd, "m_rand", NULL);
+	if (!m_rand || m_rand->type != ARRAY_PAGE || m_rand->array.rank > 1 || m_rand->nr_vars < 8)
+		return false;
+	bool is_float_arr = (m_rand->a_type == AIN_ARRAY_FLOAT) ||
+		(m_rand->a_type == AIN_ARRAY && m_rand->array.element_type.data == AIN_FLOAT);
+	if (!is_float_arr)
+		return false;
+
+	struct mt19937 ref_mt;
+	mt19937_init(&ref_mt, 4357);
+	for (int i = 0; i < 8; i++) {
+		float expected = (float)(mt19937_genrand(&ref_mt) * (1.0 / 4294967296.0));
+		if (memcmp(&m_rand->values[i].f, &expected, sizeof(float)) != 0)
+			return false;
+	}
+
+	uint32_t seed = mod_entropy_seed() | 1u;
+	if (seed == 4357u)
+		seed = (seed ^ 0x9e3779b8u) | 1u;
+	struct mt19937 fresh_mt;
+	mt19937_init(&fresh_mt, seed);
+	mt19937_genrand(&fresh_mt);
+	for (int i = 0; i < m_rand->nr_vars; i++) {
+		m_rand->values[i].f = (float)(mt19937_genrand(&fresh_mt) * (1.0 / 4294967296.0));
+	}
+	NOTICE("Rance 10: re-seeded legacy fixed-seed (4357) g_randomDigit table (%d entries)", m_rand->nr_vars);
+	return true;
+}
 
 void modifier_on_globals_loaded(void)
 {
 	ex_hhr_reset_assists();
+	if (game_rance6 && vm_globals_ready()) {
+		int healed = ex_r06_heal_corrupted_items();
+		if (healed > 0)
+			NOTICE("Rance 06: healed %d corrupted key/special item count(s)", healed);
+	}
 	if (!game_rance10 || !vm_globals_ready())
 		return;
 	vm_ensure_card_org_fallback_proc();
+	vm_heal_rance10_legacy_fixed_rng();
 	if (!vm_has_mod_streamer_mode() || !s_game_config_ready)
 		return;
 	pthread_mutex_lock(&g_mod_mutex);
@@ -3969,6 +4221,684 @@ static void vm_boost_card_array(struct page *arr, int set_count, int add_count, 
 			int32_t cur_hp = vm_get_field_int(c_page, "m_totalHp", NULL, 100);
 			if (cur_hp < hp_bonus)
 				vm_set_field_int(c_page, "m_totalHp", NULL, hp_bonus);
+		}
+	}
+}
+
+struct r10_card_meta_entry {
+	char *raw_id;
+	char *id_u;
+	char *name_u;
+	int org_id;
+	int type;
+};
+struct r10_ex_card_entry {
+	char *raw_id;
+	char *raw_char_id;
+	char *id_u;
+	char *char_u;
+	int org_id;
+	int card_type;
+	int base_hp;
+	int base_atk;
+};
+static struct ain *s_r10_card_meta_ain = NULL;
+static struct r10_card_meta_entry *s_r10_card_meta = NULL;
+static int s_r10_card_meta_count = 0;
+static int s_r10_card_meta_cap = 0;
+static const struct ex *s_r10_ex_catalog_ex = NULL;
+static uint64_t s_r10_ex_catalog_gen = 0;
+static struct r10_ex_card_entry *s_r10_ex_cards = NULL;
+static int s_r10_ex_card_count = 0;
+static int s_r10_ex_card_cap = 0;
+static int s_r10_st_player_card = -1;
+static int s_r10_fno_card_view_name = -1;
+static int s_r10_fno_card_org_id = -1;
+static int s_r10_fno_card_type = -1;
+static int s_r10_fno_card_ctor = -1;
+static int s_r10_fno_pcc_add = -1;
+static int s_r10_fno_pcc_erase = -1;
+static int s_r10_fno_char_add = -1;
+static int s_r10_fno_party_unset = -1;
+static int s_r10_fno_party_recalc = -1;
+
+static void vm_r10_free_ex_catalog(void)
+{
+	for (int i = 0; i < s_r10_ex_card_count; i++) {
+		free(s_r10_ex_cards[i].raw_id);
+		free(s_r10_ex_cards[i].raw_char_id);
+		free(s_r10_ex_cards[i].id_u);
+		free(s_r10_ex_cards[i].char_u);
+	}
+	free(s_r10_ex_cards);
+	s_r10_ex_cards = NULL;
+	s_r10_ex_card_count = 0;
+	s_r10_ex_card_cap = 0;
+	s_r10_ex_catalog_ex = NULL;
+	s_r10_ex_catalog_gen = 0;
+}
+
+static void vm_r10_free_card_meta(void)
+{
+	for (int i = 0; i < s_r10_card_meta_count; i++) {
+		free(s_r10_card_meta[i].raw_id);
+		free(s_r10_card_meta[i].id_u);
+		free(s_r10_card_meta[i].name_u);
+	}
+	free(s_r10_card_meta);
+	s_r10_card_meta = NULL;
+	s_r10_card_meta_count = 0;
+	s_r10_card_meta_cap = 0;
+	s_r10_card_meta_ain = NULL;
+	vm_r10_free_ex_catalog();
+	s_r10_st_player_card = -1;
+	s_r10_fno_card_view_name = -1;
+	s_r10_fno_card_org_id = -1;
+	s_r10_fno_card_type = -1;
+	s_r10_fno_card_ctor = -1;
+	s_r10_fno_pcc_add = -1;
+	s_r10_fno_pcc_erase = -1;
+	s_r10_fno_char_add = -1;
+	s_r10_fno_party_unset = -1;
+	s_r10_fno_party_recalc = -1;
+}
+
+static void vm_r10_ensure_card_fns(void)
+{
+	if (!ain || s_r10_card_meta_ain == ain)
+		return;
+	vm_r10_free_card_meta();
+	s_r10_card_meta_ain = ain;
+	s_r10_st_player_card = ain_get_struct(ain, "PlayerCard");
+	for (int i = 0; i < ain->nr_functions; i++) {
+		struct ain_function *f = &ain->functions[i];
+		const char *fn = f->name;
+		if (!fn) continue;
+		if (f->nr_args == 0) {
+			if (!strcmp(fn, "PlayerCard@ViewName::get") && s_r10_fno_card_view_name < 0)
+				s_r10_fno_card_view_name = i;
+			else if (!strcmp(fn, "PlayerCard@OrganizationId::get") && s_r10_fno_card_org_id < 0)
+				s_r10_fno_card_org_id = i;
+			else if (!strcmp(fn, "PlayerCard@Type::get") && s_r10_fno_card_type < 0)
+				s_r10_fno_card_type = i;
+			else if (!strcmp(fn, "Party@RecalcStatus") && s_r10_fno_party_recalc < 0)
+				s_r10_fno_party_recalc = i;
+		} else if (f->nr_args == 1 && f->vars) {
+			enum ain_data_type a0 = f->vars[0].type.data;
+			if (!strcmp(fn, "PlayerCard@0") && a0 == AIN_STRING && s_r10_fno_card_ctor < 0)
+				s_r10_fno_card_ctor = i;
+			else if (!strcmp(fn, "PlayerCardCollection@Add") &&
+			         (a0 == AIN_REF_STRUCT || a0 == AIN_STRUCT) && s_r10_fno_pcc_add < 0)
+				s_r10_fno_pcc_add = i;
+			else if (!strcmp(fn, "PlayerCardCollection@Erase") && a0 == AIN_STRING && s_r10_fno_pcc_erase < 0)
+				s_r10_fno_pcc_erase = i;
+			else if (!strcmp(fn, "CharacterCollection@Add") && a0 == AIN_STRING && s_r10_fno_char_add < 0)
+				s_r10_fno_char_add = i;
+			else if (!strcmp(fn, "Party@Unset") && a0 == AIN_STRING && s_r10_fno_party_unset < 0)
+				s_r10_fno_party_unset = i;
+		}
+	}
+}
+
+static inline int vm_dd_clamp(int val, int lo, int hi);
+static void vm_dd_call_void_0(int fno, int struct_slot);
+static void vm_dd_call_void_1i(int fno, int struct_slot, int32_t arg0);
+static void vm_dd_call_void_1s_gbk(int fno, int struct_slot, const char *gbk_str);
+static int32_t vm_dd_call_int_0(int fno, int struct_slot, int32_t def_val);
+static char *vm_dd_call_str_0_utf8(int fno, int struct_slot);
+
+static uint32_t vm_r10_str_hash(const char *s)
+{
+	uint32_t h = 2166136261u;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		h ^= *p;
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static const struct ex_table *vm_r10_find_ex_card_table(const struct ex *ex)
+{
+	if (!ex || !ex->blocks)
+		return NULL;
+	const struct ex_table *fallback = NULL;
+	for (unsigned i = 0; i < ex->nr_blocks; i++) {
+		const struct ex_block *b = &ex->blocks[i];
+		if (b->val.type != EX_TABLE || !b->val.t || !b->val.t->fields || !b->val.t->rows)
+			continue;
+		const struct ex_table *t = b->val.t;
+		if (t->nr_columns < 11)
+			continue;
+		if (t->fields[0].type != EX_STRING || t->fields[1].type != EX_STRING ||
+		    t->fields[3].type != EX_INT || t->fields[8].type != EX_INT ||
+		    t->fields[9].type != EX_INT || t->fields[10].type != EX_INT)
+			continue;
+		if (b->name) {
+			const char *bn = b->name->text;
+			/* GBK "卡牌数据", SJIS "カードデータ", or UTF-8 variants */
+			if (!strcmp(bn, "\xbf\xa8\xc5\xc6\xca\xfd\xbe\xdd") ||
+			    !strcmp(bn, "\x83\x4a\x81\x5b\x83\x68\x83\x66\x81\x5b\x83\x5e") ||
+			    !strcmp(bn, "\xe5\x8d\xa1\xe7\x89\x8c\xe6\x95\xb0\xe6\x8d\xae") ||
+			    !strcmp(bn, "\xe3\x82\xab\xe3\x83\xbc\xe3\x83\x89\xe3\x83\x87\xe3\x83\xbc\xe3\x82\xbf")) {
+				return t;
+			}
+		}
+		if (!fallback && t->nr_rows >= 50 && t->fields[0].name &&
+		    !strcmp(t->fields[0].name->text, "Id")) {
+			fallback = t;
+		}
+	}
+	return fallback;
+}
+
+static void vm_r10_ensure_ex_catalog(void)
+{
+	vm_r10_ensure_card_fns();
+	const struct ex *ex = main_ex_get_file();
+	uint64_t ex_gen = main_ex_get_generation();
+	if (!ex) {
+		if (s_r10_ex_catalog_ex)
+			vm_r10_free_ex_catalog();
+		return;
+	}
+	if (ex == s_r10_ex_catalog_ex && ex_gen == s_r10_ex_catalog_gen)
+		return;
+	vm_r10_free_ex_catalog();
+	s_r10_ex_catalog_ex = ex;
+	s_r10_ex_catalog_gen = ex_gen;
+	const struct ex_table *t = vm_r10_find_ex_card_table(ex);
+	if (!t || t->nr_rows == 0)
+		return;
+	/* Open-addressed set to skip duplicate raw IDs in O(1) */
+	size_t hcap = 64;
+	while (hcap < (size_t)t->nr_rows * 2) hcap <<= 1;
+	const char **seen = calloc(hcap, sizeof(*seen));
+	size_t hmask = hcap - 1;
+	for (unsigned r = 0; r < t->nr_rows; r++) {
+		struct ex_value *row = t->rows[r];
+		if (!row) continue;
+		const char *raw_id = row[0].s ? row[0].s->text : "";
+		if (!raw_id[0]) continue;
+		int org_id = row[3].i;
+		int card_type = row[10].i;
+		/* Skip mimic/extra cards (org=0, type=88) and invalid org IDs */
+		if (org_id < 1 || org_id > 10 || card_type == 88)
+			continue;
+		if (seen) {
+			uint32_t slot = vm_r10_str_hash(raw_id) & (uint32_t)hmask;
+			bool dup = false;
+			while (seen[slot]) {
+				if (!strcmp(seen[slot], raw_id)) { dup = true; break; }
+				slot = (slot + 1u) & (uint32_t)hmask;
+			}
+			if (dup) continue;
+			seen[slot] = raw_id;
+		}
+		if (s_r10_ex_card_count >= s_r10_ex_card_cap) {
+			int next_cap = s_r10_ex_card_cap ? s_r10_ex_card_cap * 2 : 1280;
+			struct r10_ex_card_entry *nm = realloc(s_r10_ex_cards, (size_t)next_cap * sizeof(*nm));
+			if (!nm) break;
+			s_r10_ex_cards = nm;
+			s_r10_ex_card_cap = next_cap;
+		}
+		const char *raw_cid = row[1].s ? row[1].s->text : "";
+		char *id_u = mod_sjis2utf_safe(raw_id, strlen(raw_id));
+		if (!id_u || !id_u[0]) { free(id_u); continue; }
+		char *char_u = raw_cid[0] ? mod_sjis2utf_safe(raw_cid, strlen(raw_cid)) : strdup("");
+		struct r10_ex_card_entry *e = &s_r10_ex_cards[s_r10_ex_card_count++];
+		e->raw_id = strdup(raw_id);
+		e->raw_char_id = strdup(raw_cid);
+		e->id_u = id_u;
+		e->char_u = char_u ? char_u : strdup("");
+		e->org_id = org_id;
+		e->card_type = card_type;
+		e->base_hp = row[8].i;
+		e->base_atk = row[9].i;
+	}
+	free(seen);
+}
+
+static const struct r10_card_meta_entry *vm_r10_get_card_meta(int card_slot, const char *raw_id)
+{
+	if (!raw_id || !raw_id[0])
+		return NULL;
+	vm_r10_ensure_card_fns();
+	for (int i = 0; i < s_r10_card_meta_count; i++) {
+		if (!strcmp(s_r10_card_meta[i].raw_id, raw_id))
+			return &s_r10_card_meta[i];
+	}
+	if (s_r10_card_meta_count >= s_r10_card_meta_cap) {
+		int next_cap = s_r10_card_meta_cap ? s_r10_card_meta_cap * 2 : 128;
+		struct r10_card_meta_entry *nm = realloc(s_r10_card_meta, (size_t)next_cap * sizeof(*nm));
+		if (!nm) return NULL;
+		s_r10_card_meta = nm;
+		s_r10_card_meta_cap = next_cap;
+	}
+	char *name_u = (s_r10_fno_card_view_name >= 0) ? vm_dd_call_str_0_utf8(s_r10_fno_card_view_name, card_slot) : NULL;
+	int org_id = (s_r10_fno_card_org_id >= 0) ? vm_dd_call_int_0(s_r10_fno_card_org_id, card_slot, 0) : 0;
+	int ctype = (s_r10_fno_card_type >= 0) ? vm_dd_call_int_0(s_r10_fno_card_type, card_slot, 0) : 0;
+	char *id_u = mod_sjis2utf_safe(raw_id, strlen(raw_id));
+	if (!id_u) { free(name_u); return NULL; }
+	struct r10_card_meta_entry *e = &s_r10_card_meta[s_r10_card_meta_count++];
+	e->raw_id = strdup(raw_id);
+	e->id_u = id_u;
+	e->name_u = (name_u && name_u[0]) ? name_u : strdup(id_u);
+	e->org_id = org_id;
+	e->type = ctype;
+	return e;
+}
+
+struct r10_owned_card_rec {
+	char *raw_id;
+	int slot;
+	int org_id;
+	int count;
+	int atk;
+	int hp;
+	bool emitted;
+};
+
+static void vm_r10_populate_card_items(cJSON *root)
+{
+	struct page *pc = vm_get_global_page("g_playerCard", NULL);
+	if (!pc)
+		return;
+	vm_r10_ensure_ex_catalog();
+
+	/* Collect currently owned active deck cards from g_playerCard.m_org[].m_card */
+	struct r10_owned_card_rec *owned = NULL;
+	int nr_owned = 0, cap_owned = 0;
+	struct page *org_arr = vm_get_field_page(pc, "m_org", NULL);
+	if (org_arr && org_arr->type == ARRAY_PAGE) {
+		for (int oi = 0; oi < org_arr->nr_vars; oi++) {
+			struct page *org_page = vm_safe_get_page(org_arr->values[oi].i);
+			struct page *card_arr = vm_get_field_page(org_page, "m_card", NULL);
+			if (!card_arr || card_arr->type != ARRAY_PAGE)
+				continue;
+			for (int ci = 0; ci < card_arr->nr_vars; ci++) {
+				int cslot = card_arr->values[ci].i;
+				struct page *cp = vm_safe_get_page(cslot);
+				if (!cp || cp->type != STRUCT_PAGE || cp->nr_vars < 13)
+					continue;
+				if (!string_index_valid(cp->values[9].i))
+					continue;
+				struct string *ids = heap_get_string(cp->values[9].i);
+				if (!ids || !ids->size || !ids->text[0])
+					continue;
+				if (nr_owned >= cap_owned) {
+					int next_cap = cap_owned ? cap_owned * 2 : 128;
+					struct r10_owned_card_rec *nm = realloc(owned, (size_t)next_cap * sizeof(*nm));
+					if (!nm) break;
+					owned = nm;
+					cap_owned = next_cap;
+				}
+				struct r10_owned_card_rec *rec = &owned[nr_owned++];
+				rec->raw_id = strdup(ids->text);
+				rec->slot = cslot;
+				rec->org_id = oi + 1;
+				rec->count = cp->values[6].i;
+				rec->atk = cp->values[0].i;
+				rec->hp = cp->values[1].i;
+				rec->emitted = false;
+			}
+		}
+	}
+
+	/* Build open-addressed hash table over owned[].raw_id for O(1) lookup */
+	size_t hcap = 64;
+	while (hcap < (size_t)(nr_owned + 1) * 2) hcap <<= 1;
+	int *htab = malloc(hcap * sizeof(*htab));
+	size_t hmask = hcap - 1;
+	if (htab) {
+		for (size_t k = 0; k < hcap; k++) htab[k] = -1;
+		for (int i = 0; i < nr_owned; i++) {
+			if (!owned[i].raw_id) continue;
+			uint32_t slot = vm_r10_str_hash(owned[i].raw_id) & (uint32_t)hmask;
+			while (htab[slot] >= 0) {
+				if (owned[htab[slot]].raw_id && !strcmp(owned[htab[slot]].raw_id, owned[i].raw_id))
+					break;
+				slot = (slot + 1u) & (uint32_t)hmask;
+			}
+			if (htab[slot] < 0)
+				htab[slot] = i;
+		}
+	}
+
+	cJSON_AddStringToObject(root, "modItemKind", "card");
+	cJSON *j_cards = cJSON_CreateArray();
+	int seq_id = 1;
+
+	/* Emit full catalog from Rance10EX.ex (both unowned and owned cards) */
+	for (int i = 0; i < s_r10_ex_card_count; i++) {
+		const struct r10_ex_card_entry *e = &s_r10_ex_cards[i];
+		int oidx = -1;
+		if (htab && e->raw_id) {
+			uint32_t slot = vm_r10_str_hash(e->raw_id) & (uint32_t)hmask;
+			while (htab[slot] >= 0) {
+				int cand = htab[slot];
+				if (owned[cand].raw_id && !strcmp(owned[cand].raw_id, e->raw_id)) {
+					oidx = cand;
+					break;
+				}
+				slot = (slot + 1u) & (uint32_t)hmask;
+			}
+		}
+		bool is_owned = false;
+		int atk = e->base_atk;
+		int hp = e->base_hp;
+		if (oidx >= 0) {
+			owned[oidx].emitted = true;
+			is_owned = owned[oidx].count > 0;
+			if (is_owned) {
+				if (owned[oidx].atk > 0) atk = owned[oidx].atk;
+				if (owned[oidx].hp > 0) hp = owned[oidx].hp;
+			}
+		}
+		const char *desc = (e->char_u && e->char_u[0] && strcmp(e->char_u, e->id_u) != 0) ? e->char_u : "";
+		cJSON *jc = cJSON_CreateObject();
+		cJSON_AddStringToObject(jc, "id", e->id_u);
+		cJSON_AddNumberToObject(jc, "itemId", seq_id++);
+		cJSON_AddStringToObject(jc, "name", e->id_u);
+		cJSON_AddStringToObject(jc, "desc", desc);
+		cJSON_AddStringToObject(jc, "category", e->card_type == 10 ? "card_item" : "card_char");
+		cJSON_AddNumberToObject(jc, "type", e->org_id);
+		cJSON_AddNumberToObject(jc, "count", is_owned ? 1 : 0);
+		cJSON_AddNumberToObject(jc, "maxCount", 1);
+		cJSON_AddNumberToObject(jc, "atk", atk);
+		cJSON_AddNumberToObject(jc, "hp", hp);
+		cJSON_AddBoolToObject(jc, "stackable", false);
+		cJSON_AddItemToArray(j_cards, jc);
+	}
+
+	/* Append any owned cards not present in EX (cross-version MOD saves or EX-less fixtures) */
+	for (int i = 0; i < nr_owned; i++) {
+		if (owned[i].emitted || !owned[i].raw_id)
+			continue;
+		const struct r10_card_meta_entry *meta = vm_r10_get_card_meta(owned[i].slot, owned[i].raw_id);
+		if (!meta)
+			continue;
+		int org_id = (meta->org_id >= 1 && meta->org_id <= 10) ? meta->org_id : owned[i].org_id;
+		const char *desc = (meta->name_u && strcmp(meta->name_u, meta->id_u) != 0) ? meta->id_u : "";
+		cJSON *jc = cJSON_CreateObject();
+		cJSON_AddStringToObject(jc, "id", meta->id_u);
+		cJSON_AddNumberToObject(jc, "itemId", seq_id++);
+		cJSON_AddStringToObject(jc, "name", meta->name_u);
+		cJSON_AddStringToObject(jc, "desc", desc);
+		cJSON_AddStringToObject(jc, "category", meta->type == 10 ? "card_item" : "card_char");
+		cJSON_AddNumberToObject(jc, "type", org_id);
+		cJSON_AddNumberToObject(jc, "count", owned[i].count > 0 ? 1 : 0);
+		cJSON_AddNumberToObject(jc, "maxCount", 1);
+		cJSON_AddNumberToObject(jc, "atk", owned[i].atk);
+		cJSON_AddNumberToObject(jc, "hp", owned[i].hp);
+		cJSON_AddBoolToObject(jc, "stackable", false);
+		cJSON_AddItemToArray(j_cards, jc);
+	}
+
+	cJSON_AddItemToObject(root, "modItems", j_cards);
+	free(htab);
+	for (int i = 0; i < nr_owned; i++)
+		free(owned[i].raw_id);
+	free(owned);
+}
+
+static struct page *vm_r10_find_owned_card(int pc_slot, const char *raw_id)
+{
+	if (!raw_id || !raw_id[0])
+		return NULL;
+	struct page *pc = vm_safe_get_page(pc_slot);
+	if (!pc) return NULL;
+	struct page *org_arr = vm_get_field_page(pc, "m_org", NULL);
+	if (!org_arr || org_arr->type != ARRAY_PAGE)
+		return NULL;
+	for (int oi = 0; oi < org_arr->nr_vars; oi++) {
+		struct page *org_page = vm_safe_get_page(org_arr->values[oi].i);
+		struct page *card_arr = vm_get_field_page(org_page, "m_card", NULL);
+		if (!card_arr || card_arr->type != ARRAY_PAGE)
+			continue;
+		for (int ci = 0; ci < card_arr->nr_vars; ci++) {
+			struct page *cp = vm_safe_get_page(card_arr->values[ci].i);
+			if (!cp || cp->type != STRUCT_PAGE || cp->nr_vars < 13 || !string_index_valid(cp->values[9].i))
+				continue;
+			struct string *ids = heap_get_string(cp->values[9].i);
+			if (ids && ids->size > 0 && !strcmp(ids->text, raw_id))
+				return cp;
+		}
+	}
+	return NULL;
+}
+
+static const char *vm_r10_strip_legacy_key_prefix(const char *key)
+{
+	const char *colon = strchr(key, ':');
+	if (!colon || colon == key || !colon[1])
+		return NULL;
+	for (const char *p = key; p < colon; p++) {
+		if (*p < '0' || *p > '9')
+			return NULL;
+	}
+	return colon + 1;
+}
+
+static const struct r10_ex_card_entry *vm_r10_find_ex_entry_by_utf8(const char *key)
+{
+	if (!key || !key[0])
+		return NULL;
+	for (int i = 0; i < s_r10_ex_card_count; i++) {
+		if (!strcmp(s_r10_ex_cards[i].id_u, key))
+			return &s_r10_ex_cards[i];
+	}
+	const char *stripped = vm_r10_strip_legacy_key_prefix(key);
+	if (stripped) {
+		for (int i = 0; i < s_r10_ex_card_count; i++) {
+			if (!strcmp(s_r10_ex_cards[i].id_u, stripped))
+				return &s_r10_ex_cards[i];
+		}
+	}
+	return NULL;
+}
+
+static char *vm_r10_find_owned_raw_id_by_utf8(int pc_slot, const char *key)
+{
+	struct page *pc = vm_safe_get_page(pc_slot);
+	if (!pc || !key || !key[0])
+		return NULL;
+	const char *stripped = vm_r10_strip_legacy_key_prefix(key);
+	struct page *org_arr = vm_get_field_page(pc, "m_org", NULL);
+	if (!org_arr || org_arr->type != ARRAY_PAGE)
+		return NULL;
+	for (int oi = 0; oi < org_arr->nr_vars; oi++) {
+		struct page *org_page = vm_safe_get_page(org_arr->values[oi].i);
+		struct page *card_arr = vm_get_field_page(org_page, "m_card", NULL);
+		if (!card_arr || card_arr->type != ARRAY_PAGE)
+			continue;
+		for (int ci = 0; ci < card_arr->nr_vars; ci++) {
+			struct page *cp = vm_safe_get_page(card_arr->values[ci].i);
+			if (!cp || cp->type != STRUCT_PAGE || cp->nr_vars < 13 || !string_index_valid(cp->values[9].i))
+				continue;
+			struct string *ids = heap_get_string(cp->values[9].i);
+			if (!ids || !ids->size || !ids->text[0])
+				continue;
+			char *id_u = mod_sjis2utf_safe(ids->text, (size_t)ids->size);
+			if (!id_u) continue;
+			bool match = !strcmp(id_u, key) || (stripped && !strcmp(id_u, stripped));
+			if (!match) {
+				char key_buf[256];
+				snprintf(key_buf, sizeof(key_buf), "%d:%s", cp->values[12].i, id_u);
+				match = !strcmp(key_buf, key);
+			}
+			free(id_u);
+			if (match)
+				return strdup(ids->text);
+		}
+	}
+	return NULL;
+}
+
+static void vm_r10_apply_optional_card_stats(struct page *cp, cJSON *ie)
+{
+	if (!cp || cp->type != STRUCT_PAGE || cp->nr_vars < 13 || !ie)
+		return;
+	cJSON *jatk = cJSON_GetObjectItem(ie, "atk");
+	if (jatk && cJSON_IsNumber(jatk))
+		cp->values[0].i = vm_dd_clamp(jatk->valueint, 0, 9999999);
+	cJSON *jhp = cJSON_GetObjectItem(ie, "hp");
+	if (jhp && cJSON_IsNumber(jhp))
+		cp->values[1].i = vm_dd_clamp(jhp->valueint, 0, 9999999);
+}
+
+static int vm_r10_get_global_slot(const char *name)
+{
+	if (!vm_globals_ready() || !name)
+		return -1;
+	int idx = vm_find_global_idx(name, NULL);
+	if (idx < 0 || idx >= heap[0].page->nr_vars)
+		return -1;
+	int slot = heap[0].page->values[idx].i;
+	return page_index_valid(slot) ? slot : -1;
+}
+
+static void vm_r10_unlock_card(int pc_slot, const char *raw_id, const char *raw_char_id, int fallback_org_id, cJSON *ie)
+{
+	if (!raw_id || !raw_id[0] || !page_index_valid(pc_slot))
+		return;
+	/* Already owned: ensure count >= 1 (do not uselessly stack count) */
+	struct page *existing = vm_r10_find_owned_card(pc_slot, raw_id);
+	if (existing) {
+		if (existing->values[6].i <= 0) {
+			existing->values[6].i = 1;
+			existing->values[3].i = 1;
+		}
+		vm_r10_apply_optional_card_stats(existing, ie);
+		return;
+	}
+	if (call_stack_ptr <= 0 || s_r10_st_player_card < 0 ||
+	    s_r10_fno_card_ctor < 0 || s_r10_fno_pcc_add < 0)
+		return;
+
+	/* Mirror Rance 10's Ｐ友方卡牌追加: register character first if absent */
+	if (raw_char_id && raw_char_id[0] && s_r10_fno_char_add >= 0) {
+		int char_slot = vm_r10_get_global_slot("g_character");
+		if (char_slot > 0)
+			vm_dd_call_void_1s_gbk(s_r10_fno_char_add, char_slot, raw_char_id);
+	}
+
+	int card_slot = alloc_struct(s_r10_st_player_card);
+	if (card_slot <= 0 || !page_index_valid(card_slot))
+		return;
+	vm_dd_call_void_1s_gbk(s_r10_fno_card_ctor, card_slot, raw_id);
+	int card_org = (s_r10_fno_card_org_id >= 0)
+		? vm_dd_call_int_0(s_r10_fno_card_org_id, card_slot, fallback_org_id)
+		: fallback_org_id;
+	struct page *pc_now = vm_safe_get_page(pc_slot);
+	struct page *org_arr = vm_get_field_page(pc_now, "m_org", NULL);
+	if (card_org >= 1 && org_arr && org_arr->type == ARRAY_PAGE && card_org <= org_arr->nr_vars) {
+		vm_dd_call_void_1i(s_r10_fno_pcc_add, pc_slot, card_slot);
+	}
+	heap_unref(card_slot);
+
+	int party_slot = vm_r10_get_global_slot("g_party");
+	if (party_slot > 0 && s_r10_fno_party_recalc >= 0)
+		vm_dd_call_void_0(s_r10_fno_party_recalc, party_slot);
+
+	struct page *added = vm_r10_find_owned_card(pc_slot, raw_id);
+	if (added)
+		vm_r10_apply_optional_card_stats(added, ie);
+}
+
+static void vm_r10_remove_card(int pc_slot, const char *raw_id)
+{
+	if (!raw_id || !raw_id[0] || !page_index_valid(pc_slot))
+		return;
+	struct page *existing = vm_r10_find_owned_card(pc_slot, raw_id);
+	if (!existing)
+		return;
+	if (call_stack_ptr <= 0 || s_r10_fno_pcc_erase < 0)
+		return;
+
+	int party_slot = vm_r10_get_global_slot("g_party");
+	if (party_slot > 0 && s_r10_fno_party_unset >= 0)
+		vm_dd_call_void_1s_gbk(s_r10_fno_party_unset, party_slot, raw_id);
+
+	/* Normalize count to 1 so a single PlayerCardCollection@Erase removes the card instance cleanly */
+	existing = vm_r10_find_owned_card(pc_slot, raw_id);
+	if (existing) {
+		existing->values[6].i = 1;
+		existing->values[3].i = 1;
+	}
+	vm_dd_call_void_1s_gbk(s_r10_fno_pcc_erase, pc_slot, raw_id);
+
+	party_slot = vm_r10_get_global_slot("g_party");
+	if (party_slot > 0 && s_r10_fno_party_recalc >= 0)
+		vm_dd_call_void_0(s_r10_fno_party_recalc, party_slot);
+}
+
+static void vm_r10_apply_mod_item_edits(cJSON *act)
+{
+	int pc_slot = vm_r10_get_global_slot("g_playerCard");
+	if (pc_slot <= 0)
+		return;
+	vm_r10_ensure_ex_catalog();
+	for (int pass = 0; pass < 2; pass++) {
+		cJSON *node = cJSON_GetObjectItem(act, pass == 0 ? "modItemEdit" : "modItemEdits");
+		if (!node) continue;
+		int cnt = pass == 0 ? (cJSON_IsObject(node) ? 1 : 0) : (cJSON_IsArray(node) ? cJSON_GetArraySize(node) : 0);
+		for (int k = 0; k < cnt; k++) {
+			cJSON *ie = pass == 0 ? node : cJSON_GetArrayItem(node, k);
+			if (!ie || !cJSON_IsObject(ie)) continue;
+			cJSON *jid = cJSON_GetObjectItem(ie, "id");
+			if (!jid || !cJSON_IsString(jid) || !jid->valuestring || !jid->valuestring[0]) continue;
+			const char *key = jid->valuestring;
+
+			const struct r10_ex_card_entry *ex_e = vm_r10_find_ex_entry_by_utf8(key);
+			char *owned_raw = NULL;
+			char *fallback_raw = NULL;
+			const char *raw_id = NULL;
+			const char *raw_char_id = "";
+			int org_id = 0;
+			if (ex_e) {
+				raw_id = ex_e->raw_id;
+				raw_char_id = ex_e->raw_char_id ? ex_e->raw_char_id : "";
+				org_id = ex_e->org_id;
+			} else {
+				owned_raw = vm_r10_find_owned_raw_id_by_utf8(pc_slot, key);
+				if (owned_raw) {
+					raw_id = owned_raw;
+				} else {
+					const char *stripped = vm_r10_strip_legacy_key_prefix(key);
+					const char *src_u = stripped ? stripped : key;
+					fallback_raw = utf2sjis(src_u, strlen(src_u));
+					raw_id = (fallback_raw && fallback_raw[0]) ? fallback_raw : NULL;
+				}
+			}
+			if (raw_id && raw_id[0]) {
+				cJSON *jc = cJSON_GetObjectItem(ie, "count");
+				cJSON *ja = cJSON_GetObjectItem(ie, "add");
+				cJSON *ju = cJSON_GetObjectItem(ie, "unlock");
+				bool has_action = false;
+				bool want_unlock = false;
+				if (ju && cJSON_IsBool(ju)) {
+					has_action = true;
+					want_unlock = cJSON_IsTrue(ju);
+				} else if (jc && cJSON_IsNumber(jc)) {
+					has_action = true;
+					want_unlock = jc->valueint > 0;
+				} else if (ja && cJSON_IsNumber(ja)) {
+					has_action = true;
+					want_unlock = ja->valueint > 0;
+				}
+				if (has_action) {
+					if (want_unlock)
+						vm_r10_unlock_card(pc_slot, raw_id, raw_char_id, org_id, ie);
+					else
+						vm_r10_remove_card(pc_slot, raw_id);
+				} else {
+					struct page *cp = vm_r10_find_owned_card(pc_slot, raw_id);
+					if (cp)
+						vm_r10_apply_optional_card_stats(cp, ie);
+				}
+			}
+			free(owned_raw);
+			free(fallback_raw);
 		}
 	}
 }
@@ -4250,6 +5180,7 @@ static void vm_execute_pending_action(const char *json_str)
 	if (set_card_count > 0 || add_card_count > 0 || card_atk_bonus > 0 || card_hp_bonus > 0) {
 		vm_process_all_cards(set_card_count, add_card_count, card_atk_bonus, card_hp_bonus);
 	}
+	vm_r10_apply_mod_item_edits(act);
 	int set_char_star = (it = cJSON_GetObjectItem(act, "setCharStar")) && cJSON_IsNumber(it) ? it->valueint : 0;
 	int set_char_exp  = (it = cJSON_GetObjectItem(act, "setCharExp")) && cJSON_IsNumber(it) ? it->valueint : 0;
 	if (set_char_star > 0 || set_char_exp > 0) {
@@ -4309,6 +5240,7 @@ static void vm_execute_pending_action(const char *json_str)
 			g_font_scale_pct = fp;
 			g_has_ui_scale_init = true;
 			parts_set_modifier_font_scale(fp);
+			gfx_set_modifier_font_scale(fp);
 			scale_changed = true;
 		}
 	}
@@ -4455,6 +5387,38 @@ static int s_dd_fno_buff_clear      = -1;
 static int s_dd_fno_buff_add        = -1;
 static int s_dd_fno_dt_restart      = -1;
 static int s_dd_fno_item_type_get   = -1;
+static int s_dd_fno_item_name_get   = -1;
+static int s_dd_fno_item_desc_get   = -1;
+static int s_dd_fno_badge_name_get  = -1;
+static int s_dd_fno_badge_desc_get  = -1;
+static int s_dd_fno_badge_type_get  = -1;
+static int s_dd_fno_stock_sub       = -1;
+
+struct dd_item_catalog_entry {
+	char *raw_id;
+	char *id_u;
+	char *name_u;
+	char *desc_u;
+	int type;
+	bool is_badge;
+};
+static struct ain *s_dd_catalog_ain = NULL;
+static struct dd_item_catalog_entry *s_dd_catalog = NULL;
+static int s_dd_catalog_count = 0;
+
+static void vm_dd_free_item_catalog(void)
+{
+	for (int i = 0; i < s_dd_catalog_count; i++) {
+		free(s_dd_catalog[i].raw_id);
+		free(s_dd_catalog[i].id_u);
+		free(s_dd_catalog[i].name_u);
+		free(s_dd_catalog[i].desc_u);
+	}
+	free(s_dd_catalog);
+	s_dd_catalog = NULL;
+	s_dd_catalog_count = 0;
+	s_dd_catalog_ain = NULL;
+}
 
 static void vm_inspect_dohna_ain(void)
 {
@@ -4493,6 +5457,13 @@ static void vm_inspect_dohna_ain(void)
 	s_dd_fno_buff_add        = -1;
 	s_dd_fno_dt_restart      = -1;
 	s_dd_fno_item_type_get   = -1;
+	s_dd_fno_item_name_get   = -1;
+	s_dd_fno_item_desc_get   = -1;
+	s_dd_fno_badge_name_get  = -1;
+	s_dd_fno_badge_desc_get  = -1;
+	s_dd_fno_badge_type_get  = -1;
+	s_dd_fno_stock_sub       = -1;
+	vm_dd_free_item_catalog();
 
 	if (ain->globals) {
 		for (int i = 0; i < ain->nr_globals; i++) {
@@ -4558,6 +5529,8 @@ static void vm_inspect_dohna_ain(void)
 			} else if (nargs == 2 && rt == AIN_VOID) {
 				if (!strcmp(fn, "Stock@Add") && s_dd_fno_stock_add < 0)
 					s_dd_fno_stock_add = i;
+				else if (!strcmp(fn, "Stock@Sub") && s_dd_fno_stock_sub < 0)
+					s_dd_fno_stock_sub = i;
 			} else if (nargs == 0 && rt == AIN_VOID) {
 				if (!strcmp(fn, "BuffEffectCollection@Clear") && s_dd_fno_buff_clear < 0)
 					s_dd_fno_buff_clear = i;
@@ -4574,6 +5547,16 @@ static void vm_inspect_dohna_ain(void)
 					s_dd_fno_pl_spd_get = i;
 				else if (!strcmp(fn, "Item@Type::get") && s_dd_fno_item_type_get < 0)
 					s_dd_fno_item_type_get = i;
+				else if (!strcmp(fn, "Item@Name::get") && s_dd_fno_item_name_get < 0)
+					s_dd_fno_item_name_get = i;
+				else if (!strcmp(fn, "Item@Desc::get") && s_dd_fno_item_desc_get < 0)
+					s_dd_fno_item_desc_get = i;
+				else if (!strcmp(fn, "Badge@Name::get") && s_dd_fno_badge_name_get < 0)
+					s_dd_fno_badge_name_get = i;
+				else if (!strcmp(fn, "Badge@Desc::get") && s_dd_fno_badge_desc_get < 0)
+					s_dd_fno_badge_desc_get = i;
+				else if (!strcmp(fn, "Badge@Type::get") && s_dd_fno_badge_type_get < 0)
+					s_dd_fno_badge_type_get = i;
 			}
 		}
 	}
@@ -4990,6 +5973,195 @@ static void vm_dd_stock_ensure_count(int stock_slot, const char *id_gbk, int32_t
 	}
 }
 
+static int32_t vm_dd_stock_get_count(struct page *stock, const char *raw_id)
+{
+	if (!stock || !raw_id || !raw_id[0])
+		return 0;
+	struct page *id_arr = vm_get_field_page(stock, "m_count", NULL);
+	struct page *list = vm_get_field_page(id_arr, "m_list", NULL);
+	int n = vm_dd_array_len(list);
+	for (int i = 0; i < n; i++) {
+		struct page *sc = vm_safe_get_page(vm_dd_array_elem_slot(list, i));
+		if (!sc) continue;
+		union vm_value *id_v = vm_get_struct_member(sc, "Id", NULL);
+		if (!id_v || !string_index_valid(id_v->i)) continue;
+		struct string *s = heap_get_string(id_v->i);
+		if (s && !strcmp(s->text, raw_id))
+			return vm_get_field_int(sc, "Count", NULL, 0);
+	}
+	return 0;
+}
+
+static void vm_dd_stock_set_count(int stock_slot, const char *raw_id, int32_t target)
+{
+	struct page *stock = vm_safe_get_page(stock_slot);
+	if (!stock || !raw_id || !raw_id[0])
+		return;
+	int32_t max_val = vm_get_field_int(stock, "m_max", NULL, 999);
+	if (max_val <= 0) max_val = 999;
+	if (target < 0) target = 0;
+	if (target > max_val) target = max_val;
+	struct page *id_arr = vm_get_field_page(stock, "m_count", NULL);
+	struct page *list = vm_get_field_page(id_arr, "m_list", NULL);
+	int n = vm_dd_array_len(list);
+	for (int i = 0; i < n; i++) {
+		struct page *sc = vm_safe_get_page(vm_dd_array_elem_slot(list, i));
+		if (!sc) continue;
+		union vm_value *id_v = vm_get_struct_member(sc, "Id", NULL);
+		if (!id_v || !string_index_valid(id_v->i)) continue;
+		struct string *s = heap_get_string(id_v->i);
+		if (s && !strcmp(s->text, raw_id)) {
+			int32_t cur = vm_get_field_int(sc, "Count", NULL, 0);
+			if (target == 0 && cur > 0 && s_dd_fno_stock_sub >= 0)
+				vm_dd_call_void_si_gbk(s_dd_fno_stock_sub, stock_slot, raw_id, cur);
+			else
+				vm_set_field_int(sc, "Count", NULL, target);
+			return;
+		}
+	}
+	if (target > 0 && s_dd_fno_stock_add >= 0)
+		vm_dd_call_void_si_gbk(s_dd_fno_stock_add, stock_slot, raw_id, target);
+}
+
+static void vm_dd_ensure_item_catalog(struct page *res)
+{
+	if (!ain || !res || s_dd_catalog_ain == ain)
+		return;
+	vm_dd_free_item_catalog();
+	s_dd_catalog_ain = ain;
+	struct page *ic = vm_get_field_page(res, "m_items", NULL);
+	struct page *iarr = vm_get_field_page(ic, "m_items", NULL);
+	int ni = vm_dd_array_len(iarr);
+	struct page *bc = vm_get_field_page(res, "m_badges", NULL);
+	struct page *barr = vm_get_field_page(bc, "m_badge", NULL);
+	int nb = vm_dd_array_len(barr);
+	if (ni <= 0 && nb <= 0)
+		return;
+	struct dd_item_catalog_entry *cat = calloc((size_t)(ni + nb), sizeof(*cat));
+	if (!cat)
+		return;
+	int cnt = 0;
+	for (int i = 0; i < ni; i++) {
+		int item_slot = vm_dd_array_elem_slot(iarr, i);
+		struct page *item = vm_safe_get_page(item_slot);
+		if (!item) continue;
+		union vm_value *id_v = vm_get_struct_member(item, "<Id>", NULL);
+		if (!id_v || !string_index_valid(id_v->i)) continue;
+		struct string *id_s = heap_get_string(id_v->i);
+		if (!id_s || !id_s->text[0]) continue;
+		char *raw_id = strdup(id_s->text);
+		char *id_u = vm_dd_read_utf8(id_v->i);
+		if (!raw_id || !id_u || vm_dd_is_forbidden_item_utf8(id_u)) {
+			free(raw_id);
+			free(id_u);
+			continue;
+		}
+		int itype = (s_dd_fno_item_type_get >= 0) ? vm_dd_call_int_0(s_dd_fno_item_type_get, item_slot, 0) : 0;
+		char *name_u = (s_dd_fno_item_name_get >= 0) ? vm_dd_call_str_0_utf8(s_dd_fno_item_name_get, item_slot) : strdup(id_u);
+		char *desc_u = (s_dd_fno_item_desc_get >= 0) ? vm_dd_call_str_0_utf8(s_dd_fno_item_desc_get, item_slot) : strdup("");
+		cat[cnt].raw_id = raw_id;
+		cat[cnt].id_u = id_u;
+		cat[cnt].name_u = (name_u && name_u[0]) ? name_u : strdup(id_u);
+		cat[cnt].desc_u = desc_u ? desc_u : strdup("");
+		cat[cnt].type = itype;
+		cat[cnt].is_badge = false;
+		cnt++;
+		res = vm_dd_get_option_global_page(s_dd_glob_static_res);
+		ic = vm_get_field_page(res, "m_items", NULL);
+		iarr = vm_get_field_page(ic, "m_items", NULL);
+	}
+	res = vm_dd_get_option_global_page(s_dd_glob_static_res);
+	bc = vm_get_field_page(res, "m_badges", NULL);
+	barr = vm_get_field_page(bc, "m_badge", NULL);
+	nb = vm_dd_array_len(barr);
+	for (int i = 0; i < nb; i++) {
+		int badge_slot = vm_dd_array_elem_slot(barr, i);
+		struct page *badge = vm_safe_get_page(badge_slot);
+		if (!badge) continue;
+		union vm_value *id_v = vm_get_struct_member(badge, "m_id", NULL);
+		if (!id_v || !string_index_valid(id_v->i)) continue;
+		struct string *id_s = heap_get_string(id_v->i);
+		if (!id_s || !id_s->text[0] || !strcmp(id_s->text, "HP6")) continue;
+		char *raw_id = strdup(id_s->text);
+		char *id_u = vm_dd_read_utf8(id_v->i);
+		if (!raw_id || !id_u) {
+			free(raw_id);
+			free(id_u);
+			continue;
+		}
+		int btype = (s_dd_fno_badge_type_get >= 0) ? vm_dd_call_int_0(s_dd_fno_badge_type_get, badge_slot, 0) : 0;
+		char *name_u = (s_dd_fno_badge_name_get >= 0) ? vm_dd_call_str_0_utf8(s_dd_fno_badge_name_get, badge_slot) : strdup(id_u);
+		char *desc_u = (s_dd_fno_badge_desc_get >= 0) ? vm_dd_call_str_0_utf8(s_dd_fno_badge_desc_get, badge_slot) : strdup("");
+		cat[cnt].raw_id = raw_id;
+		cat[cnt].id_u = id_u;
+		cat[cnt].name_u = (name_u && name_u[0]) ? name_u : strdup(id_u);
+		cat[cnt].desc_u = desc_u ? desc_u : strdup("");
+		cat[cnt].type = btype;
+		cat[cnt].is_badge = true;
+		cnt++;
+		res = vm_dd_get_option_global_page(s_dd_glob_static_res);
+		bc = vm_get_field_page(res, "m_badges", NULL);
+		barr = vm_get_field_page(bc, "m_badge", NULL);
+	}
+	s_dd_catalog = cat;
+	s_dd_catalog_count = cnt;
+}
+
+static void vm_dd_apply_single_mod_item_edit(struct page *lg, struct page *res, cJSON *ie)
+{
+	if (!lg || !ie || !cJSON_IsObject(ie))
+		return;
+	cJSON *jid = cJSON_GetObjectItem(ie, "id");
+	if (!jid || !cJSON_IsString(jid) || !jid->valuestring || !jid->valuestring[0])
+		return;
+	const char *key = jid->valuestring;
+	bool is_badge = false;
+	const char *id_u = NULL;
+	if (!strncmp(key, "item:", 5)) {
+		is_badge = false;
+		id_u = key + 5;
+	} else if (!strncmp(key, "badge:", 6)) {
+		is_badge = true;
+		id_u = key + 6;
+	} else {
+		return;
+	}
+	if (!is_badge && vm_dd_is_forbidden_item_utf8(id_u))
+		return;
+	vm_dd_ensure_item_catalog(res);
+	const char *raw_id = NULL;
+	for (int i = 0; i < s_dd_catalog_count; i++) {
+		if (s_dd_catalog[i].is_badge == is_badge && !strcmp(s_dd_catalog[i].id_u, id_u)) {
+			raw_id = s_dd_catalog[i].raw_id;
+			break;
+		}
+	}
+	if (!raw_id || (is_badge && !strcmp(raw_id, "HP6")))
+		return;
+	lg = vm_dd_get_option_global_page(s_dd_glob_static_game);
+	if (!lg) return;
+	struct page *sp = is_badge ? vm_get_field_page(lg, "m_badgeStock", NULL) : vm_get_field_page(lg, "m_itemStock", NULL);
+	int stock_slot = vm_dd_get_field_slot(sp, is_badge ? "m_badge" : "m_list", NULL);
+	if (stock_slot <= 0) return;
+	int32_t cur = vm_dd_stock_get_count(vm_safe_get_page(stock_slot), raw_id);
+	int32_t next = cur;
+	bool has_val = false;
+	cJSON *jc = cJSON_GetObjectItem(ie, "count");
+	cJSON *ja = cJSON_GetObjectItem(ie, "add");
+	if (jc && cJSON_IsNumber(jc)) {
+		next = vm_dd_clamp(jc->valueint, 0, 999);
+		has_val = true;
+	} else if (ja && cJSON_IsNumber(ja)) {
+		int64_t sum = (int64_t)cur + (int64_t)ja->valueint;
+		if (sum < 0) sum = 0;
+		if (sum > 999) sum = 999;
+		next = (int32_t)sum;
+		has_val = true;
+	}
+	if (!has_val) return;
+	vm_dd_stock_set_count(stock_slot, raw_id, next);
+}
+
 static void vm_dd_add_buff_effect(int bec_slot, const char *tag, int buff_type, float param, int turn)
 {
 	if (!ain || bec_slot <= 0 || !page_index_valid(bec_slot)
@@ -5125,6 +6297,12 @@ static bool vm_dd_is_on_title_screen(void)
 		if (fno >= 0 && fno < ain->nr_functions && ain->functions[fno].name) {
 			const char *fn = ain->functions[fno].name;
 			if (!strncmp(fn, "LocalGame@", 10) ||
+			    !strncmp(fn, "DohnaDohna@RunGame", 18) ||
+			    !strncmp(fn, "DohnaDohna@RunHome", 18) ||
+			    !strncmp(fn, "DohnaDohna@RunHaruuri", 21) ||
+			    !strncmp(fn, "DohnaDohna@RunHitokari", 22) ||
+			    !strncmp(fn, "SceneAzito@", 11) ||
+			    !strncmp(fn, "SceneHome@", 10) ||
 			    !strncmp(fn, "BattleSceneSet::", 16) ||
 			    !strncmp(fn, "BattleSceneSet@", 15) ||
 			    !strncmp(fn, "MapSceneSet::", 13) ||
@@ -5410,6 +6588,7 @@ static void vm_apply_ui_scale_from_json(cJSON *act, bool *persist_cfg, int *save
 			g_font_scale_pct = fp;
 			g_has_ui_scale_init = true;
 			parts_set_modifier_font_scale(fp);
+			gfx_set_modifier_font_scale(fp);
 			if (persist_cfg) *persist_cfg = true;
 		}
 	}
@@ -5774,6 +6953,19 @@ static void vm_execute_dohna_action(const char *json_str)
 		}
 	}
 
+	/* 4b. Unified searchable item/badge picker edits */
+	cJSON *mie = cJSON_GetObjectItem(act, "modItemEdit");
+	if (mie && cJSON_IsObject(mie))
+		vm_dd_apply_single_mod_item_edit(lg, res, mie);
+	cJSON *mies = cJSON_GetObjectItem(act, "modItemEdits");
+	if (mies && cJSON_IsArray(mies)) {
+		cJSON *entry = NULL;
+		cJSON_ArrayForEach(entry, mies) {
+			vm_dd_apply_single_mod_item_edit(lg, res, entry);
+		}
+	}
+	lg = vm_dd_get_option_global_page(s_dd_glob_static_game);
+
 	/* 5. Granular brothel worker edits */
 	cJSON *we = cJSON_GetObjectItem(act, "ddWorkerEdit");
 	if (we && cJSON_IsObject(we)) {
@@ -5839,6 +7031,35 @@ static void vm_dd_populate_live_state_json(cJSON *root)
 	struct page *bs_list = vm_get_field_page(vm_get_field_page(vm_get_field_page(lg, "m_badgeStock", NULL), "m_badge", NULL), "m_count", NULL);
 	cJSON_AddNumberToObject(root, "heldItemKinds", vm_dd_array_len(vm_get_field_page(is_list, "m_list", NULL)));
 	cJSON_AddNumberToObject(root, "heldBadgeKinds", vm_dd_array_len(vm_get_field_page(bs_list, "m_list", NULL)));
+	{
+		struct page *res_p = vm_dd_get_option_global_page(s_dd_glob_static_res);
+		vm_dd_ensure_item_catalog(res_p);
+		lg = vm_dd_get_option_global_page(s_dd_glob_static_game);
+		struct page *istock = lg ? vm_get_field_page(vm_get_field_page(lg, "m_itemStock", NULL), "m_list", NULL) : NULL;
+		struct page *bstock = lg ? vm_get_field_page(vm_get_field_page(lg, "m_badgeStock", NULL), "m_badge", NULL) : NULL;
+		cJSON_AddStringToObject(root, "modItemKind", "item");
+		cJSON *j_mod_items = cJSON_CreateArray();
+		for (int i = 0; i < s_dd_catalog_count; i++) {
+			struct dd_item_catalog_entry *e = &s_dd_catalog[i];
+			struct page *st = e->is_badge ? bstock : istock;
+			int32_t cnt = vm_dd_stock_get_count(st, e->raw_id);
+			int32_t mx = st ? vm_get_field_int(st, "m_max", NULL, 99) : 99;
+			if (mx <= 0 || mx > 999) mx = 99;
+			char key_buf[512];
+			snprintf(key_buf, sizeof(key_buf), "%s:%s", e->is_badge ? "badge" : "item", e->id_u);
+			cJSON *ji = cJSON_CreateObject();
+			cJSON_AddStringToObject(ji, "id", key_buf);
+			cJSON_AddStringToObject(ji, "name", e->name_u);
+			cJSON_AddStringToObject(ji, "desc", e->desc_u);
+			cJSON_AddStringToObject(ji, "category", e->is_badge ? "badge" : "item");
+			cJSON_AddNumberToObject(ji, "type", e->type);
+			cJSON_AddNumberToObject(ji, "count", cnt);
+			cJSON_AddNumberToObject(ji, "maxCount", mx);
+			cJSON_AddBoolToObject(ji, "stackable", true);
+			cJSON_AddItemToArray(j_mod_items, ji);
+		}
+		cJSON_AddItemToObject(root, "modItems", j_mod_items);
+	}
 
 	if (bc) {
 		cJSON_AddNumberToObject(root, "battleTurn", vm_get_field_int(bc, "<Turn>", NULL, 1));
@@ -5971,6 +7192,7 @@ static int s_ev_glob_chara = -1;
 static int s_ev_glob_game = -1;
 static int s_ev_glob_battle = -1;
 static int s_ev_glob_party_menu = -1;
+static int s_ev_glob_items = -1;
 static int s_ev_fno_set_money = -1;
 
 static void vm_inspect_evenicle_ain(void)
@@ -5984,6 +7206,7 @@ static void vm_inspect_evenicle_ain(void)
 	s_ev_glob_game       = vm_find_global_idx("g_pfGame", NULL);
 	s_ev_glob_battle     = vm_find_global_idx("g_ptBattle", NULL);
 	s_ev_glob_party_menu = vm_find_global_idx("g_ptPartyMenu", NULL);
+	s_ev_glob_items      = vm_find_global_idx("g_ItemData", NULL);
 	s_ev_fno_set_money   = ain_get_function(ain, EV_FN_SET_MONEY);
 	if (s_ev_fno_set_money < 0)
 		s_ev_fno_set_money = ain_get_function(ain, EV_FN_SET_MONEY_CN);
@@ -6379,6 +7602,38 @@ static void vm_execute_evenicle_action(const char *json_str)
 		}
 	}
 
+	{
+		struct page *item_arr = s_ev_glob_items >= 0 ? vm_get_global_page_idx(s_ev_glob_items) : NULL;
+		int in_len = vm_dd_array_len(item_arr);
+		if (in_len > 0) {
+			for (int pass = 0; pass < 2; pass++) {
+				cJSON *node = cJSON_GetObjectItem(act, pass == 0 ? "modItemEdit" : "modItemEdits");
+				if (!node) continue;
+				int cnt = pass == 0 ? (cJSON_IsObject(node) ? 1 : 0) : (cJSON_IsArray(node) ? cJSON_GetArraySize(node) : 0);
+				for (int k = 0; k < cnt; k++) {
+					cJSON *ie = pass == 0 ? node : cJSON_GetArrayItem(node, k);
+					if (!ie || !cJSON_IsObject(ie)) continue;
+					int idx = -1;
+					cJSON *jid = cJSON_GetObjectItem(ie, "id");
+					cJSON *jiid = cJSON_GetObjectItem(ie, "itemId");
+					if (jiid && cJSON_IsNumber(jiid)) idx = jiid->valueint;
+					else if (jid && cJSON_IsString(jid) && jid->valuestring) idx = atoi(jid->valuestring);
+					if (idx < 0 || idx >= in_len) continue;
+					struct page *itp = vm_safe_get_page(vm_dd_array_elem_slot(item_arr, idx));
+					if (!itp || itp->type != STRUCT_PAGE || itp->nr_vars < 12) continue;
+					int32_t cur = itp->values[8].i;
+					int32_t next = cur;
+					cJSON *jc = cJSON_GetObjectItem(ie, "count");
+					cJSON *ja = cJSON_GetObjectItem(ie, "add");
+					if (jc && cJSON_IsNumber(jc)) next = vm_dd_clamp(jc->valueint, 0, 99);
+					else if (ja && cJSON_IsNumber(ja)) next = vm_dd_clamp(cur + ja->valueint, 0, 99);
+					else continue;
+					itp->values[8].i = next;
+				}
+			}
+		}
+	}
+
 	cJSON *ce = cJSON_GetObjectItem(act, "evCharEdit");
 	if (ce && cJSON_IsObject(ce)) {
 		cJSON *jt = cJSON_GetObjectItem(ce, "target");
@@ -6446,6 +7701,51 @@ static void vm_ev_populate_live_state_json(cJSON *root)
 		}
 		cJSON_AddNumberToObject(root, "enemyCount", alive_cnt);
 		cJSON_AddNumberToObject(root, "enemyTotalHp", (double)hp_sum);
+	}
+
+	{
+		struct page *item_arr = s_ev_glob_items >= 0 ? vm_get_global_page_idx(s_ev_glob_items) : NULL;
+		int in_len = vm_dd_array_len(item_arr);
+		if (in_len > 0) {
+			cJSON_AddStringToObject(root, "modItemKind", "item");
+			cJSON *j_mod_items = cJSON_CreateArray();
+			int limit = in_len < 1024 ? in_len : 1024;
+			for (int i = 0; i < limit; i++) {
+				struct page *itp = vm_safe_get_page(vm_dd_array_elem_slot(item_arr, i));
+				if (!itp || itp->type != STRUCT_PAGE || itp->nr_vars < 12) continue;
+				int name_slot = string_index_valid(itp->values[2].i) && heap_get_string(itp->values[2].i)->size > 0
+					? itp->values[2].i : itp->values[1].i;
+				if (!string_index_valid(name_slot)) continue;
+				struct string *ns = heap_get_string(name_slot);
+				if (!ns || ns->size <= 0 || !ns->text[0]) continue;
+				char *name_u = mod_sjis2utf_safe(ns->text, (size_t)ns->size);
+				if (!name_u || !name_u[0]) { free(name_u); continue; }
+				char *desc_u = NULL;
+				if (string_index_valid(itp->values[11].i)) {
+					struct string *ds = heap_get_string(itp->values[11].i);
+					if (ds && ds->size > 0 && ds->text[0])
+						desc_u = mod_sjis2utf_safe(ds->text, (size_t)ds->size);
+				}
+				int item_type = itp->values[3].i;
+				int cnt = itp->values[8].i;
+				char id_buf[32];
+				snprintf(id_buf, sizeof(id_buf), "%d", i);
+				cJSON *ji = cJSON_CreateObject();
+				cJSON_AddStringToObject(ji, "id", id_buf);
+				cJSON_AddNumberToObject(ji, "itemId", i);
+				cJSON_AddStringToObject(ji, "name", name_u);
+				cJSON_AddStringToObject(ji, "desc", desc_u ? desc_u : "");
+				cJSON_AddStringToObject(ji, "category", item_type == 0 ? "consumable" : "equip");
+				cJSON_AddNumberToObject(ji, "type", item_type);
+				cJSON_AddNumberToObject(ji, "count", cnt);
+				cJSON_AddNumberToObject(ji, "maxCount", 99);
+				cJSON_AddBoolToObject(ji, "stackable", true);
+				cJSON_AddItemToArray(j_mod_items, ji);
+				free(name_u);
+				free(desc_u);
+			}
+			cJSON_AddItemToObject(root, "modItems", j_mod_items);
+		}
 	}
 
 	struct page *cdata_arr = s_ev_glob_chara >= 0 ? vm_get_global_page_idx(s_ev_glob_chara) : NULL;
@@ -6521,11 +7821,51 @@ static void vm_ev_populate_live_state_json(cJSON *root)
 #define SR_FN_SAVE_GLOBAL_GBK  "\xb9\xb2\xcd\xa8\x89\xe4\xca\xfd_\xa5\xbb\xa9\x60\xa5\xd6"
 #define SR_FN_CLEAR_FLAG_SJIS  "\x83N\x83\x8a\x83\x41\x83t\x83\x89\x83O"
 #define SR_FN_CLEAR_FLAG_GBK   "\xa5\xaf\xa5\xea\xa5\xa2\xa5\xd5\xa5\xe9\xa5\xb0"
+#define SR_G_ITEMS_SJIS        "\x83\x41\x83\x43\x83\x65\x83\x80"
+#define SR_G_ITEMS_GBK         "\xa5\xa2\xa5\xa4\xa5\xc6\xa5\xe0"
+#define SR_M_ITEM_COUNT_SJIS   "\x8c\xc2\x90\x94"
+#define SR_M_ITEM_COUNT_GBK    "\x82\x80\xca\xfd"
+#define SR_M_ITEM_NAME_SJIS    "\x96\xbc\x91\x4f"
+#define SR_M_ITEM_NAME_GBK     "\xc3\xfb\xc7\xb0"
+#define SR_M_ITEM_DESC_SJIS    "\x90\xe0\x96\xbe"
+#define SR_M_ITEM_DESC_GBK     "\xd5\x68\xc3\xf7"
+#define SR_M_ITEM_TYPE_SJIS    "\x8e\xed\x97\xde"
+#define SR_M_ITEM_TYPE_GBK     "\xb7\x4e\xee\x90"
+#define SR_M_ITEM_FOUND_SJIS   "\x94\xad\x8c\xa9"
+#define SR_M_ITEM_FOUND_GBK    "\xb0\x6b\xd2\x8a"
+#define SR_G_BATTLE_TYPE_SJIS    "\x81\x9f\x90\xed\x93\xac\x83\x5e\x83\x43\x83\x76"  /* ◆戦闘タイプ */
+#define SR_G_BATTLE_TYPE_GBK     "\xa1\xf4\x91\xe9\xea\x4c\xa5\xbf\xa5\xa4\xa5\xd7"
+#define SR_G_DUNGEON_BATTLE_SJIS "\x81\x9f\x96\xc0\x8b\x7b\x90\xed\x93\xac"          /* ◆迷宮戦闘 */
+#define SR_G_DUNGEON_BATTLE_GBK  "\xa1\xf4\xc3\xd4\x8c\x6d\x91\xe9\xea\x4c"
+#define SR_G_PII_SJIS            "\x81\x9f\x82\x6f\x82\x89\x82\x89"                  /* ◆Ｐｉｉ */
+#define SR_G_PII_GBK             "\xa1\xf4\xa3\xd0\xa3\xe9\xa3\xe9"
+#define SR_M_CHARA_MEIKYU_SJIS   "\x96\xc0\x8b\x7b\x8b\x5a\x90\x94"                  /* 迷宮技数 */
+#define SR_M_CHARA_MEIKYU_GBK    "\xc3\xd4\x8c\x6d\xbc\xbc\xca\xfd"
+#define SR_M_CHARA_S_HP_SJIS     "\x82\x72\x91\xcc\x97\xcd"                          /* Ｓ体力 */
+#define SR_M_CHARA_S_HP_GBK      "\xa3\xd3\xcc\xe5\xc1\xa6"
+#define SR_M_CHARA_S_HP_MAX_SJIS "\x82\x72\x91\xcc\x97\xcd\x8d\xc5\x91\xe5"          /* Ｓ体力最大 */
+#define SR_M_CHARA_S_HP_MAX_GBK  "\xa3\xd3\xcc\xe5\xc1\xa6\xd7\xee\xb4\xf3"
+#define SR_M_CHARA_S_LV_SJIS     "\x82\x72\x83\x8c\x83\x78\x83\x8b"                  /* Ｓレベル */
+#define SR_M_CHARA_S_LV_GBK      "\xa3\xd3\xa5\xec\xa5\xd9\xa5\xeb"
+#define SR_M_CHARA_S_LV_MAX_SJIS "\x82\x72\x83\x8c\x83\x78\x83\x8b\x8f\xe3\x8c\xc0"  /* Ｓレベル上限 */
+#define SR_M_CHARA_S_LV_MAX_GBK  "\xa3\xd3\xa5\xec\xa5\xd9\xa5\xeb\xc9\xcf\xcf\xde"
+#define SR_M_CHARA_S_CLASS_SJIS  "\x82\x72\x90\x45\x8e\xed"                          /* Ｓ職種 */
+#define SR_M_CHARA_S_CLASS_GBK   "\xa3\xd3\xc2\x9a\xb7\x4e"
+#define SR_M_CHARA_S_EXP_SJIS    "\x82\x72\x8c\x6f\x8c\xb1"                          /* Ｓ経験 */
+#define SR_M_CHARA_S_EXP_GBK     "\xa3\xd3\xbd\x55\xf2\x59"
+#define SR_M_CHARA_AA_SJIS       "\x82\x60\x82\x60"                                  /* ＡＡ */
+#define SR_M_CHARA_AA_GBK        "\xa3\xc1\xa3\xc1"
+#define SR_M_CHARA_BB_SJIS       "\x82\x61\x82\x61"                                  /* ＢＢ */
+#define SR_M_CHARA_BB_GBK        "\xa3\xc2\xa3\xc2"
+#define SR_M_CHARA_KOJIN_SJIS    "\x8c\xc2\x90\x6c"                                  /* 個人 */
+#define SR_M_CHARA_KOJIN_GBK     "\x82\x80\xc8\xcb"
+#define SR_MAX_ITEMS           512
 
 static struct ain *s_sr_inspected_ain = NULL;
 static bool s_sr_compatible = false;
 static int s_sr_glob_seiryoku = -1;
 static int s_sr_glob_gs = -1;
+static int s_sr_glob_items = -1;
 static int s_sr_glob_turn = -1;
 static int s_sr_glob_sat = -1;
 static int s_sr_glob_gold = -1;
@@ -6533,15 +7873,35 @@ static int s_sr_glob_troop_lim = -1;
 static int s_sr_glob_ap = -1;
 static int s_sr_glob_ap_max = -1;
 static int s_sr_glob_battle = -1;
+static int s_sr_glob_battle_type = -1;
+static int s_sr_glob_dungeon_battle = -1;
+static int s_sr_glob_pii = -1;
 static int s_sr_glob_system_bar = -1, s_sr_glob_battle_place = -1;
 static int s_sr_glob_gm = -1, s_sr_glob_gsave = -1;
 static int s_sr_glob_cg_mode = -1, s_sr_glob_music_mode = -1;
 static int s_sr_glob_prolog = -1, s_sr_glob_end_flag = -1;
 static int s_sr_glob_global_data = -1;
-static int s_sr_fn_set_number = -1, s_sr_fn_set_battle_hp = -1, s_sr_fn_get_busho_no = -1;
+static int s_sr_fn_set_number = -1, s_sr_fn_set_battle_hp = -1, s_sr_fn_set_battle_level = -1, s_sr_fn_get_busho_no = -1;
 static int s_sr_fn_save_global = -1, s_sr_fn_global_data_save = -1, s_sr_fn_clear_flag = -1;
 static int s_sr_st_chara = -1;
 static int s_sr_st_seiryoku = -1;
+static int s_sr_st_item = -1;
+static int s_sr_m_item_count = -1;
+static int s_sr_m_item_name = -1;
+static int s_sr_m_item_desc = -1;
+static int s_sr_m_item_type = -1;
+static int s_sr_m_item_found = -1;
+static int s_sr_m_chara_item = -1;
+static int s_sr_m_chara_meikyu = -1;
+static int s_sr_m_chara_s_hp = -1;
+static int s_sr_m_chara_s_hp_max = -1;
+static int s_sr_m_chara_s_lv = -1;
+static int s_sr_m_chara_s_lv_max = -1;
+static int s_sr_m_chara_s_class = -1;
+static int s_sr_m_chara_s_exp = -1;
+static int s_sr_m_chara_aa = -1;
+static int s_sr_m_chara_bb = -1;
+static int s_sr_m_chara_kojin = -1;
 static bool s_sr_extra_gm_scanned = false;
 static uint64_t s_sr_extra_gm_lo = 0, s_sr_extra_gm_hi = 0;
 static bool s_sr_saving_global = false;
@@ -6560,6 +7920,35 @@ static int sr_find_member_idx(int st_idx, const char *sjis_name, int fallback)
 	return (fallback >= 0 && fallback < st->nr_members) ? fallback : -1;
 }
 
+static bool sr_member_matches_type(int st_idx, int m_idx, bool expect_string)
+{
+	if (!ain || st_idx < 0 || st_idx >= ain->nr_structures)
+		return false;
+	struct ain_struct *st = &ain->structures[st_idx];
+	if (m_idx < 0 || m_idx >= st->nr_members)
+		return false;
+	enum ain_data_type dt = st->members[m_idx].type.data;
+	if (expect_string)
+		return dt == AIN_STRING;
+	return dt == AIN_INT || dt == AIN_LONG_INT;
+}
+
+static int sr_find_member_idx_typed(int st_idx, const char *name1, const char *name2,
+		int fallback, bool expect_string)
+{
+	int idx = sr_find_member_idx(st_idx, name1, -1);
+	if (idx >= 0 && sr_member_matches_type(st_idx, idx, expect_string))
+		return idx;
+	if (name2) {
+		idx = sr_find_member_idx(st_idx, name2, -1);
+		if (idx >= 0 && sr_member_matches_type(st_idx, idx, expect_string))
+			return idx;
+	}
+	if (sr_member_matches_type(st_idx, fallback, expect_string))
+		return fallback;
+	return -1;
+}
+
 static void vm_inspect_sr_ain(void)
 {
 	if (!vm_globals_ready() || ain == s_sr_inspected_ain)
@@ -6569,6 +7958,28 @@ static void vm_inspect_sr_ain(void)
 	s_sr_extra_gm_scanned = false;
 	s_sr_extra_gm_lo = 0;
 	s_sr_extra_gm_hi = 0;
+	s_sr_glob_items = -1;
+	s_sr_st_item = -1;
+	s_sr_m_item_count = -1;
+	s_sr_m_item_name = -1;
+	s_sr_m_item_desc = -1;
+	s_sr_m_item_type = -1;
+	s_sr_m_item_found = -1;
+	s_sr_m_chara_item = -1;
+	s_sr_m_chara_meikyu = -1;
+	s_sr_m_chara_s_hp = -1;
+	s_sr_m_chara_s_hp_max = -1;
+	s_sr_m_chara_s_lv = -1;
+	s_sr_m_chara_s_lv_max = -1;
+	s_sr_m_chara_s_class = -1;
+	s_sr_m_chara_s_exp = -1;
+	s_sr_m_chara_aa = -1;
+	s_sr_m_chara_bb = -1;
+	s_sr_m_chara_kojin = -1;
+	s_sr_glob_battle_type = -1;
+	s_sr_glob_dungeon_battle = -1;
+	s_sr_glob_pii = -1;
+	s_sr_fn_set_battle_level = -1;
 	s_sr_glob_gm = -1;
 	s_sr_glob_gsave = -1;
 	s_sr_glob_cg_mode = -1;
@@ -6583,6 +7994,7 @@ static void vm_inspect_sr_ain(void)
 		return;
 	s_sr_glob_seiryoku = vm_find_global_idx(SR_G_SEIRYOKU, SR_G_SEIRYOKU_GBK);
 	s_sr_glob_gs = vm_find_global_idx("gs", NULL);
+	s_sr_glob_items = vm_find_global_idx(SR_G_ITEMS_SJIS, SR_G_ITEMS_GBK);
 	s_sr_glob_turn = vm_find_global_idx(SR_G_TURN, SR_G_TURN_GBK);
 	s_sr_glob_sat = vm_find_global_idx(SR_G_SATISFACTION, SR_G_SAT_GBK);
 	s_sr_glob_gold = vm_find_global_idx(SR_G_GOLD, SR_G_GOLD_GBK);
@@ -6592,6 +8004,9 @@ static void vm_inspect_sr_ain(void)
 	s_sr_glob_ap = vm_find_global_idx(SR_G_AP, SR_G_AP_GBK);
 	s_sr_glob_ap_max = vm_find_global_idx(SR_G_AP_MAX, SR_G_AP_MAX_GBK);
 	s_sr_glob_battle = vm_find_global_idx("g_sBattle", NULL);
+	s_sr_glob_battle_type = vm_find_global_idx(SR_G_BATTLE_TYPE_SJIS, SR_G_BATTLE_TYPE_GBK);
+	s_sr_glob_dungeon_battle = vm_find_global_idx(SR_G_DUNGEON_BATTLE_SJIS, SR_G_DUNGEON_BATTLE_GBK);
+	s_sr_glob_pii = vm_find_global_idx(SR_G_PII_SJIS, SR_G_PII_GBK);
 	s_sr_glob_system_bar = vm_find_global_idx("g_sSystemBar", NULL);
 	s_sr_glob_battle_place = vm_find_global_idx("g_sPlace", NULL);
 	s_sr_glob_gm = vm_find_global_idx(SR_G_GM_SJIS, SR_G_GM_GBK);
@@ -6603,6 +8018,7 @@ static void vm_inspect_sr_ain(void)
 	s_sr_glob_global_data = vm_find_global_idx("g_sGlobalData", NULL);
 	s_sr_fn_set_number = vm_find_hud_setter("tagNumber@setValue");
 	s_sr_fn_set_battle_hp = vm_find_hud_setter("tagBattleHp@set");
+	s_sr_fn_set_battle_level = vm_find_hud_setter("tagBattleLevel@set");
 	s_sr_fn_get_busho_no = ain_get_function(ain, "tagBattleBusho@getBushoNo");
 	if (s_sr_fn_get_busho_no >= 0) {
 		const struct ain_function *f = &ain->functions[s_sr_fn_get_busho_no];
@@ -6628,6 +8044,34 @@ static void vm_inspect_sr_ain(void)
 	s_sr_st_seiryoku = ain_get_struct(ain, "s\x90\xa8\x97\xcd");
 	if (s_sr_st_seiryoku < 0)
 		s_sr_st_seiryoku = ain_get_struct(ain, "s\x84\xdd\xc1\xa6");
+	s_sr_st_item = ain_get_struct(ain, "s" SR_G_ITEMS_SJIS);
+	if (s_sr_st_item < 0)
+		s_sr_st_item = ain_get_struct(ain, "s" SR_G_ITEMS_GBK);
+	if (s_sr_st_item < 0 && s_sr_glob_items >= 0 && s_sr_glob_items < ain->nr_globals) {
+		int st = ain->globals[s_sr_glob_items].type.struc;
+		if (st >= 0 && st < ain->nr_structures)
+			s_sr_st_item = st;
+	}
+	if (s_sr_st_item >= 0) {
+		s_sr_m_item_count = sr_find_member_idx_typed(s_sr_st_item, SR_M_ITEM_COUNT_SJIS, SR_M_ITEM_COUNT_GBK, 0, false);
+		s_sr_m_item_name = sr_find_member_idx_typed(s_sr_st_item, SR_M_ITEM_NAME_SJIS, SR_M_ITEM_NAME_GBK, 1, true);
+		s_sr_m_item_desc = sr_find_member_idx_typed(s_sr_st_item, SR_M_ITEM_DESC_SJIS, SR_M_ITEM_DESC_GBK, 2, true);
+		s_sr_m_item_type = sr_find_member_idx_typed(s_sr_st_item, SR_M_ITEM_TYPE_SJIS, SR_M_ITEM_TYPE_GBK, 3, false);
+		s_sr_m_item_found = sr_find_member_idx_typed(s_sr_st_item, SR_M_ITEM_FOUND_SJIS, SR_M_ITEM_FOUND_GBK, 4, false);
+	}
+	if (s_sr_st_chara >= 0) {
+		s_sr_m_chara_item = sr_find_member_idx_typed(s_sr_st_chara, SR_G_ITEMS_SJIS, SR_G_ITEMS_GBK, 53, false);
+		s_sr_m_chara_meikyu = sr_find_member_idx_typed(s_sr_st_chara, SR_M_CHARA_MEIKYU_SJIS, SR_M_CHARA_MEIKYU_GBK, 31, false);
+		s_sr_m_chara_s_hp = sr_find_member_idx_typed(s_sr_st_chara, SR_M_CHARA_S_HP_SJIS, SR_M_CHARA_S_HP_GBK, 54, false);
+		s_sr_m_chara_s_hp_max = sr_find_member_idx_typed(s_sr_st_chara, SR_M_CHARA_S_HP_MAX_SJIS, SR_M_CHARA_S_HP_MAX_GBK, 55, false);
+		s_sr_m_chara_s_lv = sr_find_member_idx_typed(s_sr_st_chara, SR_M_CHARA_S_LV_SJIS, SR_M_CHARA_S_LV_GBK, 56, false);
+		s_sr_m_chara_s_lv_max = sr_find_member_idx_typed(s_sr_st_chara, SR_M_CHARA_S_LV_MAX_SJIS, SR_M_CHARA_S_LV_MAX_GBK, 57, false);
+		s_sr_m_chara_s_class = sr_find_member_idx_typed(s_sr_st_chara, SR_M_CHARA_S_CLASS_SJIS, SR_M_CHARA_S_CLASS_GBK, 58, false);
+		s_sr_m_chara_s_exp = sr_find_member_idx_typed(s_sr_st_chara, SR_M_CHARA_S_EXP_SJIS, SR_M_CHARA_S_EXP_GBK, 59, false);
+		s_sr_m_chara_aa = sr_find_member_idx_typed(s_sr_st_chara, SR_M_CHARA_AA_SJIS, SR_M_CHARA_AA_GBK, 60, false);
+		s_sr_m_chara_bb = sr_find_member_idx_typed(s_sr_st_chara, SR_M_CHARA_BB_SJIS, SR_M_CHARA_BB_GBK, 61, false);
+		s_sr_m_chara_kojin = sr_find_member_idx_typed(s_sr_st_chara, SR_M_CHARA_KOJIN_SJIS, SR_M_CHARA_KOJIN_GBK, 68, false);
+	}
 	if (s_sr_glob_gs >= 0 && s_sr_glob_gold >= 0 && s_sr_glob_ap >= 0 && s_sr_glob_ap_max >= 0
 			&& s_sr_st_chara >= 0
 			&& (sr_find_member_idx(s_sr_st_chara, "\x95\xba\x90\x94", 21) == 21
@@ -6888,6 +8332,40 @@ static void sr_refresh_battle_hp(bool allies)
 	}
 }
 
+static bool sr_is_solo_battle(void)
+{
+	if (!vm_globals_ready())
+		return false;
+	if (s_sr_glob_battle_type >= 0 && global_get(s_sr_glob_battle_type).i == 1)
+		return true;
+	if (s_sr_glob_dungeon_battle >= 0 && global_get(s_sr_glob_dungeon_battle).i == 1)
+		return true;
+	return false;
+}
+
+static void sr_refresh_battle_level(bool allies)
+{
+	if (s_sr_fn_set_battle_level < 0 || !sr_is_solo_battle())
+		return;
+	struct page *widgets = sr_battle_widgets(allies);
+	if (!widgets)
+		return;
+	for (int i = 0; i < widgets->nr_vars; i++) {
+		int slot = widgets->values[i].i;
+		struct page *busho = vm_safe_get_page(slot);
+		if (!sr_is_active_busho(busho) || !vm_get_field_int(busho, "m_bShow", NULL, 0))
+			continue;
+		union vm_value *lv = vm_get_struct_member(busho, "m_sLevel", NULL);
+		if (!lv || !vm_safe_get_page(lv->i))
+			continue;
+		struct page *id = vm_get_field_page(busho, "m_sBushoNo", NULL);
+		int faction = vm_get_field_int(id, "m_nSeiryokuNo", NULL, -1);
+		int character = sr_get_busho_index(slot, busho);
+		if (sr_get_chara_page(faction, character))
+			vm_call_hud_setter(s_sr_fn_set_battle_level, lv->i, faction, character);
+	}
+}
+
 static int sr_detect_player_faction(void)
 {
 	struct page *bt = s_sr_glob_battle >= 0 ? vm_get_global_page_idx(s_sr_glob_battle) : NULL;
@@ -6895,6 +8373,11 @@ static int sr_detect_player_faction(void)
 		int m = vm_get_field_int(bt, "m_nMikataNo", NULL, 1);
 		if (m > 0 && sr_faction_char_array(m))
 			return m;
+	}
+	if (s_sr_glob_pii >= 0 && vm_globals_ready()) {
+		int pii = global_get(s_sr_glob_pii).i;
+		if (pii > 0 && sr_faction_char_array(pii))
+			return pii;
 	}
 	if (sr_faction_char_array(1))
 		return 1;
@@ -6931,7 +8414,155 @@ static void sr_refresh_hud(bool refresh_battle_hp)
 	if (refresh_battle_hp && sr_is_in_battle()) {
 		sr_refresh_battle_hp(true);
 		sr_refresh_battle_hp(false);
+		sr_refresh_battle_level(true);
+		sr_refresh_battle_level(false);
 	}
+}
+
+static int32_t sr_calc_solo_max_hp(struct page *ch)
+{
+	if (!ch)
+		return 50;
+	int32_t lv = (s_sr_m_chara_s_lv >= 0 && s_sr_m_chara_s_lv < ch->nr_vars) ? ch->values[s_sr_m_chara_s_lv].i : 1;
+	if (lv < 1)
+		lv = 1;
+	int32_t cls = (s_sr_m_chara_s_class >= 0 && s_sr_m_chara_s_class < ch->nr_vars) ? ch->values[s_sr_m_chara_s_class].i : 0;
+	int32_t chara_id = ch->values[1].i;
+	int32_t mult = 5;
+	switch (cls) {
+	case 34: case 39: case 42: case 48: mult = 9; break;
+	case 35: mult = 8; break;
+	case 36: case 37: case 44: mult = 6; break;
+	case 38: case 45: mult = 5; break;
+	case 40: case 41: mult = 3; break;
+	case 43: case 49: mult = 2; break;
+	case 46: case 47: mult = 10; break;
+	case 50: mult = 40; break;
+	case 51: mult = (chara_id == 1003) ? 8 : 20; break;
+	case 52: mult = 20; break;
+	default: mult = 5; break;
+	}
+	if (chara_id == 1238)
+		mult = 20;
+	else if (chara_id == 1089)
+		mult = 22;
+	int64_t hp = 50LL + (int64_t)lv * (int64_t)mult;
+	if (ch->values[19].i == 1)
+		hp = (hp * 90LL) / 100LL;
+	if (chara_id == 1093)
+		hp = 9999;
+	else if (chara_id == 1241)
+		hp = 7777;
+	else if (chara_id == 1239)
+		hp *= 10;
+	else if (chara_id == 1096)
+		hp *= 3;
+	if (hp < 1) hp = 1;
+	if (hp > 99999) hp = 99999;
+	return (int32_t)hp;
+}
+
+static void sr_heal_chara_unit(struct page *ch, bool in_battle)
+{
+	if (!ch)
+		return;
+	int32_t mx = ch->values[22].i;
+	if (mx > 0) {
+		if (ch->values[21].i < mx)
+			ch->values[21].i = mx;
+		if (in_battle && ch->values[23].i < mx)
+			ch->values[23].i = mx;
+	}
+	if (ch->values[29].i > 0) {
+		if (ch->values[30].i < ch->values[29].i)
+			ch->values[30].i = ch->values[29].i;
+		if (s_sr_m_chara_meikyu >= 0 && s_sr_m_chara_meikyu < ch->nr_vars &&
+		    ch->values[s_sr_m_chara_meikyu].i < ch->values[29].i)
+			ch->values[s_sr_m_chara_meikyu].i = ch->values[29].i;
+	}
+	if (s_sr_m_chara_s_hp >= 0 && s_sr_m_chara_s_hp < ch->nr_vars &&
+	    s_sr_m_chara_s_hp_max >= 0 && s_sr_m_chara_s_hp_max < ch->nr_vars) {
+		int32_t s_mx = ch->values[s_sr_m_chara_s_hp_max].i;
+		if (s_mx > 0 && ch->values[s_sr_m_chara_s_hp].i < s_mx)
+			ch->values[s_sr_m_chara_s_hp].i = s_mx;
+	}
+}
+
+static void sr_boost_chara_unit(struct page *ch, bool in_battle)
+{
+	if (!ch)
+		return;
+	if (ch->values[22].i < 9999) ch->values[22].i = 9999;
+	ch->values[21].i = ch->values[22].i;
+	if (in_battle) ch->values[23].i = ch->values[22].i;
+	for (int st_m = 32; st_m <= 35; st_m++) {
+		if (ch->values[st_m].i < 99) ch->values[st_m].i = 99;
+	}
+	if (ch->values[29].i > 0) {
+		ch->values[30].i = ch->values[29].i;
+		if (s_sr_m_chara_meikyu >= 0 && s_sr_m_chara_meikyu < ch->nr_vars)
+			ch->values[s_sr_m_chara_meikyu].i = ch->values[29].i;
+	}
+	if (ch->values[11].i < 99) ch->values[11].i = 99;
+	if (s_sr_m_chara_s_lv_max >= 0 && s_sr_m_chara_s_lv_max < ch->nr_vars &&
+	    ch->values[s_sr_m_chara_s_lv_max].i < 99)
+		ch->values[s_sr_m_chara_s_lv_max].i = 99;
+	if (s_sr_m_chara_s_lv >= 0 && s_sr_m_chara_s_lv < ch->nr_vars &&
+	    ch->values[s_sr_m_chara_s_lv].i < 99)
+		ch->values[s_sr_m_chara_s_lv].i = 99;
+	if (s_sr_m_chara_s_hp_max >= 0 && s_sr_m_chara_s_hp_max < ch->nr_vars &&
+	    ch->values[s_sr_m_chara_s_hp_max].i < 9999)
+		ch->values[s_sr_m_chara_s_hp_max].i = 9999;
+	if (s_sr_m_chara_s_hp >= 0 && s_sr_m_chara_s_hp < ch->nr_vars &&
+	    s_sr_m_chara_s_hp_max >= 0 && s_sr_m_chara_s_hp_max < ch->nr_vars)
+		ch->values[s_sr_m_chara_s_hp].i = ch->values[s_sr_m_chara_s_hp_max].i;
+}
+
+struct sr_battle_ally_cache {
+	struct page *copies[9];
+	int count;
+};
+
+static void sr_collect_battle_ally_copies(bool in_battle, struct sr_battle_ally_cache *cache)
+{
+	cache->count = 0;
+	if (!in_battle)
+		return;
+	struct page *row0 = sr_faction_char_array(0);
+	if (!row0)
+		return;
+	int lim = row0->nr_vars < 20 ? row0->nr_vars : 20;
+	for (int s = 11; s < lim && cache->count < 9; s++) {
+		struct page *bch = sr_get_chara_page(0, s);
+		if (bch)
+			cache->copies[cache->count++] = bch;
+	}
+}
+
+static struct page *sr_match_battle_ally_copy(const struct sr_battle_ally_cache *cache,
+		int pf, int char_idx, struct page *src_ch)
+{
+	if (!cache || cache->count <= 0 || pf <= 0 || char_idx < 1)
+		return NULL;
+	int32_t serial = src_ch ? src_ch->values[2].i : 0;
+	for (int i = 0; i < cache->count; i++) {
+		struct page *bch = cache->copies[i];
+		if (s_sr_m_chara_aa >= 0 && s_sr_m_chara_aa < bch->nr_vars &&
+		    s_sr_m_chara_bb >= 0 && s_sr_m_chara_bb < bch->nr_vars &&
+		    bch->values[s_sr_m_chara_aa].i == pf &&
+		    bch->values[s_sr_m_chara_bb].i == char_idx)
+			return bch;
+		if (serial > 0 && bch->values[2].i == serial)
+			return bch;
+	}
+	return NULL;
+}
+
+static struct page *sr_find_battle_ally_copy(int pf, int char_idx, struct page *src_ch)
+{
+	struct sr_battle_ally_cache cache;
+	sr_collect_battle_ally_copies(sr_is_in_battle(), &cache);
+	return sr_match_battle_ally_copy(&cache, pf, char_idx, src_ch);
 }
 
 static void sr_iterate_battle_roster(bool allies, bool heal_allies, bool drain_enemies,
@@ -6940,6 +8571,7 @@ static void sr_iterate_battle_roster(bool allies, bool heal_allies, bool drain_e
 	struct page *arr = sr_battle_widgets(allies);
 	if (!arr)
 		return;
+	bool solo = sr_is_solo_battle();
 	int cnt = 0, total = 0;
 	for (int i = 0; i < arr->nr_vars; i++) {
 		int slot = arr->values[i].i;
@@ -6954,19 +8586,23 @@ static void sr_iterate_battle_roster(bool allies, bool heal_allies, bool drain_e
 		struct page *ch = sr_get_chara_page(f, c);
 		if (!ch)
 			continue;
-		if (heal_allies) {
-			int32_t mx = ch->values[22].i > 0 ? ch->values[22].i : 1;
-			if (ch->values[21].i < mx)
-				ch->values[21].i = mx;
-			if (ch->values[23].i < mx)
-				ch->values[23].i = mx;
-			if (ch->values[30].i < ch->values[29].i)
-				ch->values[30].i = ch->values[29].i;
+		bool unit_solo_hp = solo || (s_sr_m_chara_kojin >= 0 && s_sr_m_chara_kojin < ch->nr_vars &&
+				ch->values[s_sr_m_chara_kojin].i != 0);
+		if (heal_allies)
+			sr_heal_chara_unit(ch, true);
+		if (drain_enemies) {
+			if (unit_solo_hp && s_sr_m_chara_s_hp >= 0 && s_sr_m_chara_s_hp < ch->nr_vars) {
+				if (ch->values[s_sr_m_chara_s_hp].i > 1)
+					ch->values[s_sr_m_chara_s_hp].i = 1;
+			} else if (ch->values[23].i > 1) {
+				ch->values[23].i = 1;
+			}
 		}
-		if (drain_enemies && ch->values[23].i > 1)
-			ch->values[23].i = 1;
 		cnt++;
-		total += ch->values[23].i;
+		if (unit_solo_hp && s_sr_m_chara_s_hp >= 0 && s_sr_m_chara_s_hp < ch->nr_vars)
+			total += ch->values[s_sr_m_chara_s_hp].i;
+		else
+			total += ch->values[23].i;
 	}
 	if (out_cnt) *out_cnt = cnt;
 	if (out_total_troops) *out_total_troops = total;
@@ -7001,13 +8637,8 @@ static void vm_enforce_sr_locks(int sr_mask)
 			struct page *ch = sr_get_chara_page(pf, c);
 			if (!ch)
 				continue;
-			if (sr_mask & LOCK_SR_ALLY_FULL_HP) {
-				int32_t mx = ch->values[22].i;
-				if (mx > 0 && ch->values[21].i < mx)
-					ch->values[21].i = mx;
-				if (ch->values[30].i < ch->values[29].i)
-					ch->values[30].i = ch->values[29].i;
-			}
+			if (sr_mask & LOCK_SR_ALLY_FULL_HP)
+				sr_heal_chara_unit(ch, false);
 			if (sr_mask & LOCK_SR_UNLIM_ACTION)
 				ch->values[8].i = 0;
 		}
@@ -7020,11 +8651,162 @@ static void vm_enforce_sr_locks(int sr_mask)
 	}
 }
 
+static struct page *sr_items_array(void)
+{
+	if (s_sr_glob_items < 0 || s_sr_st_item < 0 || s_sr_m_item_count < 0 || s_sr_m_item_name < 0)
+		return NULL;
+	struct page *arr = vm_get_global_page_idx(s_sr_glob_items);
+	return (arr && arr->type == ARRAY_PAGE && arr->array.rank == 1) ? arr : NULL;
+}
+
+static void sr_clean_item_text(char *s)
+{
+	if (!s)
+		return;
+	const unsigned char *r = (const unsigned char *)s;
+	unsigned char *w = (unsigned char *)s;
+	bool prev_space = true;
+	while (*r) {
+		if (*r == ' ' || *r == '\t' || *r == '\r' || *r == '\n') {
+			if (!prev_space) {
+				*w++ = ' ';
+				prev_space = true;
+			}
+			r++;
+		} else if (r[0] == 0xE3 && r[1] == 0x80 && r[2] == 0x80) {
+			if (!prev_space) {
+				*w++ = ' ';
+				prev_space = true;
+			}
+			r += 3;
+		} else {
+			*w++ = *r++;
+			prev_space = false;
+		}
+	}
+	while (w > (unsigned char *)s && w[-1] == ' ')
+		w--;
+	*w = '\0';
+}
+
+static struct page *sr_get_item_page(int item_id)
+{
+	struct page *arr = sr_items_array();
+	if (!arr || item_id < 1 || item_id >= arr->nr_vars || item_id >= SR_MAX_ITEMS)
+		return NULL;
+	struct page *it = vm_safe_get_page(arr->values[item_id].i);
+	if (!it || it->type != STRUCT_PAGE || it->index != s_sr_st_item)
+		return NULL;
+	if (s_sr_m_item_count >= it->nr_vars || s_sr_m_item_name >= it->nr_vars)
+		return NULL;
+	if (s_sr_m_item_desc >= 0 && s_sr_m_item_desc >= it->nr_vars)
+		return NULL;
+	if (s_sr_m_item_type >= 0 && s_sr_m_item_type >= it->nr_vars)
+		return NULL;
+	if (s_sr_m_item_found >= 0 && s_sr_m_item_found >= it->nr_vars)
+		return NULL;
+	if (!string_index_valid(it->values[s_sr_m_item_name].i))
+		return NULL;
+	struct string *ns = heap_get_string(it->values[s_sr_m_item_name].i);
+	if (!ns || ns->size <= 0 || !ns->text[0])
+		return NULL;
+	return it;
+}
+
+static char *sr_item_name_utf8(struct page *it)
+{
+	if (!it || s_sr_m_item_name < 0 || s_sr_m_item_name >= it->nr_vars)
+		return NULL;
+	if (!string_index_valid(it->values[s_sr_m_item_name].i))
+		return NULL;
+	struct string *ns = heap_get_string(it->values[s_sr_m_item_name].i);
+	if (!ns || ns->size <= 0 || !ns->text[0])
+		return NULL;
+	char *u = mod_sjis2utf_safe(ns->text, (size_t)ns->size);
+	if (!u)
+		return NULL;
+	sr_clean_item_text(u);
+	if (!u[0]) {
+		free(u);
+		return NULL;
+	}
+	return u;
+}
+
+static bool sr_item_is_stackable(int item_id, int item_type)
+{
+	return item_type == 1 || (item_id == 5 && item_type == 9);
+}
+
+static void sr_item_unequip_from_faction(int pf, int item_id)
+{
+	if (s_sr_m_chara_item < 0 || item_id <= 0)
+		return;
+	struct page *row = sr_faction_char_array(pf);
+	if (!row)
+		return;
+	for (int c = 1; c < row->nr_vars; c++) {
+		struct page *ch = sr_get_chara_page(pf, c);
+		if (ch && s_sr_m_chara_item < ch->nr_vars && ch->values[s_sr_m_chara_item].i == item_id)
+			ch->values[s_sr_m_chara_item].i = 0;
+	}
+}
+
+static bool sr_apply_single_item_edit(int pf, cJSON *ie)
+{
+	if (!ie || !cJSON_IsObject(ie))
+		return false;
+	int item_id = -1;
+	cJSON *jid = cJSON_GetObjectItem(ie, "itemId");
+	cJSON *jsid = cJSON_GetObjectItem(ie, "id");
+	if (jid && cJSON_IsNumber(jid))
+		item_id = jid->valueint;
+	else if (jsid && cJSON_IsString(jsid) && jsid->valuestring)
+		item_id = atoi(jsid->valuestring);
+	if (item_id < 1)
+		return false;
+	struct page *it = sr_get_item_page(item_id);
+	if (!it)
+		return false;
+	char *name_u = sr_item_name_utf8(it);
+	if (!name_u)
+		return false;
+	free(name_u);
+
+	int item_type = (s_sr_m_item_type >= 0) ? it->values[s_sr_m_item_type].i : 1;
+	int max_cnt = sr_item_is_stackable(item_id, item_type) ? 99 : 1;
+	int32_t cur = it->values[s_sr_m_item_count].i;
+	int32_t next = cur;
+	bool has_val = false;
+	cJSON *jc = cJSON_GetObjectItem(ie, "count");
+	cJSON *ja = cJSON_GetObjectItem(ie, "add");
+	if (jc && cJSON_IsNumber(jc)) {
+		next = vm_dd_clamp(jc->valueint, 0, max_cnt);
+		has_val = true;
+	} else if (ja && cJSON_IsNumber(ja)) {
+		int64_t sum = (int64_t)cur + (int64_t)ja->valueint;
+		if (sum < 0) sum = 0;
+		if (sum > max_cnt) sum = max_cnt;
+		next = (int32_t)sum;
+		has_val = true;
+	}
+	if (!has_val)
+		return false;
+	it->values[s_sr_m_item_count].i = next;
+	if (next > 0 && s_sr_m_item_found >= 0)
+		it->values[s_sr_m_item_found].i = 1;
+	if (next == 0)
+		sr_item_unequip_from_faction(pf, item_id);
+	return true;
+}
+
 static void sr_apply_char_edit(struct page *ch, cJSON *ce)
 {
 	if (!ch || !ce)
 		return;
 	cJSON *it;
+	bool in_battle = sr_is_in_battle();
+	bool in_solo_battle = in_battle && sr_is_solo_battle();
 	if ((it = cJSON_GetObjectItem(ce, "troopsMax")) && cJSON_IsNumber(it))
 		ch->values[22].i = vm_dd_clamp(it->valueint, 1, 99999);
 	if ((it = cJSON_GetObjectItem(ce, "troops")) && cJSON_IsNumber(it)) {
@@ -7032,7 +8814,7 @@ static void sr_apply_char_edit(struct page *ch, cJSON *ce)
 		if (tv > ch->values[22].i)
 			ch->values[22].i = tv;
 		ch->values[21].i = tv;
-		if (sr_is_in_battle())
+		if (in_battle)
 			ch->values[23].i = tv;
 	}
 	if ((it = cJSON_GetObjectItem(ce, "atk")) && cJSON_IsNumber(it))
@@ -7047,8 +8829,79 @@ static void sr_apply_char_edit(struct page *ch, cJSON *ce)
 		ch->values[11].i = vm_dd_clamp(it->valueint, 0, 99999);
 	if ((it = cJSON_GetObjectItem(ce, "wazaMax")) && cJSON_IsNumber(it))
 		ch->values[29].i = vm_dd_clamp(it->valueint, 0, 99);
-	if ((it = cJSON_GetObjectItem(ce, "wazaNow")) && cJSON_IsNumber(it))
-		ch->values[30].i = vm_dd_clamp(it->valueint, 0, 99);
+	{
+		bool has_meikyu_slot = (s_sr_m_chara_meikyu >= 0 && s_sr_m_chara_meikyu < ch->nr_vars);
+		int32_t old_waza = ch->values[30].i;
+		int32_t old_meikyu = has_meikyu_slot ? ch->values[s_sr_m_chara_meikyu].i : 0;
+		cJSON *jw = cJSON_GetObjectItem(ce, "wazaNow");
+		cJSON *jm = has_meikyu_slot ? cJSON_GetObjectItem(ce, "meikyuWaza") : NULL;
+		bool has_waza = jw && cJSON_IsNumber(jw);
+		bool has_meikyu = jm && cJSON_IsNumber(jm);
+		int32_t wn = has_waza ? vm_dd_clamp(jw->valueint, 0, 99) : old_waza;
+		int32_t mw = has_meikyu ? vm_dd_clamp(jm->valueint, 0, 99) : old_meikyu;
+		if (has_waza)
+			ch->values[30].i = wn;
+		if (has_meikyu)
+			ch->values[s_sr_m_chara_meikyu].i = mw;
+		if (in_solo_battle && has_meikyu_slot) {
+			bool waza_changed = has_waza && wn != old_waza;
+			bool meikyu_changed = has_meikyu && mw != old_meikyu;
+			if (has_waza && (!has_meikyu || (waza_changed && !meikyu_changed)))
+				ch->values[s_sr_m_chara_meikyu].i = wn;
+			else if (has_meikyu && (!has_waza || (meikyu_changed && !waza_changed)))
+				ch->values[30].i = mw;
+		}
+	}
+	bool has_s_hp_slot = (s_sr_m_chara_s_hp >= 0 && s_sr_m_chara_s_hp < ch->nr_vars);
+	bool has_s_hp_max_slot = (s_sr_m_chara_s_hp_max >= 0 && s_sr_m_chara_s_hp_max < ch->nr_vars);
+	bool has_s_lv_slot = (s_sr_m_chara_s_lv >= 0 && s_sr_m_chara_s_lv < ch->nr_vars);
+	int32_t old_s_hp = has_s_hp_slot ? ch->values[s_sr_m_chara_s_hp].i : 0;
+	int32_t old_s_hp_max = has_s_hp_max_slot ? ch->values[s_sr_m_chara_s_hp_max].i : 0;
+	int32_t old_s_lv = has_s_lv_slot ? ch->values[s_sr_m_chara_s_lv].i : 0;
+	bool s_hp_max_explicit = false;
+	bool s_hp_auto_scaled = false;
+	if (s_sr_m_chara_s_lv_max >= 0 && s_sr_m_chara_s_lv_max < ch->nr_vars &&
+	    (it = cJSON_GetObjectItem(ce, "sLevelMax")) && cJSON_IsNumber(it))
+		ch->values[s_sr_m_chara_s_lv_max].i = vm_dd_clamp(it->valueint, 1, 999);
+	if (has_s_hp_max_slot &&
+	    (it = cJSON_GetObjectItem(ce, "sHpMax")) && cJSON_IsNumber(it)) {
+		int32_t next_max = vm_dd_clamp(it->valueint, 1, 99999);
+		ch->values[s_sr_m_chara_s_hp_max].i = next_max;
+		s_hp_max_explicit = (next_max != old_s_hp_max);
+	}
+	if (has_s_lv_slot &&
+	    (it = cJSON_GetObjectItem(ce, "sLevel")) && cJSON_IsNumber(it)) {
+		int32_t lv = vm_dd_clamp(it->valueint, 1, 999);
+		ch->values[s_sr_m_chara_s_lv].i = lv;
+		if (s_sr_m_chara_s_lv_max >= 0 && s_sr_m_chara_s_lv_max < ch->nr_vars &&
+		    ch->values[s_sr_m_chara_s_lv_max].i < lv)
+			ch->values[s_sr_m_chara_s_lv_max].i = lv;
+		if (!s_hp_max_explicit && lv > old_s_lv && has_s_hp_max_slot) {
+			int32_t calc_hp = sr_calc_solo_max_hp(ch);
+			if (calc_hp > ch->values[s_sr_m_chara_s_hp_max].i) {
+				int32_t delta = calc_hp - ch->values[s_sr_m_chara_s_hp_max].i;
+				ch->values[s_sr_m_chara_s_hp_max].i = calc_hp;
+				if (has_s_hp_slot) {
+					int32_t next_hp = ch->values[s_sr_m_chara_s_hp].i + delta;
+					if (next_hp > calc_hp) next_hp = calc_hp;
+					ch->values[s_sr_m_chara_s_hp].i = next_hp;
+					s_hp_auto_scaled = true;
+				}
+			}
+		}
+	}
+	if (has_s_hp_slot &&
+	    (it = cJSON_GetObjectItem(ce, "sHp")) && cJSON_IsNumber(it)) {
+		int32_t hp = vm_dd_clamp(it->valueint, 0, 99999);
+		if (!s_hp_auto_scaled || hp != old_s_hp) {
+			if (has_s_hp_max_slot && hp > ch->values[s_sr_m_chara_s_hp_max].i)
+				ch->values[s_sr_m_chara_s_hp_max].i = hp;
+			ch->values[s_sr_m_chara_s_hp].i = hp;
+		}
+	}
+	if (s_sr_m_chara_s_exp >= 0 && s_sr_m_chara_s_exp < ch->nr_vars &&
+	    (it = cJSON_GetObjectItem(ce, "sExp")) && cJSON_IsNumber(it))
+		ch->values[s_sr_m_chara_s_exp].i = vm_dd_clamp(it->valueint, 0, 9999999);
 	if ((it = cJSON_GetObjectItem(ce, "resetAction")) &&
 	    (cJSON_IsTrue(it) || (cJSON_IsNumber(it) && it->valueint != 0)))
 		ch->values[8].i = 0;
@@ -7122,31 +8975,35 @@ static void vm_execute_sr_action(const char *json_str)
 		}
 	}
 	if ((it = cJSON_GetObjectItem(act, "srHealAllTroops")) && cJSON_IsTrue(it) && row) {
+		bool in_b = sr_is_in_battle();
+		struct sr_battle_ally_cache bcache;
+		sr_collect_battle_ally_copies(in_b, &bcache);
 		for (int c = 1; c < row->nr_vars; c++) {
 			struct page *ch = sr_get_chara_page(pf, c);
 			if (!ch) continue;
-			if (ch->values[22].i > 0) {
-				ch->values[21].i = ch->values[22].i;
-				if (sr_is_in_battle()) ch->values[23].i = ch->values[22].i;
-			}
-			if (ch->values[29].i > 0)
-				ch->values[30].i = ch->values[29].i;
+			sr_heal_chara_unit(ch, in_b);
+			struct page *bch = sr_match_battle_ally_copy(&bcache, pf, c, ch);
+			if (bch)
+				sr_heal_chara_unit(bch, true);
 		}
-		if (sr_is_in_battle())
+		if (in_b)
 			sr_iterate_battle_roster(true, true, false, NULL, NULL);
 	}
 	if ((it = cJSON_GetObjectItem(act, "srBoostAllParty")) && cJSON_IsTrue(it) && row) {
+		bool in_b = sr_is_in_battle();
+		struct sr_battle_ally_cache bcache;
+		sr_collect_battle_ally_copies(in_b, &bcache);
 		for (int c = 1; c < row->nr_vars; c++) {
 			struct page *ch = sr_get_chara_page(pf, c);
 			if (!ch) continue;
-			if (ch->values[22].i < 9999) ch->values[22].i = 9999;
-			ch->values[21].i = ch->values[22].i;
-			if (sr_is_in_battle()) ch->values[23].i = ch->values[22].i;
-			for (int st_m = 32; st_m <= 35; st_m++) {
-				if (ch->values[st_m].i < 99) ch->values[st_m].i = 99;
-			}
-			if (ch->values[29].i > 0) ch->values[30].i = ch->values[29].i;
-			if (ch->values[11].i < 99) ch->values[11].i = 99;
+			sr_boost_chara_unit(ch, in_b);
+			struct page *bch = sr_match_battle_ally_copy(&bcache, pf, c, ch);
+			if (bch)
+				sr_boost_chara_unit(bch, true);
+		}
+		if (in_b) {
+			for (int i = 0; i < bcache.count; i++)
+				sr_boost_chara_unit(bcache.copies[i], true);
 		}
 	}
 	if ((it = cJSON_GetObjectItem(act, "srBattle1HpEnemies")) && cJSON_IsTrue(it) && sr_is_in_battle()) {
@@ -7160,12 +9017,77 @@ static void vm_execute_sr_action(const char *json_str)
 		int target_f = (jf && cJSON_IsNumber(jf)) ? jf->valueint : pf;
 		int target_c = (jc && cJSON_IsNumber(jc)) ? jc->valueint : -1;
 		if (target_c >= 1) {
-			sr_apply_char_edit(sr_get_chara_page(target_f, target_c), ce);
+			struct page *ch = sr_get_chara_page(target_f, target_c);
+			sr_apply_char_edit(ch, ce);
+			struct page *bch = sr_find_battle_ally_copy(target_f, target_c, ch);
+			if (bch)
+				sr_apply_char_edit(bch, ce);
 		} else {
 			struct page *frow = sr_faction_char_array(target_f);
 			if (frow) {
-				for (int c = 1; c < frow->nr_vars; c++)
-					sr_apply_char_edit(sr_get_chara_page(target_f, c), ce);
+				struct sr_battle_ally_cache bcache;
+				sr_collect_battle_ally_copies(sr_is_in_battle(), &bcache);
+				for (int c = 1; c < frow->nr_vars; c++) {
+					struct page *ch = sr_get_chara_page(target_f, c);
+					sr_apply_char_edit(ch, ce);
+					struct page *bch = sr_match_battle_ally_copy(&bcache, target_f, c, ch);
+					if (bch)
+						sr_apply_char_edit(bch, ce);
+				}
+			}
+		}
+	}
+
+	if (row) {
+		bool give_consumables = ((it = cJSON_GetObjectItem(act, "srGiveAllConsumables")) && cJSON_IsTrue(it));
+		bool give_equips = ((it = cJSON_GetObjectItem(act, "srGiveAllEquips")) && cJSON_IsTrue(it));
+		if (give_consumables || give_equips) {
+			struct page *items = sr_items_array();
+			if (items && s_sr_m_item_type >= 0) {
+				int cap = items->nr_vars < SR_MAX_ITEMS ? items->nr_vars : SR_MAX_ITEMS;
+				for (int id = 1; id < cap; id++) {
+					struct page *ip = sr_get_item_page(id);
+					if (!ip)
+						continue;
+					char *name_u = sr_item_name_utf8(ip);
+					if (!name_u)
+						continue;
+					free(name_u);
+					int item_type = ip->values[s_sr_m_item_type].i;
+					if (give_consumables && item_type == 1) {
+						if (ip->values[s_sr_m_item_count].i < 99)
+							ip->values[s_sr_m_item_count].i = 99;
+						if (s_sr_m_item_found >= 0)
+							ip->values[s_sr_m_item_found].i = 1;
+					} else if (give_equips && item_type == 2) {
+						if (ip->values[s_sr_m_item_count].i < 1)
+							ip->values[s_sr_m_item_count].i = 1;
+						if (s_sr_m_item_found >= 0)
+							ip->values[s_sr_m_item_found].i = 1;
+					}
+				}
+			}
+		}
+
+		cJSON *ie = cJSON_GetObjectItem(act, "srItemEdit");
+		if (ie && cJSON_IsObject(ie))
+			sr_apply_single_item_edit(pf, ie);
+
+		cJSON *ies = cJSON_GetObjectItem(act, "srItemEdits");
+		if (ies && cJSON_IsArray(ies)) {
+			cJSON *entry = NULL;
+			cJSON_ArrayForEach(entry, ies) {
+				sr_apply_single_item_edit(pf, entry);
+			}
+		}
+		cJSON *mie = cJSON_GetObjectItem(act, "modItemEdit");
+		if (mie && cJSON_IsObject(mie))
+			sr_apply_single_item_edit(pf, mie);
+		cJSON *mies = cJSON_GetObjectItem(act, "modItemEdits");
+		if (mies && cJSON_IsArray(mies)) {
+			cJSON *entry = NULL;
+			cJSON_ArrayForEach(entry, mies) {
+				sr_apply_single_item_edit(pf, entry);
 			}
 		}
 	}
@@ -7191,8 +9113,10 @@ static void vm_sr_populate_live_state_json(cJSON *root)
 		return;
 	}
 	bool in_battle = sr_is_in_battle();
+	bool in_solo_battle = in_battle && sr_is_solo_battle();
 	cJSON_AddBoolToObject(root, "inGame", true);
 	cJSON_AddBoolToObject(root, "inBattle", in_battle);
+	cJSON_AddBoolToObject(root, "inSoloBattle", in_solo_battle);
 	cJSON_AddNumberToObject(root, "turn", turn);
 	cJSON_AddNumberToObject(root, "gold", s_sr_glob_gold >= 0 ? global_get(s_sr_glob_gold).i : 0);
 	cJSON_AddNumberToObject(root, "ap", s_sr_glob_ap >= 0 ? global_get(s_sr_glob_ap).i : 0);
@@ -7207,6 +9131,8 @@ static void vm_sr_populate_live_state_json(cJSON *root)
 	}
 
 	cJSON *j_chars = cJSON_CreateArray();
+	struct sr_battle_ally_cache bcache;
+	sr_collect_battle_ally_copies(in_battle, &bcache);
 	int added = 0;
 	for (int c = 1; c < row->nr_vars && added < 80; c++) {
 		struct page *ch = sr_get_chara_page(pf, c);
@@ -7218,26 +9144,132 @@ static void vm_sr_populate_live_state_json(cJSON *root)
 			free(name_u);
 			continue;
 		}
+		struct page *live_ch = sr_match_battle_ally_copy(&bcache, pf, c, ch);
+		struct page *src = live_ch ? live_ch : ch;
 		cJSON *jc = cJSON_CreateObject();
 		cJSON_AddNumberToObject(jc, "factionIdx", pf);
 		cJSON_AddNumberToObject(jc, "charIdx", c);
 		cJSON_AddStringToObject(jc, "name", name_u);
 		free(name_u);
-		cJSON_AddNumberToObject(jc, "troops", ch->values[21].i);
-		cJSON_AddNumberToObject(jc, "troopsMax", ch->values[22].i);
-		cJSON_AddNumberToObject(jc, "battleTroops", ch->values[23].i);
-		cJSON_AddNumberToObject(jc, "atk", ch->values[32].i);
-		cJSON_AddNumberToObject(jc, "def", ch->values[33].i);
-		cJSON_AddNumberToObject(jc, "intel", ch->values[34].i);
-		cJSON_AddNumberToObject(jc, "spd", ch->values[35].i);
-		cJSON_AddNumberToObject(jc, "love", ch->values[11].i);
+		cJSON_AddNumberToObject(jc, "troops", src->values[21].i);
+		cJSON_AddNumberToObject(jc, "troopsMax", src->values[22].i);
+		cJSON_AddNumberToObject(jc, "battleTroops", src->values[23].i);
+		cJSON_AddNumberToObject(jc, "atk", src->values[32].i);
+		cJSON_AddNumberToObject(jc, "def", src->values[33].i);
+		cJSON_AddNumberToObject(jc, "intel", src->values[34].i);
+		cJSON_AddNumberToObject(jc, "spd", src->values[35].i);
+		cJSON_AddNumberToObject(jc, "love", src->values[11].i);
 		cJSON_AddNumberToObject(jc, "actionDone", ch->values[8].i);
-		cJSON_AddNumberToObject(jc, "wazaMax", ch->values[29].i);
-		cJSON_AddNumberToObject(jc, "wazaNow", ch->values[30].i);
+		cJSON_AddNumberToObject(jc, "wazaMax", src->values[29].i);
+		cJSON_AddNumberToObject(jc, "wazaNow", src->values[30].i);
+		if (s_sr_m_chara_s_lv >= 0 && s_sr_m_chara_s_lv < src->nr_vars)
+			cJSON_AddNumberToObject(jc, "sLevel", src->values[s_sr_m_chara_s_lv].i);
+		if (s_sr_m_chara_s_lv_max >= 0 && s_sr_m_chara_s_lv_max < src->nr_vars)
+			cJSON_AddNumberToObject(jc, "sLevelMax", src->values[s_sr_m_chara_s_lv_max].i);
+		if (s_sr_m_chara_s_hp >= 0 && s_sr_m_chara_s_hp < src->nr_vars)
+			cJSON_AddNumberToObject(jc, "sHp", src->values[s_sr_m_chara_s_hp].i);
+		if (s_sr_m_chara_s_hp_max >= 0 && s_sr_m_chara_s_hp_max < src->nr_vars)
+			cJSON_AddNumberToObject(jc, "sHpMax", src->values[s_sr_m_chara_s_hp_max].i);
+		if (s_sr_m_chara_s_exp >= 0 && s_sr_m_chara_s_exp < src->nr_vars)
+			cJSON_AddNumberToObject(jc, "sExp", src->values[s_sr_m_chara_s_exp].i);
+		if (s_sr_m_chara_meikyu >= 0 && s_sr_m_chara_meikyu < src->nr_vars)
+			cJSON_AddNumberToObject(jc, "meikyuWaza", src->values[s_sr_m_chara_meikyu].i);
 		cJSON_AddItemToArray(j_chars, jc);
 		added++;
 	}
 	cJSON_AddItemToObject(root, "srCharacters", j_chars);
+
+	struct page *items = sr_items_array();
+	if (items) {
+		int cap = items->nr_vars < SR_MAX_ITEMS ? items->nr_vars : SR_MAX_ITEMS;
+		char **owners = (cap > 1 && s_sr_m_chara_item >= 0) ? calloc((size_t)cap, sizeof(char *)) : NULL;
+		if (owners) {
+			for (int c = 1; c < row->nr_vars; c++) {
+				struct page *ch = sr_get_chara_page(pf, c);
+				if (!ch || s_sr_m_chara_item >= ch->nr_vars)
+					continue;
+				int eq_id = ch->values[s_sr_m_chara_item].i;
+				if (eq_id < 1 || eq_id >= cap || owners[eq_id])
+					continue;
+				if (!string_index_valid(ch->values[0].i))
+					continue;
+				struct string *ns = heap_get_string(ch->values[0].i);
+				if (!ns || ns->size <= 0 || !ns->text[0])
+					continue;
+				char *oname = mod_sjis2utf_safe(ns->text, (size_t)ns->size);
+				if (oname) {
+					sr_clean_item_text(oname);
+					if (oname[0])
+						owners[eq_id] = oname;
+					else
+						free(oname);
+				}
+			}
+		}
+
+		cJSON_AddStringToObject(root, "modItemKind", "item");
+		cJSON *j_items = cJSON_CreateArray();
+		cJSON *j_mod_items = cJSON_CreateArray();
+		for (int id = 1; id < cap; id++) {
+			struct page *ip = sr_get_item_page(id);
+			if (!ip)
+				continue;
+			char *name_u = sr_item_name_utf8(ip);
+			if (!name_u)
+				continue;
+			char *desc_u = NULL;
+			if (s_sr_m_item_desc >= 0 && string_index_valid(ip->values[s_sr_m_item_desc].i)) {
+				struct string *ds = heap_get_string(ip->values[s_sr_m_item_desc].i);
+				if (ds && ds->size > 0 && ds->text[0]) {
+					desc_u = mod_sjis2utf_safe(ds->text, (size_t)ds->size);
+					if (desc_u)
+						sr_clean_item_text(desc_u);
+				}
+			}
+			int item_type = (s_sr_m_item_type >= 0) ? ip->values[s_sr_m_item_type].i : 0;
+			int count = ip->values[s_sr_m_item_count].i;
+			bool found = (s_sr_m_item_found >= 0) ? (ip->values[s_sr_m_item_found].i != 0) : (count > 0);
+			bool stackable = sr_item_is_stackable(id, item_type);
+
+			cJSON *ji = cJSON_CreateObject();
+			cJSON_AddNumberToObject(ji, "itemId", id);
+			cJSON_AddStringToObject(ji, "name", name_u);
+			cJSON_AddStringToObject(ji, "desc", desc_u ? desc_u : "");
+			cJSON_AddNumberToObject(ji, "type", item_type);
+			cJSON_AddNumberToObject(ji, "count", count);
+			cJSON_AddBoolToObject(ji, "found", found);
+			cJSON_AddBoolToObject(ji, "stackable", stackable);
+			if (owners && owners[id])
+				cJSON_AddStringToObject(ji, "owner", owners[id]);
+			cJSON_AddItemToArray(j_items, ji);
+
+			char id_buf[32];
+			snprintf(id_buf, sizeof(id_buf), "%d", id);
+			cJSON *mi = cJSON_CreateObject();
+			cJSON_AddStringToObject(mi, "id", id_buf);
+			cJSON_AddNumberToObject(mi, "itemId", id);
+			cJSON_AddStringToObject(mi, "name", name_u);
+			cJSON_AddStringToObject(mi, "desc", desc_u ? desc_u : "");
+			cJSON_AddStringToObject(mi, "category", item_type == 1 ? "consumable" : (item_type == 2 ? "equip" : "key"));
+			cJSON_AddNumberToObject(mi, "type", item_type);
+			cJSON_AddNumberToObject(mi, "count", count);
+			cJSON_AddNumberToObject(mi, "maxCount", stackable ? 99 : 1);
+			cJSON_AddBoolToObject(mi, "stackable", stackable);
+			if (owners && owners[id])
+				cJSON_AddStringToObject(mi, "owner", owners[id]);
+			cJSON_AddItemToArray(j_mod_items, mi);
+
+			free(name_u);
+			free(desc_u);
+		}
+		if (owners) {
+			for (int id = 1; id < cap; id++)
+				free(owners[id]);
+			free(owners);
+		}
+		cJSON_AddItemToObject(root, "srItems", j_items);
+		cJSON_AddItemToObject(root, "modItems", j_mod_items);
+	}
 }
 
 /* =========================================================================
@@ -7278,6 +9310,7 @@ static int s_r03_player_type = -1, s_r03_common_type = -1, s_r03_result_type = -
 static int s_r03_item_type = -1, s_r03_count_type = -1, s_r03_mon_type = -1;
 static int s_r03_players_glob = -1, s_r03_common_glob = -1, s_r03_items_glob = -1;
 static int s_r03_funcs[R03_HOOK_COUNT];
+static int s_r03_fn_add_item = -1, s_r03_fn_erase_item = -1;
 
 static struct page *r03_checked_page(int slot, enum page_type kind, int type, int min_vars)
 {
@@ -7569,14 +9602,15 @@ static char *r09_lookup_chara_name(int chara_id)
 static bool s_r01_compatible = false;
 static bool s_r01_applying = false;
 static int s_r01_player_type = -1, s_r01_mon_type = -1, s_r01_sb_type = -1, s_r01_dmg_type = -1;
-static int s_r01_chipdep_type = -1, s_r01_cgmgr_type = -1, s_r01_cg_type = -1;
+static int s_r01_chipdep_type = -1, s_r01_chip_type = -1, s_r01_chipinst_type = -1, s_r01_cgmgr_type = -1, s_r01_cg_type = -1;
 static int s_r01_repmgr_type = -1, s_r01_rep_type = -1, s_r01_time_type = -1;
-static int s_r01_player_glob = -1, s_r01_chipdep_glob = -1, s_r01_time_glob = -1;
+static int s_r01_player_glob = -1, s_r01_chip_glob = -1, s_r01_chipdep_glob = -1, s_r01_time_glob = -1;
 static int s_r01_cgmgr_glob = -1, s_r01_repmgr_glob = -1, s_r01_repfunc_glob = -1;
 static int s_r01_fn_dec_hp = -1, s_r01_fn_calc_drop = -1;
 static int s_r01_fn_set_level = -1, s_r01_fn_set_max_level = -1, s_r01_fn_set_exp = -1;
 static int s_r01_fn_set_hp = -1, s_r01_fn_set_max_hp = -1, s_r01_fn_set_luck = -1;
 static int s_r01_fn_set_gold = -1, s_r01_fn_set_max_chip = -1, s_r01_fn_set_max_dep = -1;
+static int s_r01_fn_chip_add = -1, s_r01_fn_chip_erase = -1;
 static int s_r01_fn_clear_bad = -1, s_r01_fn_reg_cg = -1, s_r01_fn_add_replay = -1;
 static int s_r01_fn_gameflow_run = -1;
 
@@ -7590,13 +9624,16 @@ static void r01_on_ain_init(void)
 	s_r01_mon_type     = ain_get_struct(ain, "Monster");
 	s_r01_sb_type      = ain_get_struct(ain, "SceneBattle");
 	s_r01_dmg_type     = ain_get_struct(ain, "DamageInfomation");
-	s_r01_chipdep_type = ain_get_struct(ain, "ChipDepository");
+	s_r01_chipdep_type  = ain_get_struct(ain, "ChipDepository");
+	s_r01_chip_type     = ain_get_struct(ain, "Chip");
+	s_r01_chipinst_type = ain_get_struct(ain, "ChipInstance");
 	s_r01_cgmgr_type   = ain_get_struct(ain, "CgListManager");
 	s_r01_cg_type      = ain_get_struct(ain, "CgList");
 	s_r01_repmgr_type  = ain_get_struct(ain, "ReplayListManager");
 	s_r01_rep_type     = ain_get_struct(ain, "ReplayList");
 	s_r01_time_type    = ain_get_struct(ain, "GameTime");
 	s_r01_player_glob  = ain_get_global(ain, "g_player");
+	s_r01_chip_glob    = ain_get_global(ain, "g_chip");
 	s_r01_chipdep_glob = ain_get_global(ain, "g_chipDepository");
 	s_r01_time_glob    = ain_get_global(ain, "g_gameTime");
 	s_r01_cgmgr_glob   = ain_get_global(ain, "g_cgListManager");
@@ -7613,6 +9650,12 @@ static void r01_on_ain_init(void)
 	s_r01_fn_set_gold      = ain_get_function(ain, "Player@setGold");
 	s_r01_fn_set_max_chip  = ain_get_function(ain, "Player@setMaxChipCount");
 	s_r01_fn_set_max_dep   = ain_get_function(ain, "Player@setMaxChipCountDepository");
+	s_r01_fn_chip_add      = ain_get_function(ain, "ChipDepository@add");
+	if (s_r01_fn_chip_add >= 0 && ain->functions[s_r01_fn_chip_add].nr_args != 2)
+		s_r01_fn_chip_add = -1;
+	s_r01_fn_chip_erase    = ain_get_function(ain, "ChipDepository@erase");
+	if (s_r01_fn_chip_erase >= 0 && ain->functions[s_r01_fn_chip_erase].nr_args != 1)
+		s_r01_fn_chip_erase = -1;
 	s_r01_fn_clear_bad     = ain_get_function(ain, "Player@clearBadCondition");
 	s_r01_fn_reg_cg        = ain_get_function(ain, "\x82\x62\x82\x66\x83\x82\x81[\x83\x68\x93\x6f\x98\x5e");
 	s_r01_fn_add_replay    = ain_get_function(ain, "addReplayModeFuncList");
@@ -7860,16 +9903,63 @@ static void r02_on_rand_encount(void)
 		frg->values[1].i = 1;
 }
 
+static uint32_t s_frame_tick = 0;
+
+/* SceneBattle@calcResult of Daiteikoku: applies the damage of one attack. */
+static int s_dt_fn_calc_result = -1;
+
 void modifier_on_ain_init(void)
 {
+	s_dt_fn_calc_result = ain && game_daiteikoku
+		? ain_get_function(ain, "SceneBattle@calcResult") : -1;
 	s_in_modifier_frame = false;
+	s_frame_tick = 0;
+	int init_font_pct = 0;
+	int init_sb_pct = 0;
+	bool apply_ui_scale = false;
+	const char *env_font = getenv("XSYS4_FONT_SCALE");
+	int env_font_pct = 0;
+	if (env_font && env_font[0]) {
+		char *end = NULL;
+		long v = strtol(env_font, &end, 10);
+		if (end != env_font && v > 0 && v <= 1000)
+			env_font_pct = clamp_font_scale_pct((int)v);
+	}
 	pthread_mutex_lock(&g_mod_mutex);
 	g_vm_ready_cached = false;
+#ifndef __EMSCRIPTEN__
+	g_vm_thread_valid = false;
+#endif
 	free(g_cached_live_state_json);
 	g_cached_live_state_json = NULL;
 	modifier_clear_actions_locked();
+	if (g_has_ui_scale_init) {
+		init_font_pct = g_font_scale_pct;
+		init_sb_pct = g_scrollbar_scale_pct;
+		apply_ui_scale = true;
+	} else if (env_font_pct > 0) {
+		g_font_scale_pct = env_font_pct;
+		init_font_pct = env_font_pct;
+		init_sb_pct = g_scrollbar_scale_pct;
+		apply_ui_scale = true;
+	}
 	pthread_cond_broadcast(&g_mod_cond);
 	pthread_mutex_unlock(&g_mod_mutex);
+	if (apply_ui_scale) {
+		s_applied_font_scale_pct = init_font_pct;
+		s_applied_scrollbar_scale_pct = init_sb_pct;
+		parts_set_modifier_font_scale(init_font_pct);
+		gfx_set_modifier_font_scale(init_font_pct);
+		parts_set_modifier_scrollbar_scale(init_sb_pct);
+	}
+	/* Must reset s_vm_ready_published / s_mod_seen_ver on vm_reset() so the
+	 * first modifier_on_frame() after loading a save re-publishes g_vm_ready_cached. */
+	s_vm_ready_published = false;
+	s_mod_seen_ver = 0;
+	s_dd_cached_timer_slot = -1;
+	s_dd_cached_timer_seq = 0;
+	s_card_org_mdata_slot = -1;
+	s_card_org_pair0_slot = -1;
 	/* Also runs after vm_reset() with the same ain: globals are defaults again. */
 	vm_reset_rcs_session_state(false);
 	s_game_config_ready = false;
@@ -7914,13 +10004,31 @@ void modifier_on_ain_init(void)
 			return;
 		s_r03_funcs[i] = f;
 	}
+	s_r03_fn_add_item = -1;
+	s_r03_fn_erase_item = -1;
+	for (int i = 0; i < ain->nr_functions; i++) {
+		const char *fn = ain->functions[i].name;
+		if (!fn) continue;
+		if (ain->functions[i].nr_args == 1 && ain->functions[i].return_type.data == AIN_VOID) {
+			if (!strcmp(fn, "PlayerCommonParam@addItem") && s_r03_fn_add_item < 0)
+				s_r03_fn_add_item = i;
+			else if (!strcmp(fn, "PlayerCommonParam@eraseItem") && s_r03_fn_erase_item < 0)
+				s_r03_fn_erase_item = i;
+		}
+	}
 	s_r03_compatible = true;
 }
 
 void modifier_end_session(void)
 {
+	s_frame_tick = 0;
+	atomic_store(&g_quit_requested, false);
+	input_clear_force_quit_request();
 	pthread_mutex_lock(&g_mod_mutex);
 	g_vm_ready_cached = false;
+#ifndef __EMSCRIPTEN__
+	g_vm_thread_valid = false;
+#endif
 	free(g_cached_live_state_json);
 	g_cached_live_state_json = NULL;
 	modifier_clear_actions_locked();
@@ -7954,22 +10062,85 @@ void modifier_end_session(void)
 	pthread_cond_broadcast(&g_mod_cond);
 	pthread_mutex_unlock(&g_mod_mutex);
 
+	s_mod_seen_ver = 0;
+	s_seen_cfg_path_ver = 0;
+	s_vm_ready_published = false;
+	memset(&s_mod_snap, 0, sizeof(s_mod_snap));
+	s_mod_snap.font_pct = 100;
+	s_mod_snap.sb_pct = 100;
+	atomic_fetch_add_explicit(&g_cfg_path_ver, 1, memory_order_release);
+	modifier_bump_state_ver();
+#ifndef __ANDROID__
+	free(s_action_file);
+	s_action_file = NULL;
+	free(s_state_file);
+	s_state_file = NULL;
+	s_env_checked = false;
+#endif
+
+	int init_font_pct = 100;
+	int init_letter_pct = 100;
+	int init_line_pct = 100;
+	int init_overflow_guard = 1;
+	const char *env_font = getenv("XSYS4_FONT_SCALE");
+	if (env_font && env_font[0]) {
+		char *end = NULL;
+		long v = strtol(env_font, &end, 10);
+		if (end != env_font && v > 0 && v <= 1000)
+			init_font_pct = clamp_font_scale_pct((int)v);
+	}
+	const char *env_letter = getenv("XSYS4_LETTER_SPACING");
+	if (env_letter && env_letter[0])
+		init_letter_pct = atoi(env_letter);
+	const char *env_line = getenv("XSYS4_LINE_SPACING");
+	if (env_line && env_line[0])
+		init_line_pct = atoi(env_line);
+	const char *env_og = getenv("XSYS4_OVERFLOW_GUARD");
+	if (env_og && env_og[0])
+		init_overflow_guard = atoi(env_og) != 0 ? 1 : 0;
+
 	vm_reset_rcs_session_state(true);
-	s_applied_font_scale_pct = 100;
+	s_applied_font_scale_pct = init_font_pct;
+	s_applied_letter_spacing_pct = init_letter_pct;
+	s_applied_line_spacing_pct = init_line_pct;
+	s_applied_overflow_guard = init_overflow_guard;
 	s_applied_scrollbar_scale_pct = 100;
+	if (init_font_pct != 100) {
+		pthread_mutex_lock(&g_mod_mutex);
+		g_font_scale_pct = init_font_pct;
+		g_has_ui_scale_init = true;
+		pthread_mutex_unlock(&g_mod_mutex);
+	}
+	parts_set_modifier_font_scale(init_font_pct);
+	parts_set_modifier_scrollbar_scale(100);
+	gfx_set_modifier_font_scale(init_font_pct);
+	gfx_set_letter_spacing_pct(init_letter_pct);
+	gfx_set_line_spacing_pct(init_line_pct);
+	gfx_set_overflow_guard_enabled(init_overflow_guard);
 	s_game_config_ready = false;
 	s_game_config_loaded = false;
 	vm_idx_cache_invalidate();
 	s_inspected_ain = NULL;
 	s_dd_inspected_ain = NULL;
+	vm_dd_free_item_catalog();
+	vm_r10_free_card_meta();
 	s_ev_inspected_ain = NULL;
 	s_sr_inspected_ain = NULL;
 	s_sr_compatible = false;
+	s_sr_glob_items = -1;
+	s_sr_st_item = -1;
+	s_sr_m_item_count = -1;
+	s_sr_m_item_name = -1;
+	s_sr_m_item_desc = -1;
+	s_sr_m_item_type = -1;
+	s_sr_m_item_found = -1;
+	s_sr_m_chara_item = -1;
 	s_sr_extra_gm_scanned = false;
 	s_sr_extra_gm_lo = 0;
 	s_sr_extra_gm_hi = 0;
 	s_sr_saving_global = false;
 	s_r03_inspected_ain = NULL;
+	s_dt_fn_calc_result = -1;
 	s_card_org_mdata_slot = -1;
 	s_card_org_pair0_slot = -1;
 	s_r03_compatible = false;
@@ -8208,6 +10379,11 @@ void modifier_after_method_return(void)
 {
 	if (call_stack_ptr <= 0)
 		return;
+	if (s_dt_fn_calc_result >= 0) {
+		if (call_stack[call_stack_ptr - 1].fno == s_dt_fn_calc_result)
+			ex_dt_on_battle_damage();
+		return;
+	}
 	if (s_r01_compatible && !s_r01_applying) {
 		struct function_call *f = &call_stack[call_stack_ptr - 1];
 		if (f->fno < 0 || f->fno != s_r01_fn_calc_drop)
@@ -8427,6 +10603,84 @@ static void vm_execute_r03_action(const char *json_str)
 			if (target >= 0) break;
 		}
 	}
+	{
+		struct page *items_arr = (s_r03_items_glob >= 0 && vm_globals_ready())
+			? r03_checked_page(heap[0].page->values[s_r03_items_glob].i, ARRAY_PAGE, AIN_ARRAY_STRUCT, 0) : NULL;
+		if (items_arr && items_arr->array.rank == 1) {
+			for (int pass = 0; pass < 2; pass++) {
+				cJSON *node = cJSON_GetObjectItem(act, pass == 0 ? "modItemEdit" : "modItemEdits");
+				if (!node) continue;
+				int cnt = pass == 0 ? (cJSON_IsObject(node) ? 1 : 0) : (cJSON_IsArray(node) ? cJSON_GetArraySize(node) : 0);
+				for (int k = 0; k < cnt; k++) {
+					cJSON *ie = pass == 0 ? node : cJSON_GetArrayItem(node, k);
+					if (!ie || !cJSON_IsObject(ie)) continue;
+					cJSON *jid = cJSON_GetObjectItem(ie, "id");
+					if (!jid || !cJSON_IsString(jid) || !jid->valuestring || !jid->valuestring[0]) continue;
+					items_arr = r03_checked_page(heap[0].page->values[s_r03_items_glob].i, ARRAY_PAGE, AIN_ARRAY_STRUCT, 0);
+					if (!items_arr) break;
+					const char *raw_id = NULL;
+					int32_t max_cnt = 99;
+					char *raw_copy = NULL;
+					for (int i = 0; i < items_arr->nr_vars; i++) {
+						struct page *itp = r03_checked_page(items_arr->values[i].i, STRUCT_PAGE, s_r03_item_type, 12);
+						if (!itp || !string_index_valid(itp->values[0].i)) continue;
+						struct string *ids = heap_get_string(itp->values[0].i);
+						char *iu = ids ? mod_sjis2utf_safe(ids->text, (size_t)ids->size) : NULL;
+						bool match = iu && !strcmp(iu, jid->valuestring);
+						free(iu);
+						if (match) {
+							raw_copy = strdup(ids->text);
+							max_cnt = itp->values[11].i > 0 ? itp->values[11].i : 99;
+							break;
+						}
+					}
+					raw_id = raw_copy;
+					if (!raw_id) continue;
+					common = r03_get_common(&common_slot);
+					if (!common || common_slot < 0) { free(raw_copy); break; }
+					struct page *ic = r03_checked_page(common->values[2].i, ARRAY_PAGE, AIN_ARRAY_STRUCT, 0);
+					int found_idx = -1;
+					int32_t cur = 0;
+					if (ic) {
+						for (int j = 0; j < ic->nr_vars; j++) {
+							struct page *ce2 = r03_checked_page(ic->values[j].i, STRUCT_PAGE, s_r03_count_type, 2);
+							if (ce2 && string_index_valid(ce2->values[0].i) && !strcmp(heap_get_string(ce2->values[0].i)->text, raw_id)) {
+								found_idx = j;
+								cur = ce2->values[1].i;
+								break;
+							}
+						}
+					}
+					int32_t next = cur;
+					cJSON *jc = cJSON_GetObjectItem(ie, "count");
+					cJSON *ja = cJSON_GetObjectItem(ie, "add");
+					if (jc && cJSON_IsNumber(jc)) next = vm_dd_clamp(jc->valueint, 0, max_cnt);
+					else if (ja && cJSON_IsNumber(ja)) next = vm_dd_clamp(cur + ja->valueint, 0, max_cnt);
+					else { free(raw_copy); continue; }
+					if (next == 0 && found_idx >= 0 && s_r03_fn_erase_item >= 0) {
+						vm_dd_call_void_1s_gbk(s_r03_fn_erase_item, common_slot, raw_id);
+					} else if (next > 0 && found_idx >= 0) {
+						struct page *ce2 = r03_checked_page(ic->values[found_idx].i, STRUCT_PAGE, s_r03_count_type, 2);
+						if (ce2) ce2->values[1].i = next;
+					} else if (next > 0 && found_idx < 0 && s_r03_fn_add_item >= 0) {
+						vm_dd_call_void_1s_gbk(s_r03_fn_add_item, common_slot, raw_id);
+						common = r03_get_common(&common_slot);
+						ic = common ? r03_checked_page(common->values[2].i, ARRAY_PAGE, AIN_ARRAY_STRUCT, 0) : NULL;
+						if (ic) {
+							for (int j = 0; j < ic->nr_vars; j++) {
+								struct page *ce2 = r03_checked_page(ic->values[j].i, STRUCT_PAGE, s_r03_count_type, 2);
+								if (ce2 && string_index_valid(ce2->values[0].i) && !strcmp(heap_get_string(ce2->values[0].i)->text, raw_id)) {
+									ce2->values[1].i = next;
+									break;
+								}
+							}
+						}
+					}
+					free(raw_copy);
+				}
+			}
+		}
+	}
 	s_r03_applying = false;
 	cJSON_Delete(act);
 }
@@ -8477,6 +10731,57 @@ static void vm_r03_populate_live_state_json(cJSON *root)
 	}
 	cJSON_AddNumberToObject(root, "r03JoinedCount", joined_cnt);
 	cJSON_AddItemToObject(root, "r03Characters", j_chars);
+	struct page *items_arr = (s_r03_items_glob >= 0 && vm_globals_ready())
+		? r03_checked_page(heap[0].page->values[s_r03_items_glob].i, ARRAY_PAGE, AIN_ARRAY_STRUCT, 0) : NULL;
+	struct page *ic = r03_checked_page(common->values[2].i, ARRAY_PAGE, AIN_ARRAY_STRUCT, 0);
+	if (items_arr && items_arr->array.rank == 1) {
+		cJSON_AddStringToObject(root, "modItemKind", "item");
+		cJSON *j_mod_items = cJSON_CreateArray();
+		for (int i = 0; i < items_arr->nr_vars && i < 1024; i++) {
+			struct page *itp = r03_checked_page(items_arr->values[i].i, STRUCT_PAGE, s_r03_item_type, 12);
+			if (!itp || !string_index_valid(itp->values[0].i) || !string_index_valid(itp->values[1].i))
+				continue;
+			struct string *ids = heap_get_string(itp->values[0].i);
+			struct string *ns = heap_get_string(itp->values[1].i);
+			if (!ids || !ids->size || !ns || !ns->size)
+				continue;
+			char *id_u = mod_sjis2utf_safe(ids->text, (size_t)ids->size);
+			char *name_u = mod_sjis2utf_safe(ns->text, (size_t)ns->size);
+			if (!id_u || !id_u[0] || !name_u || !name_u[0]) { free(id_u); free(name_u); continue; }
+			char *desc_u = NULL;
+			if (string_index_valid(itp->values[2].i)) {
+				struct string *ds = heap_get_string(itp->values[2].i);
+				if (ds && ds->size > 0 && ds->text[0])
+					desc_u = mod_sjis2utf_safe(ds->text, (size_t)ds->size);
+			}
+			int32_t cnt = 0;
+			if (ic) {
+				for (int j = 0; j < ic->nr_vars; j++) {
+					struct page *ce2 = r03_checked_page(ic->values[j].i, STRUCT_PAGE, s_r03_count_type, 2);
+					if (ce2 && string_index_valid(ce2->values[0].i) && !strcmp(heap_get_string(ce2->values[0].i)->text, ids->text)) {
+						cnt = ce2->values[1].i;
+						break;
+					}
+				}
+			}
+			int32_t itype = itp->values[3].i;
+			int32_t max_cnt = itp->values[11].i > 0 ? itp->values[11].i : 99;
+			cJSON *ji = cJSON_CreateObject();
+			cJSON_AddStringToObject(ji, "id", id_u);
+			cJSON_AddStringToObject(ji, "name", name_u);
+			cJSON_AddStringToObject(ji, "desc", desc_u ? desc_u : "");
+			cJSON_AddStringToObject(ji, "category", itype == 0 ? "consumable" : (itype == 1 ? "equip" : "item"));
+			cJSON_AddNumberToObject(ji, "type", itype);
+			cJSON_AddNumberToObject(ji, "count", cnt);
+			cJSON_AddNumberToObject(ji, "maxCount", max_cnt);
+			cJSON_AddBoolToObject(ji, "stackable", max_cnt > 1);
+			cJSON_AddItemToArray(j_mod_items, ji);
+			free(id_u);
+			free(name_u);
+			free(desc_u);
+		}
+		cJSON_AddItemToObject(root, "modItems", j_mod_items);
+	}
 }
 
 /* =========================================================================
@@ -9204,6 +11509,84 @@ static void vm_execute_r01_action(const char *json_str)
 			if (s_r01_fn_set_luck >= 0) vm_call_method_1(s_r01_fn_set_luck, p_slot, luck);
 			else p->values[9].i = luck;
 		}
+		if (s_r01_chip_glob >= 0 && s_r01_chipdep_glob >= 0 && s_r01_chip_type >= 0 &&
+		    s_r01_chipinst_type >= 0 && s_r01_fn_chip_add >= 0 && s_r01_fn_chip_erase >= 0) {
+			for (int pass = 0; pass < 2; pass++) {
+				cJSON *node = cJSON_GetObjectItem(act, pass == 0 ? "modItemEdit" : "modItemEdits");
+				if (!node) continue;
+				int ecnt = pass == 0 ? (cJSON_IsObject(node) ? 1 : 0) : (cJSON_IsArray(node) ? cJSON_GetArraySize(node) : 0);
+				for (int k = 0; k < ecnt; k++) {
+					cJSON *ie = pass == 0 ? node : cJSON_GetArrayItem(node, k);
+					if (!ie || !cJSON_IsObject(ie)) continue;
+					cJSON *jid = cJSON_GetObjectItem(ie, "id");
+					if (!jid || !cJSON_IsString(jid) || !jid->valuestring || !jid->valuestring[0]) continue;
+					struct page *chips = vm_globals_ready()
+						? r03_checked_page(heap[0].page->values[s_r01_chip_glob].i, ARRAY_PAGE, AIN_ARRAY_STRUCT, 0) : NULL;
+					if (!chips) break;
+					char *raw_copy = NULL;
+					for (int i = 0; i < chips->nr_vars; i++) {
+						struct page *cp = r03_checked_page(chips->values[i].i, STRUCT_PAGE, s_r01_chip_type, 5);
+						if (!cp || !string_index_valid(cp->values[0].i)) continue;
+						struct string *ids = heap_get_string(cp->values[0].i);
+						char *iu = ids ? mod_sjis2utf_safe(ids->text, (size_t)ids->size) : NULL;
+						bool match = iu && !strcmp(iu, jid->valuestring);
+						free(iu);
+						if (match) { raw_copy = strdup(ids->text); break; }
+					}
+					if (!raw_copy) continue;
+					struct page *deps = r03_checked_page(heap[0].page->values[s_r01_chipdep_glob].i, ARRAY_PAGE, AIN_ARRAY_STRUCT, 0);
+					int d0_slot = (deps && deps->nr_vars >= 1) ? deps->values[0].i : -1;
+					struct page *d0 = r03_checked_page(d0_slot, STRUCT_PAGE, s_r01_chipdep_type, 3);
+					if (!d0) { free(raw_copy); break; }
+					struct page *a0 = r03_checked_page(d0->values[1].i, ARRAY_PAGE, AIN_ARRAY_STRUCT, 0);
+					int cur = 0;
+					if (a0) {
+						for (int j = 0; j < a0->nr_vars; j++) {
+							struct page *ci = r03_checked_page(a0->values[j].i, STRUCT_PAGE, s_r01_chipinst_type, 2);
+							if (ci && string_index_valid(ci->values[1].i) && !strcmp(heap_get_string(ci->values[1].i)->text, raw_copy))
+								cur++;
+						}
+					}
+					int target = cur;
+					cJSON *jc = cJSON_GetObjectItem(ie, "count");
+					cJSON *ja = cJSON_GetObjectItem(ie, "add");
+					if (jc && cJSON_IsNumber(jc)) target = vm_dd_clamp(jc->valueint, 0, 99);
+					else if (ja && cJSON_IsNumber(ja)) target = vm_dd_clamp(cur + ja->valueint, 0, 99);
+					else { free(raw_copy); continue; }
+					if (target > cur) {
+						int need = (a0 ? a0->nr_vars : 0) + (target - cur);
+						if (d0->values[2].i < need)
+							d0->values[2].i = need < 99 ? need : 99;
+						for (int add_i = 0; add_i < target - cur; add_i++) {
+							int32_t saved_sp = stack_ptr;
+							bool saved_dg = dg_callbegin_pending;
+							dg_callbegin_pending = false;
+							int ss = heap_alloc_string(make_string(raw_copy, strlen(raw_copy)));
+							stack_push(ss);
+							stack_push(0); /* isSave = false */
+							vm_call(s_r01_fn_chip_add, d0_slot);
+							vm_mod_discard_return(s_r01_fn_chip_add, saved_sp);
+							dg_callbegin_pending = saved_dg;
+						}
+					} else if (target < cur && a0) {
+						int to_rem = cur - target;
+						for (int j = a0->nr_vars - 1; j >= 0 && to_rem > 0; j--) {
+							deps = r03_checked_page(heap[0].page->values[s_r01_chipdep_glob].i, ARRAY_PAGE, AIN_ARRAY_STRUCT, 0);
+							d0_slot = (deps && deps->nr_vars >= 1) ? deps->values[0].i : -1;
+							d0 = r03_checked_page(d0_slot, STRUCT_PAGE, s_r01_chipdep_type, 3);
+							a0 = d0 ? r03_checked_page(d0->values[1].i, ARRAY_PAGE, AIN_ARRAY_STRUCT, 0) : NULL;
+							if (!a0 || j >= a0->nr_vars) break;
+							struct page *ci = r03_checked_page(a0->values[j].i, STRUCT_PAGE, s_r01_chipinst_type, 2);
+							if (ci && string_index_valid(ci->values[1].i) && !strcmp(heap_get_string(ci->values[1].i)->text, raw_copy)) {
+								vm_call_method_1(s_r01_fn_chip_erase, d0_slot, j);
+								to_rem--;
+							}
+						}
+					}
+					free(raw_copy);
+				}
+			}
+		}
 	}
 	s_r01_applying = false;
 	cJSON_Delete(act);
@@ -9250,6 +11633,56 @@ static void vm_r01_populate_live_state_json(cJSON *root)
 	cJSON_AddNumberToObject(root, "handChipCap", hand_cap);
 	cJSON_AddNumberToObject(root, "storageChips", store_cnt);
 	cJSON_AddNumberToObject(root, "storageChipCap", store_cap);
+	struct page *chips = (s_r01_chip_glob >= 0 && s_r01_chip_type >= 0 && vm_globals_ready())
+		? r03_checked_page(heap[0].page->values[s_r01_chip_glob].i, ARRAY_PAGE, AIN_ARRAY_STRUCT, 0) : NULL;
+	struct page *d0_mod = (deps && deps->nr_vars >= 1)
+		? r03_checked_page(deps->values[0].i, STRUCT_PAGE, s_r01_chipdep_type, 3) : NULL;
+	struct page *a0 = d0_mod ? r03_checked_page(d0_mod->values[1].i, ARRAY_PAGE, AIN_ARRAY_STRUCT, 0) : NULL;
+	if (chips && chips->array.rank == 1) {
+		cJSON_AddStringToObject(root, "modItemKind", "item");
+		cJSON *j_mod_items = cJSON_CreateArray();
+		for (int i = 0; i < chips->nr_vars && i < 1024; i++) {
+			struct page *cp = r03_checked_page(chips->values[i].i, STRUCT_PAGE, s_r01_chip_type, 5);
+			if (!cp || !string_index_valid(cp->values[0].i) || !string_index_valid(cp->values[1].i))
+				continue;
+			struct string *ids = heap_get_string(cp->values[0].i);
+			struct string *ns = heap_get_string(cp->values[1].i);
+			if (!ids || !ids->size || !ns || !ns->size)
+				continue;
+			char *id_u = mod_sjis2utf_safe(ids->text, (size_t)ids->size);
+			char *name_u = mod_sjis2utf_safe(ns->text, (size_t)ns->size);
+			if (!id_u || !id_u[0] || !name_u || !name_u[0]) { free(id_u); free(name_u); continue; }
+			char *desc_u = NULL;
+			if (string_index_valid(cp->values[3].i)) {
+				struct string *ds = heap_get_string(cp->values[3].i);
+				if (ds && ds->size > 0 && ds->text[0])
+					desc_u = mod_sjis2utf_safe(ds->text, (size_t)ds->size);
+			}
+			int cnt = 0;
+			if (a0 && s_r01_chipinst_type >= 0) {
+				for (int j = 0; j < a0->nr_vars; j++) {
+					struct page *ci = r03_checked_page(a0->values[j].i, STRUCT_PAGE, s_r01_chipinst_type, 2);
+					if (ci && string_index_valid(ci->values[1].i) && !strcmp(heap_get_string(ci->values[1].i)->text, ids->text))
+						cnt++;
+				}
+			}
+			int utype = cp->values[4].i;
+			cJSON *ji = cJSON_CreateObject();
+			cJSON_AddStringToObject(ji, "id", id_u);
+			cJSON_AddStringToObject(ji, "name", name_u);
+			cJSON_AddStringToObject(ji, "desc", desc_u ? desc_u : "");
+			cJSON_AddStringToObject(ji, "category", utype == 0 ? "consumable" : (utype == 1 ? "equip" : "item"));
+			cJSON_AddNumberToObject(ji, "type", utype);
+			cJSON_AddNumberToObject(ji, "count", cnt);
+			cJSON_AddNumberToObject(ji, "maxCount", 99);
+			cJSON_AddBoolToObject(ji, "stackable", true);
+			cJSON_AddItemToArray(j_mod_items, ji);
+			free(id_u);
+			free(name_u);
+			free(desc_u);
+		}
+		cJSON_AddItemToObject(root, "modItems", j_mod_items);
+	}
 }
 
 /* =========================================================================
@@ -9834,33 +12267,120 @@ static char *vm_build_live_state_json(int lock_mask)
 	cJSON_AddItemToObject(root, "countryEnemyArmy", c_earmy);
 	cJSON_AddItemToObject(root, "subArmy", c_sub);
 
+	vm_r10_populate_card_items(root);
+
 	char *out = cJSON_PrintUnformatted(root);
 	cJSON_Delete(root);
 	return out;
+}
+
+static _Noreturn void modifier_perform_clean_quit(void)
+{
+	atomic_store(&g_quit_requested, false);
+	input_clear_force_quit_request();
+	SDL_FlushEvent(SDL_QUIT);
+	input_set_touch_ctrl_skip(false);
+	s_in_modifier_frame = false;
+	mixer_flush_state(true);
+	savedata_flush_on_background();
+	vm_exit(0);
+}
+
+static bool modifier_is_quit_action(const char *pending)
+{
+	if (!pending || !pending[0])
+		return false;
+	if (strcmp(pending, "quit_game") == 0 || strcmp(pending, "sys4_quit_game") == 0)
+		return true;
+	if (pending[0] != '{')
+		return false;
+	cJSON *root = cJSON_Parse(pending);
+	if (!root)
+		return false;
+	bool is_quit = false;
+	const cJSON *j_quit = cJSON_GetObjectItemCaseSensitive(root, "quitGame");
+	if (j_quit && cJSON_IsTrue(j_quit))
+		is_quit = true;
+	const cJSON *j_act = cJSON_GetObjectItemCaseSensitive(root, "action");
+	if (!is_quit && j_act && cJSON_IsString(j_act) && j_act->valuestring &&
+	    (strcmp(j_act->valuestring, "quit_game") == 0 || strcmp(j_act->valuestring, "sys4_quit_game") == 0))
+		is_quit = true;
+	cJSON_Delete(root);
+	return is_quit;
+}
+
+static void modifier_take_frame_snapshot(bool consume_pending_sm, int *out_pending_sm,
+		char **out_actions, int *out_nr_actions)
+{
+	int pending_sm = -1;
+	int nr_actions = 0;
+	const char *ex_gid = (!game_rance10 && ex_is_active_extra_game()) ? ex_current_game_id() : "";
+
+	pthread_mutex_lock(&g_mod_mutex);
+	if (!s_vm_ready_published) {
+		g_vm_ready_cached = true;
+#ifndef __EMSCRIPTEN__
+		g_vm_thread = pthread_self();
+		g_vm_thread_valid = true;
+#endif
+		s_vm_ready_published = true;
+	}
+	s_mod_snap.initial_cfg_checked = g_initial_cfg_checked;
+	s_mod_snap.font_pct = g_font_scale_pct;
+	s_mod_snap.sb_pct = g_scrollbar_scale_pct;
+	s_mod_snap.r10_lock_mask = g_live_lock_mask;
+	s_mod_snap.dd_lock_mask = g_dohna_lock_mask;
+	s_mod_snap.ev_lock_mask = g_evenicle_lock_mask;
+	s_mod_snap.sr_lock_mask = g_sr_lock_mask;
+	s_mod_snap.r01_lock_mask = g_r01_lock_mask;
+	s_mod_snap.r02_lock_mask = g_r02_lock_mask;
+	s_mod_snap.r03_lock_mask = g_r03_lock_mask;
+	s_mod_snap.r08_lock_mask = g_r08_lock_mask;
+	s_mod_snap.r09_lock_mask = g_r09_lock_mask;
+	s_mod_snap.ex_lock_mask = (ex_gid && ex_gid[0]) ? ex_get_lock_mask_locked(ex_gid) : 0;
+	s_mod_snap.req_seq = g_live_state_req_seq;
+	s_mod_snap.built_seq = g_live_state_built_seq;
+	if (consume_pending_sm) {
+		pending_sm = g_pending_lock_streamer_mode;
+		g_pending_lock_streamer_mode = -1;
+		s_mod_snap.has_pending_sm = false;
+	} else {
+		s_mod_snap.has_pending_sm = (g_pending_lock_streamer_mode >= 0);
+	}
+	if (out_actions && out_nr_actions) {
+		while (nr_actions < MOD_PENDING_ACTION_CAP) {
+			char *act = modifier_dequeue_action_locked();
+			if (!act)
+				break;
+			out_actions[nr_actions++] = act;
+		}
+	}
+	pthread_mutex_unlock(&g_mod_mutex);
+
+	if (out_pending_sm)
+		*out_pending_sm = pending_sm;
+	if (out_nr_actions)
+		*out_nr_actions = nr_actions;
 }
 
 void modifier_on_frame(void)
 {
 	if (!vm_is_ready() || s_in_modifier_frame)
 		return;
+	if (modifier_api_is_quit_requested())
+		modifier_perform_clean_quit();
 	s_in_modifier_frame = true;
 
-	pthread_mutex_lock(&g_mod_mutex);
-	g_vm_ready_cached = true;
-	pthread_mutex_unlock(&g_mod_mutex);
-
-	static uint32_t s_frame_tick = 0;
 	s_frame_tick++;
 
-	maybe_load_initial_modifier_config();
-
 #ifndef __ANDROID__
-	static bool s_env_checked = false;
-	static const char *s_action_file = NULL;
-	static const char *s_state_file = NULL;
 	if (!s_env_checked) {
-		s_action_file = getenv("XSYS4_MOD_ACTION_FILE");
-		s_state_file  = getenv("XSYS4_MOD_STATE_FILE");
+		const char *af = getenv("XSYS4_MOD_ACTION_FILE");
+		const char *sf = getenv("XSYS4_MOD_STATE_FILE");
+		free(s_action_file);
+		free(s_state_file);
+		s_action_file = (af && af[0]) ? strdup(af) : NULL;
+		s_state_file = (sf && sf[0]) ? strdup(sf) : NULL;
 		s_env_checked = true;
 	}
 	if (s_action_file && s_action_file[0] && (s_frame_tick % 10 == 1)) {
@@ -9885,17 +12405,53 @@ void modifier_on_frame(void)
 	}
 #endif
 
+	if (game_rance10) {
+		vm_inspect_mod_streamer_ain();
+		if (!s_game_config_ready) {
+			if (vm_callstack_any_flag(FNO_FLAG_GAMEPLAY_SCENE) || s_frame_tick >= 60) {
+				modifier_mark_config_ready();
+			}
+		}
+	}
+
+	uint64_t cur_ver = atomic_load_explicit(&g_mod_state_ver, memory_order_acquire);
+	uint32_t cur_cfg_ver = atomic_load_explicit(&g_cfg_path_ver, memory_order_acquire);
+	bool actions_pending = __atomic_load_n(&g_pending_action_count, __ATOMIC_ACQUIRE) > 0;
+	bool cfg_needs_check = !s_mod_snap.initial_cfg_checked || (cur_cfg_ver != s_seen_cfg_path_ver);
+	bool need_sync = (cur_ver != s_mod_seen_ver) ||
+		cfg_needs_check ||
+		!s_vm_ready_published ||
+		actions_pending ||
+		(game_rance10 && s_game_config_ready && s_mod_snap.has_pending_sm) ||
+		(s_mod_snap.req_seq != s_mod_snap.built_seq);
+
+	int pending_lock_sm = -1;
+	char *pending_actions[MOD_PENDING_ACTION_CAP];
+	int nr_pending_actions = 0;
+
+	if (need_sync) {
+		if (cfg_needs_check) {
+			maybe_load_initial_modifier_config();
+			s_seen_cfg_path_ver = cur_cfg_ver;
+			cur_ver = atomic_load_explicit(&g_mod_state_ver, memory_order_acquire);
+		}
+		modifier_take_frame_snapshot(game_rance10 && s_game_config_ready,
+				&pending_lock_sm, pending_actions, &nr_pending_actions);
+		s_mod_seen_ver = cur_ver;
+	}
+
 	if (!game_rance10) {
 		bool action_applied = false;
 		bool refresh_r02_hud = false;
 		int refresh_r08_hud = 0;
 		int refresh_r09_hud = 0;
-		for (;;) {
-			pthread_mutex_lock(&g_mod_mutex);
-			char *pending = modifier_dequeue_action_locked();
-			pthread_mutex_unlock(&g_mod_mutex);
-			if (!pending)
-				break;
+		for (int ai = 0; ai < nr_pending_actions; ai++) {
+			char *pending = pending_actions[ai];
+			if (modifier_is_quit_action(pending)) {
+				for (int aj = ai; aj < nr_pending_actions; aj++)
+					free(pending_actions[aj]);
+				modifier_perform_clean_quit();
+			}
 			if (game_dohnadohna) {
 				vm_execute_dohna_action(pending);
 				action_applied = true;
@@ -9927,35 +12483,39 @@ void modifier_on_frame(void)
 			}
 			free(pending);
 		}
+		if (action_applied) {
+			uint64_t post_ver = atomic_load_explicit(&g_mod_state_ver, memory_order_acquire);
+			modifier_take_frame_snapshot(false, NULL, NULL, NULL);
+			s_mod_seen_ver = post_ver;
+		}
 
-		int desired_font_pct = 100;
-		int desired_sb_pct = 100;
-		int dd_lock_mask = 0;
-		int ev_lock_mask = 0;
-		int sr_lock_mask = 0;
-		int r01_lock_mask = 0;
-		int r02_lock_mask = 0;
-		int r03_lock_mask = 0;
-		int r08_lock_mask = 0;
-		int r09_lock_mask = 0;
-		pthread_mutex_lock(&g_mod_mutex);
-		desired_font_pct = g_font_scale_pct;
-		desired_sb_pct = g_scrollbar_scale_pct;
-		dd_lock_mask = g_dohna_lock_mask;
-		ev_lock_mask = g_evenicle_lock_mask;
-		sr_lock_mask = g_sr_lock_mask;
-		r01_lock_mask = g_r01_lock_mask;
-		r02_lock_mask = g_r02_lock_mask;
-		r03_lock_mask = g_r03_lock_mask;
-		r08_lock_mask = g_r08_lock_mask;
-		r09_lock_mask = g_r09_lock_mask;
-		pthread_mutex_unlock(&g_mod_mutex);
+		int desired_font_pct = s_mod_snap.font_pct;
+		int desired_sb_pct = s_mod_snap.sb_pct;
+		int dd_lock_mask = s_mod_snap.dd_lock_mask;
+		int ev_lock_mask = s_mod_snap.ev_lock_mask;
+		int sr_lock_mask = s_mod_snap.sr_lock_mask;
+		int r01_lock_mask = s_mod_snap.r01_lock_mask;
+		int r02_lock_mask = s_mod_snap.r02_lock_mask;
+		int r03_lock_mask = s_mod_snap.r03_lock_mask;
+		int r08_lock_mask = s_mod_snap.r08_lock_mask;
+		int r09_lock_mask = s_mod_snap.r09_lock_mask;
 
 		bool ui_changed = action_applied;
-		if (s_applied_font_scale_pct != desired_font_pct) {
+		int desired_letter_sp = gfx_get_letter_spacing_pct();
+		int desired_line_sp = gfx_get_line_spacing_pct();
+		int desired_overflow_guard = gfx_overflow_guard_enabled();
+		if (s_applied_font_scale_pct != desired_font_pct ||
+				s_applied_letter_spacing_pct != desired_letter_sp ||
+				s_applied_line_spacing_pct != desired_line_sp ||
+				s_applied_overflow_guard != desired_overflow_guard) {
 			s_applied_font_scale_pct = desired_font_pct;
+			s_applied_letter_spacing_pct = desired_letter_sp;
+			s_applied_line_spacing_pct = desired_line_sp;
+			s_applied_overflow_guard = desired_overflow_guard;
 			parts_set_modifier_font_scale(desired_font_pct);
+			gfx_set_modifier_font_scale(desired_font_pct);
 			parts_refresh_live_font_scale();
+			gfx_refresh_live_font_scale();
 			ui_changed = true;
 		}
 		if (s_applied_scrollbar_scale_pct != desired_sb_pct) {
@@ -9982,7 +12542,7 @@ void modifier_on_frame(void)
 		} else if (game_rance9 && r09_lock_mask != 0) {
 			refresh_r09_hud |= vm_enforce_r09_locks(r09_lock_mask);
 		} else if (ex_is_active_extra_game()) {
-			vm_ex_enforce_locks();
+			vm_ex_enforce_locks(s_mod_snap.ex_lock_mask);
 		}
 		if (game_sengokurance && (action_applied || (sr_lock_mask & (LOCK_SR_INF_GOLD | LOCK_SR_MAX_SAT))))
 			sr_refresh_hud(action_applied);
@@ -10008,11 +12568,9 @@ void modifier_on_frame(void)
 			s_r09_applying = false;
 		}
 
-		pthread_mutex_lock(&g_mod_mutex);
-		int lock_mask = g_live_lock_mask;
-		uint32_t req_seq = g_live_state_req_seq;
-		bool need_snap = (req_seq != g_live_state_built_seq) || ui_changed;
-		pthread_mutex_unlock(&g_mod_mutex);
+		int lock_mask = s_mod_snap.r10_lock_mask;
+		uint32_t req_seq = s_mod_snap.req_seq;
+		bool need_snap = (req_seq != s_mod_snap.built_seq) || ui_changed;
 
 #ifndef __ANDROID__
 		if (s_state_file && s_state_file[0] && (ui_changed || (s_frame_tick % 15 == 1))) {
@@ -10038,6 +12596,7 @@ void modifier_on_frame(void)
 			free(g_cached_live_state_json);
 			g_cached_live_state_json = snap;
 			g_live_state_built_seq = req_seq;
+			s_mod_snap.built_seq = req_seq;
 			pthread_cond_broadcast(&g_mod_cond);
 			pthread_mutex_unlock(&g_mod_mutex);
 		}
@@ -10046,23 +12605,8 @@ void modifier_on_frame(void)
 		return;
 	}
 
-	vm_inspect_mod_streamer_ain();
-	if (!s_game_config_ready) {
-		if (vm_callstack_any_flag(FNO_FLAG_GAMEPLAY_SCENE) || s_frame_tick >= 60) {
-			modifier_mark_config_ready();
-		}
-	}
-
 	vm_restore_temp_rcs_overrides(false);
 	vm_ensure_card_org_fallback_proc();
-
-	pthread_mutex_lock(&g_mod_mutex);
-	int pending_lock_sm = -1;
-	if (s_game_config_ready) {
-		pending_lock_sm = g_pending_lock_streamer_mode;
-		g_pending_lock_streamer_mode = -1;
-	}
-	pthread_mutex_unlock(&g_mod_mutex);
 
 	bool did_streamer_sync = false;
 
@@ -10070,36 +12614,46 @@ void modifier_on_frame(void)
 		vm_clear_card_cache();
 	}
 	if (pending_lock_sm == 0 || pending_lock_sm == 1) {
-		int cur_mask;
-		pthread_mutex_lock(&g_mod_mutex);
-		cur_mask = g_live_lock_mask;
-		pthread_mutex_unlock(&g_mod_mutex);
+		int cur_mask = s_mod_snap.r10_lock_mask;
 		vm_set_streamer_mode(pending_lock_sm, true, true);
 		persist_modifier_config_from_native(cur_mask);
 		did_streamer_sync = true;
 	}
-	for (;;) {
-		pthread_mutex_lock(&g_mod_mutex);
-		char *pending = modifier_dequeue_action_locked();
-		pthread_mutex_unlock(&g_mod_mutex);
-		if (!pending)
-			break;
+	for (int ai = 0; ai < nr_pending_actions; ai++) {
+		char *pending = pending_actions[ai];
+		if (modifier_is_quit_action(pending)) {
+			for (int aj = ai; aj < nr_pending_actions; aj++)
+				free(pending_actions[aj]);
+			modifier_perform_clean_quit();
+		}
 		vm_execute_pending_action(pending);
 		free(pending);
 		did_streamer_sync = true;
 	}
+	if (nr_pending_actions > 0) {
+		uint64_t post_ver = atomic_load_explicit(&g_mod_state_ver, memory_order_acquire);
+		modifier_take_frame_snapshot(false, NULL, NULL, NULL);
+		s_mod_seen_ver = post_ver;
+	}
 
-	int desired_font_pct = 100;
-	int desired_sb_pct = 100;
-	pthread_mutex_lock(&g_mod_mutex);
-	desired_font_pct = g_font_scale_pct;
-	desired_sb_pct = g_scrollbar_scale_pct;
-	pthread_mutex_unlock(&g_mod_mutex);
+	int desired_font_pct = s_mod_snap.font_pct;
+	int desired_sb_pct = s_mod_snap.sb_pct;
 
-	if (s_applied_font_scale_pct != desired_font_pct) {
+	int desired_letter_sp = gfx_get_letter_spacing_pct();
+	int desired_line_sp = gfx_get_line_spacing_pct();
+	int desired_overflow_guard = gfx_overflow_guard_enabled();
+	if (s_applied_font_scale_pct != desired_font_pct ||
+			s_applied_letter_spacing_pct != desired_letter_sp ||
+			s_applied_line_spacing_pct != desired_line_sp ||
+			s_applied_overflow_guard != desired_overflow_guard) {
 		s_applied_font_scale_pct = desired_font_pct;
+		s_applied_letter_spacing_pct = desired_letter_sp;
+		s_applied_line_spacing_pct = desired_line_sp;
+		s_applied_overflow_guard = desired_overflow_guard;
 		parts_set_modifier_font_scale(desired_font_pct);
+		gfx_set_modifier_font_scale(desired_font_pct);
 		parts_refresh_live_font_scale();
+		gfx_refresh_live_font_scale();
 		vm_clear_card_cache();
 		s_pending_live_ui_refresh = true;
 		did_streamer_sync = true;
@@ -10134,6 +12688,7 @@ void modifier_on_frame(void)
 		g_live_lock_mask |= LOCK_DISABLE_STREAMER_MODE;
 		cur_mask = g_live_lock_mask;
 		pthread_mutex_unlock(&g_mod_mutex);
+		s_mod_snap.r10_lock_mask = cur_mask;
 		vm_set_streamer_mode(0, true, true);
 		persist_modifier_config_from_native(cur_mask);
 		did_streamer_sync = true;
@@ -10151,10 +12706,7 @@ void modifier_on_frame(void)
 	    !in_rcs) {
 		int cur_sm = vm_get_live_streamer_mode(false);
 		if (cur_sm == 0 || cur_sm == 1) {
-			int cur_mask;
-			pthread_mutex_lock(&g_mod_mutex);
-			cur_mask = g_live_lock_mask;
-			pthread_mutex_unlock(&g_mod_mutex);
+			int cur_mask = s_mod_snap.r10_lock_mask;
 
 			if (cur_sm == 0) {
 				if (s_last_observed_summary_mode != 0 ||
@@ -10164,6 +12716,7 @@ void modifier_on_frame(void)
 					g_live_lock_mask |= LOCK_DISABLE_STREAMER_MODE;
 					new_mask = g_live_lock_mask;
 					pthread_mutex_unlock(&g_mod_mutex);
+					s_mod_snap.r10_lock_mask = new_mask;
 					vm_set_streamer_mode(0, true, true);
 					persist_modifier_config_from_native(new_mask);
 					did_streamer_sync = true;
@@ -10182,6 +12735,7 @@ void modifier_on_frame(void)
 						g_live_lock_mask &= ~LOCK_DISABLE_STREAMER_MODE;
 						new_mask = g_live_lock_mask;
 						pthread_mutex_unlock(&g_mod_mutex);
+						s_mod_snap.r10_lock_mask = new_mask;
 						vm_set_streamer_mode(1, true, true);
 						persist_modifier_config_from_native(new_mask);
 						did_streamer_sync = true;
@@ -10197,11 +12751,9 @@ void modifier_on_frame(void)
 		vm_refresh_live_streamer_ui();
 	}
 
-	pthread_mutex_lock(&g_mod_mutex);
-	int lock_mask = g_live_lock_mask;
-	uint32_t req_seq = g_live_state_req_seq;
-	bool need_snap = (req_seq != g_live_state_built_seq) || did_streamer_sync;
-	pthread_mutex_unlock(&g_mod_mutex);
+	int lock_mask = s_mod_snap.r10_lock_mask;
+	uint32_t req_seq = s_mod_snap.req_seq;
+	bool need_snap = (req_seq != s_mod_snap.built_seq) || did_streamer_sync;
 
 	if (lock_mask & ~LOCK_DISABLE_STREAMER_MODE) {
 		vm_enforce_locks(lock_mask);
@@ -10233,6 +12785,7 @@ void modifier_on_frame(void)
 		free(g_cached_live_state_json);
 		g_cached_live_state_json = snap;
 		g_live_state_built_seq = req_seq;
+		s_mod_snap.built_seq = req_seq;
 		pthread_cond_broadcast(&g_mod_cond);
 		pthread_mutex_unlock(&g_mod_mutex);
 	}
@@ -10241,7 +12794,7 @@ void modifier_on_frame(void)
 }
 
 /* Native runtime UI entry points. */
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_RUNTIME_MENU)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
 
 static void set_game_lock_mask(bool *init_flag, int *target, int mask)
 {
@@ -10251,6 +12804,7 @@ static void set_game_lock_mask(bool *init_flag, int *target, int mask)
 	*target = mask;
 	save_r10_mask = g_live_lock_mask;
 	pthread_mutex_unlock(&g_mod_mutex);
+	modifier_bump_state_ver();
 	persist_modifier_config_from_native(save_r10_mask);
 }
 
@@ -10264,7 +12818,7 @@ static int get_game_lock_mask(const int *target)
 #endif
 #endif
 
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(MODIFIER_OFFLINE_ONLY)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(ALICEHUB_WINDOWS) || defined(MODIFIER_OFFLINE_ONLY) || defined(ALICEHUB_OHOS) || defined(__EMSCRIPTEN__)
 char *modifier_api_read_local_save_summary(const char *path)
 {
 	if (!path)
@@ -10292,7 +12846,94 @@ bool modifier_api_write_global_save_mod(const char *global_path, const char *col
 }
 #endif
 
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || ((defined(__SWITCH__) || defined(ALICEHUB_RUNTIME_MENU)) && !defined(MODIFIER_OFFLINE_ONLY))
+#if defined(ALICEHUB_WINDOWS) || defined(ALICEHUB_DESKTOP_POSIX)
+static bool rsm_comment_encoding(const char *encoding)
+{
+	return !strcmp(encoding, "sjis") || !strcmp(encoding, "gbk") || !strcmp(encoding, "utf8");
+}
+
+char *modifier_api_read_rsm_comments(const char *path, const char *encoding)
+{
+	if (!rsm_comment_encoding(encoding))
+		return NULL;
+	enum savefile_error error;
+	struct rsave *save = rsave_read(path, RSAVE_READ_ALL, &error);
+	if (!save)
+		return NULL;
+	cJSON *root = cJSON_CreateObject();
+	cJSON_AddNumberToObject(root, "version", save->version);
+	cJSON *comments = cJSON_AddArrayToObject(root, "comments");
+	for (int i = 0; i < save->nr_comments; i++) {
+		const char *s = save->comments[i];
+		char *utf = !strcmp(encoding, "utf8") ? sanitize_utf8_alloc(s, strlen(s))
+			: mod_cjk2utf_enc_safe(s, strlen(s), !strcmp(encoding, "gbk"));
+		cJSON_AddItemToArray(comments, cJSON_CreateString(utf));
+		free(utf);
+	}
+	char *json = cJSON_PrintUnformatted(root);
+	cJSON_Delete(root);
+	rsave_free(save);
+	return json;
+}
+
+bool modifier_api_write_rsm_comments(const char *path, const char *encoding, const char *mod_json)
+{
+	if (!rsm_comment_encoding(encoding))
+		return false;
+	enum savefile_error error;
+	struct savefile *container = savefile_read(path, &error);
+	if (!container)
+		return false;
+	struct rsave *save = xcalloc(1, sizeof(struct rsave));
+	cJSON *root = cJSON_Parse(mod_json);
+	cJSON *changes = cJSON_GetObjectItemCaseSensitive(root, "comments");
+	bool ok = false;
+	if (!cJSON_IsArray(changes) || rsave_parse(container->buf, container->len, RSAVE_READ_ALL, save) != SAVEFILE_SUCCESS
+	    || save->version < 7 || cJSON_GetArraySize(changes) != save->nr_comments)
+		goto done;
+
+	int index = 0;
+	cJSON *value;
+	cJSON_ArrayForEach(value, changes) {
+		if (cJSON_IsNull(value)) {
+			index++;
+			continue;
+		}
+		if (!cJSON_IsString(value))
+			goto done;
+		bool gbk = !strcmp(encoding, "gbk");
+		bool utf8 = !strcmp(encoding, "utf8");
+		char *encoded = utf8 ? strdup(value->valuestring) : utf2cjk(value->valuestring, 0, gbk);
+		if (!encoded)
+			goto done;
+		char *roundtrip = utf8 ? sanitize_utf8_alloc(encoded, strlen(encoded)) : cjk2utf(encoded, 0, gbk);
+		bool matches = roundtrip && !strcmp(roundtrip, value->valuestring);
+		free(roundtrip);
+		if (!matches) {
+			free(encoded);
+			goto done;
+		}
+		free(save->comments[index]);
+		save->comments[index++] = encoded;
+	}
+
+	char *tmp = NULL;
+	FILE *out = atomic_save_open(path, "wb", &tmp);
+	if (out) {
+		if (rsave_write(save, out, container->encrypted, container->compression_level) == SAVEFILE_SUCCESS)
+			ok = atomic_save_commit(out, path, tmp, false);
+		else
+			atomic_save_abort(out, tmp);
+	}
+done:
+	cJSON_Delete(root);
+	rsave_free(save);
+	savefile_free(container);
+	return ok;
+}
+#endif
+
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || ((defined(__SWITCH__) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)) && !defined(MODIFIER_OFFLINE_ONLY)) || defined(ALICEHUB_OHOS)
 const char *modifier_api_current_game(void)
 {
 	pthread_mutex_lock(&g_mod_mutex);
@@ -10317,16 +12958,39 @@ const char *modifier_api_current_game(void)
 char *modifier_api_get_live_state_json(void)
 {
 	pthread_mutex_lock(&g_mod_mutex);
-	if (g_vm_ready_cached) {
+#ifdef __EMSCRIPTEN__
+	bool on_vm_thread = true;
+#else
+	bool on_vm_thread = g_vm_thread_valid && pthread_equal(pthread_self(), g_vm_thread);
+#endif
+	if (g_vm_ready_cached && on_vm_thread && !s_in_modifier_frame) {
+		int lock_mask = g_live_lock_mask;
 		uint32_t target_seq = ++g_live_state_req_seq;
+		s_in_modifier_frame = true;
+		pthread_mutex_unlock(&g_mod_mutex);
+		char *snap = vm_is_ready() ? vm_build_live_state_json(lock_mask) : NULL;
+		pthread_mutex_lock(&g_mod_mutex);
+		s_in_modifier_frame = false;
+		if (snap) {
+			free(g_cached_live_state_json);
+			g_cached_live_state_json = snap;
+			g_live_state_built_seq = target_seq;
+			pthread_cond_broadcast(&g_mod_cond);
+			char *ret = strdup(g_cached_live_state_json);
+			pthread_mutex_unlock(&g_mod_mutex);
+			return ret;
+		}
+	} else if (g_vm_ready_cached && !on_vm_thread) {
+		uint32_t target_seq = ++g_live_state_req_seq;
+		modifier_bump_state_ver();
 		struct timespec ts;
 		if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
-			ts.tv_nsec += 25000000L; /* 25ms max wait (~1.5 frames at 60fps) */
+			ts.tv_nsec += 60000000L; /* 60ms max wait (covers 30fps frames & 30ms idle tick) */
 			if (ts.tv_nsec >= 1000000000L) {
 				ts.tv_sec += 1;
 				ts.tv_nsec -= 1000000000L;
 			}
-			while (g_live_state_built_seq != target_seq) {
+			while (g_vm_ready_cached && (int32_t)(g_live_state_built_seq - target_seq) < 0) {
 				if (pthread_cond_timedwait(&g_mod_cond, &g_mod_mutex, &ts) == ETIMEDOUT)
 					break;
 			}
@@ -10346,12 +13010,62 @@ void modifier_api_set_config_path(const char *path)
 	g_modifier_config_path = strdup(path);
 	g_initial_cfg_checked = false;
 	pthread_mutex_unlock(&g_mod_mutex);
+	atomic_fetch_add_explicit(&g_cfg_path_ver, 1, memory_order_release);
+	modifier_bump_state_ver();
 }
+
+// iOS links every engine object with -all_load. Weak stubs hide the exported implementations.
+#if (defined(__ELF__) || defined(__APPLE__)) && (defined(__GNUC__) || defined(__clang__)) && !defined(ALICEHUB_IOS) && !defined(__EMSCRIPTEN__)
+__attribute__((weak)) void alicehub_xsystem4_set_ai_enabled(bool enabled, bool prefetch) { (void)enabled; (void)prefetch; }
+__attribute__((weak)) void alicehub_xsystem4_set_text_capture_enabled(bool enabled) { (void)enabled; }
+#elif !defined(_WIN32) || defined(ALICEHUB_WINDOWS)
+extern void alicehub_xsystem4_set_ai_enabled(bool enabled, bool prefetch);
+extern void alicehub_xsystem4_set_text_capture_enabled(bool enabled);
+#endif
 
 void modifier_api_apply_live_action(const char *action_json)
 {
 	if (!action_json)
 		return;
+	if (strstr(action_json, "\"fontAdjustments\"") || strstr(action_json, "\"aiTranslate\"")) {
+		cJSON *act = cJSON_Parse(action_json);
+		if (act && cJSON_IsObject(act)) {
+			const cJSON *fa = cJSON_GetObjectItemCaseSensitive(act, "fontAdjustments");
+			if (cJSON_IsObject(fa)) {
+				const cJSON *fs = cJSON_GetObjectItemCaseSensitive(fa, "fontScalePct");
+				const cJSON *ls = cJSON_GetObjectItemCaseSensitive(fa, "letterSpacingPct");
+				const cJSON *ln = cJSON_GetObjectItemCaseSensitive(fa, "lineSpacingPct");
+				const cJSON *og = cJSON_GetObjectItemCaseSensitive(fa, "overflowGuard");
+				if (cJSON_IsNumber(fs))
+					modifier_api_set_ui_scale(fs->valueint, modifier_api_get_scrollbar_scale());
+				if (cJSON_IsNumber(ls))
+					modifier_api_set_letter_spacing(ls->valueint);
+				if (cJSON_IsNumber(ln))
+					modifier_api_set_line_spacing(ln->valueint);
+				if (cJSON_IsBool(og))
+					modifier_api_set_overflow_guard(cJSON_IsTrue(og));
+			}
+			const cJSON *ai = cJSON_GetObjectItemCaseSensitive(act, "aiTranslate");
+			if (cJSON_IsObject(ai)) {
+#if !defined(_WIN32) || defined(ALICEHUB_WINDOWS)
+				const cJSON *en = cJSON_GetObjectItemCaseSensitive(ai, "enabled");
+				const cJSON *pf = cJSON_GetObjectItemCaseSensitive(ai, "prefetch");
+				const cJSON *tc = cJSON_GetObjectItemCaseSensitive(ai, "textCapture");
+				if (cJSON_IsBool(en))
+					alicehub_xsystem4_set_ai_enabled(cJSON_IsTrue(en), cJSON_IsBool(pf) ? cJSON_IsTrue(pf) : false);
+				if (cJSON_IsBool(tc))
+					alicehub_xsystem4_set_text_capture_enabled(cJSON_IsTrue(tc));
+#endif
+			}
+			int handled = (fa != NULL ? 1 : 0) + (ai != NULL ? 1 : 0);
+			int total = cJSON_GetArraySize(act);
+			cJSON_Delete(act);
+			if (handled > 0 && handled == total)
+				return;
+		} else {
+			cJSON_Delete(act);
+		}
+	}
 	char *copy = strdup(action_json);
 	if (!copy)
 		return;
@@ -10376,6 +13090,7 @@ static void set_rance10_lock_mask(int mask)
 		g_pending_lock_streamer_mode = next_dis ? 0 : 1;
 	}
 	pthread_mutex_unlock(&g_mod_mutex);
+	modifier_bump_state_ver();
 }
 
 void modifier_api_set_lock_mask(enum modifier_lock_game game, int mask)
@@ -10441,8 +13156,10 @@ void modifier_api_set_game_lock_mask(const char *game_id, int mask)
 	}
 	save_r10_mask = g_live_lock_mask;
 	pthread_mutex_unlock(&g_mod_mutex);
-	if (updated)
+	if (updated) {
+		modifier_bump_state_ver();
 		persist_modifier_config_from_native(save_r10_mask);
+	}
 }
 
 int modifier_api_get_game_lock_mask(const char *game_id)
@@ -10467,7 +13184,7 @@ int modifier_api_get_game_lock_mask(const char *game_id)
 	return mask;
 }
 
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 int modifier_api_read_streamer_mode(const char *config_path)
 {
 	return config_path ? read_game_config_streamer_mode(config_path) : -1;
@@ -10489,13 +13206,43 @@ bool modifier_api_get_ctrl_skip(void)
 	return input_get_touch_ctrl_skip();
 }
 
+bool modifier_api_is_movie_playing(void)
+{
+	return input_is_movie_playing();
+}
+
+uint32_t modifier_api_movie_playback_seq(void)
+{
+	return input_get_movie_playback_seq();
+}
+
+bool modifier_api_request_movie_skip(void)
+{
+	return input_request_movie_skip();
+}
+
 void modifier_api_restart_game(void)
 {
+	atomic_store(&g_quit_requested, false);
+	input_clear_force_quit_request();
 	input_set_touch_ctrl_skip(false);
 	pthread_mutex_lock(&g_mod_mutex);
 	modifier_clear_actions_locked();
 	pthread_mutex_unlock(&g_mod_mutex);
+	modifier_bump_state_ver();
 	vm_request_reset();
+}
+
+void modifier_api_quit_game(void)
+{
+	vm_cancel_reset();
+	atomic_store(&g_quit_requested, true);
+	input_set_touch_ctrl_skip(false);
+	pthread_mutex_lock(&g_mod_mutex);
+	modifier_clear_actions_locked();
+	pthread_mutex_unlock(&g_mod_mutex);
+	modifier_bump_state_ver();
+	input_request_force_quit();
 }
 
 void modifier_api_set_ui_scale_game_key(const char *game_key)
@@ -10504,6 +13251,7 @@ void modifier_api_set_ui_scale_game_key(const char *game_key)
 	free(g_ui_scale_game_key);
 	g_ui_scale_game_key = (game_key && game_key[0]) ? strdup(game_key) : NULL;
 	pthread_mutex_unlock(&g_mod_mutex);
+	modifier_bump_state_ver();
 }
 
 void modifier_api_set_ui_scale(int font_pct, int scrollbar_pct)
@@ -10515,6 +13263,7 @@ void modifier_api_set_ui_scale(int font_pct, int scrollbar_pct)
 	g_font_scale_pct = fp;
 	g_scrollbar_scale_pct = sp;
 	pthread_mutex_unlock(&g_mod_mutex);
+	modifier_bump_state_ver();
 	/* Actual parts_set_modifier_* + live refresh run on SDLThread in modifier_on_frame. */
 }
 
@@ -10534,6 +13283,39 @@ int modifier_api_get_scrollbar_scale(void)
 	return sp;
 }
 
+void modifier_api_set_letter_spacing(int pct)
+{
+	gfx_set_letter_spacing_pct(pct);
+	modifier_bump_state_ver();
+}
+
+int modifier_api_get_letter_spacing(void)
+{
+	return gfx_get_letter_spacing_pct();
+}
+
+void modifier_api_set_line_spacing(int pct)
+{
+	gfx_set_line_spacing_pct(pct);
+	modifier_bump_state_ver();
+}
+
+int modifier_api_get_line_spacing(void)
+{
+	return gfx_get_line_spacing_pct();
+}
+
+void modifier_api_set_overflow_guard(bool enabled)
+{
+	gfx_set_overflow_guard_enabled(enabled ? 1 : 0);
+	modifier_bump_state_ver();
+}
+
+bool modifier_api_get_overflow_guard(void)
+{
+	return gfx_overflow_guard_enabled() != 0;
+}
+
 void modifier_api_set_game_speed(int speed_pct)
 {
 	vm_set_game_speed_percent(speed_pct);
@@ -10544,12 +13326,109 @@ int modifier_api_get_game_speed(void)
 	return vm_get_game_speed_percent();
 }
 
+void modifier_api_set_audio_mixer(int master_pct, int bgm_pct, int se_pct, int voice_pct, unsigned mute_mask)
+{
+	mixer_set_user_volumes(master_pct, bgm_pct, se_pct, voice_pct, mute_mask);
+}
+
+char *modifier_api_get_audio_mixer_json(void)
+{
+	struct mixer_user_state st;
+	mixer_get_user_volumes(&st);
+	cJSON *root = cJSON_CreateObject();
+	cJSON_AddBoolToObject(root, "supported", true);
+	cJSON_AddBoolToObject(root, "initialized", st.initialized);
+	cJSON_AddBoolToObject(root, "hasVoice", st.has_voice);
+	cJSON_AddNumberToObject(root, "master", st.master_pct);
+	cJSON_AddNumberToObject(root, "bgm", st.bgm_pct);
+	cJSON_AddNumberToObject(root, "se", st.se_pct);
+	cJSON_AddNumberToObject(root, "voice", st.voice_pct);
+	cJSON_AddNumberToObject(root, "muteMask", (double)st.mute_mask);
+	char *out = cJSON_PrintUnformatted(root);
+	cJSON_Delete(root);
+	return out ? out : strdup("{\"supported\":true}");
+}
+
+char *modifier_api_quicksave_save(int slot)
+{
+	return quicksave_request_save_json(slot);
+}
+
+char *modifier_api_quicksave_load(int slot)
+{
+	return quicksave_request_load_json(slot);
+}
+
+char *modifier_api_quicksave_list_json(void)
+{
+	return quicksave_list_json();
+}
+
+char *modifier_api_quicksave_delete(int slot)
+{
+	return quicksave_delete_json(slot);
+}
+
+char *modifier_api_save_screenshot(const char *path)
+{
+	return screenshot_request_clean_json(path);
+}
+
+void modifier_api_reload_upscaler(void)
+{
+	gfx_request_upscaler_reload();
+}
+
+static int upscaler_json_opt_int(const cJSON *obj, const char *key, int sentinel)
+{
+	const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+	if (!item)
+		return sentinel;
+	if (cJSON_IsBool(item))
+		return cJSON_IsTrue(item) ? 1 : 0;
+	if (cJSON_IsNumber(item))
+		return item->valueint;
+	return sentinel;
+}
+
+bool modifier_api_set_upscaler_json(const char *json)
+{
+	if (!json || !json[0]) {
+		gfx_request_upscaler_reload();
+		return true;
+	}
+	cJSON *root = cJSON_Parse(json);
+	if (!root || !cJSON_IsObject(root)) {
+		cJSON_Delete(root);
+		return false;
+	}
+	const cJSON *j_mode = cJSON_GetObjectItemCaseSensitive(root, "mode");
+	const char *mode = (j_mode && cJSON_IsString(j_mode) && j_mode->valuestring)
+		? j_mode->valuestring : "default";
+	int strength = upscaler_json_opt_int(root, "strength", -1000);
+	int deblur = upscaler_json_opt_int(root, "deblur", -1000);
+	int edge_threshold = upscaler_json_opt_int(root, "edgeThreshold", -1000);
+	int softness = upscaler_json_opt_int(root, "softness", -1000);
+	int anti_ring = upscaler_json_opt_int(root, "antiRing", -1000);
+	int vibrance = upscaler_json_opt_int(root, "vibrance", -1000);
+	int gamma_pct = upscaler_json_opt_int(root, "gamma", -1000);
+	if (gamma_pct == -1000)
+		gamma_pct = upscaler_json_opt_int(root, "gammaPct", -1000);
+	int min_scale_pct = upscaler_json_opt_int(root, "minScale", -1000);
+	if (min_scale_pct == -1000)
+		min_scale_pct = upscaler_json_opt_int(root, "minScalePct", -1000);
+	gfx_set_upscaler_override(mode, strength, deblur, edge_threshold, softness,
+	                          anti_ring, vibrance, gamma_pct, min_scale_pct);
+	cJSON_Delete(root);
+	return true;
+}
+
 bool modifier_api_export_pc_save_file(const char *src_path, const char *dst_path)
 {
 	return (src_path && dst_path) ? savedata_export_pc_file(src_path, dst_path) : false;
 }
 
-#endif /* __ANDROID__ || ALICEHUB_IOS || __SWITCH__ || ALICEHUB_RUNTIME_MENU */
+#endif /* __ANDROID__ || ALICEHUB_IOS || __SWITCH__ || ALICEHUB_RUNTIME_MENU || __EMSCRIPTEN__ */
 
 #ifdef __ANDROID__
 
@@ -11022,6 +13901,15 @@ Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeRestartGame(
 }
 
 JNIEXPORT void JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeQuitGame(
+	JNIEnv *env, jclass clazz)
+{
+	(void)env;
+	(void)clazz;
+	modifier_api_quit_game();
+}
+
+JNIEXPORT void JNICALL
 Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeSetUiScaleGameKey(
 	JNIEnv *env, jclass clazz, jstring jgameKey)
 {
@@ -11044,6 +13932,69 @@ Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeSetUiScale(
 	(void)env;
 	(void)clazz;
 	modifier_api_set_ui_scale((int)font_pct, (int)scrollbar_pct);
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeSetLetterSpacing(
+	JNIEnv *env, jclass clazz, jint pct)
+{
+	(void)env;
+	(void)clazz;
+	gfx_set_letter_spacing_pct((int)pct);
+}
+
+JNIEXPORT jint JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeGetLetterSpacing(
+	JNIEnv *env, jclass clazz)
+{
+	(void)env;
+	(void)clazz;
+	return (jint)gfx_get_letter_spacing_pct();
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeSetOverflowGuard(
+	JNIEnv *env, jclass clazz, jboolean enabled)
+{
+	(void)env;
+	(void)clazz;
+	gfx_set_overflow_guard_enabled(enabled ? 1 : 0);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeGetOverflowGuard(
+	JNIEnv *env, jclass clazz)
+{
+	(void)env;
+	(void)clazz;
+	return gfx_overflow_guard_enabled() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeSetLineSpacing(
+	JNIEnv *env, jclass clazz, jint pct)
+{
+	(void)env;
+	(void)clazz;
+	gfx_set_line_spacing_pct((int)pct);
+}
+
+JNIEXPORT jint JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeGetLineSpacing(
+	JNIEnv *env, jclass clazz)
+{
+	(void)env;
+	(void)clazz;
+	return (jint)gfx_get_line_spacing_pct();
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeReloadUpscaler(
+	JNIEnv *env, jclass clazz)
+{
+	(void)env;
+	(void)clazz;
+	modifier_api_reload_upscaler();
 }
 
 JNIEXPORT jint JNICALL
@@ -11086,6 +14037,70 @@ Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeGetGameSpeed(
 	(void)env;
 	(void)clazz;
 	return (jint)modifier_api_get_game_speed();
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeSetAudioMixer(
+	JNIEnv *env, jclass clazz, jint masterPct, jint bgmPct, jint sePct, jint voicePct, jint muteMask)
+{
+	(void)env;
+	(void)clazz;
+	modifier_api_set_audio_mixer((int)masterPct, (int)bgmPct, (int)sePct, (int)voicePct, (unsigned)muteMask);
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeGetAudioMixerJson(
+	JNIEnv *env, jclass clazz)
+{
+	(void)clazz;
+	char *json = modifier_api_get_audio_mixer_json();
+	jstring ret = jni_new_string_utf8_safe(env, json ? json : "{\"supported\":false}");
+	free(json);
+	return ret;
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeQuickSave(
+	JNIEnv *env, jclass clazz, jint slot)
+{
+	(void)clazz;
+	char *json = modifier_api_quicksave_save((int)slot);
+	jstring ret = jni_new_string_utf8_safe(env, json ? json : "{\"ok\":false,\"error\":\"internal\"}");
+	free(json);
+	return ret;
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeQuickLoad(
+	JNIEnv *env, jclass clazz, jint slot)
+{
+	(void)clazz;
+	char *json = modifier_api_quicksave_load((int)slot);
+	jstring ret = jni_new_string_utf8_safe(env, json ? json : "{\"ok\":false,\"error\":\"internal\"}");
+	free(json);
+	return ret;
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeQuickSaveListJson(
+	JNIEnv *env, jclass clazz)
+{
+	(void)clazz;
+	char *json = modifier_api_quicksave_list_json();
+	jstring ret = jni_new_string_utf8_safe(env, json ? json : "{\"supported\":false,\"maxSlots\":0,\"slots\":[]}");
+	free(json);
+	return ret;
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_github_kichikuou_xsystem4_GameModifierBridge_nativeQuickSaveDelete(
+	JNIEnv *env, jclass clazz, jint slot)
+{
+	(void)clazz;
+	char *json = modifier_api_quicksave_delete((int)slot);
+	jstring ret = jni_new_string_utf8_safe(env, json ? json : "{\"ok\":false,\"error\":\"internal\"}");
+	free(json);
+	return ret;
 }
 
 JNIEXPORT jboolean JNICALL

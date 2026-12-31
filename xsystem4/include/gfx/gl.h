@@ -17,6 +17,12 @@
 #ifndef SYSTEM4_GFX_GL_H
 #define SYSTEM4_GFX_GL_H
 
+#ifdef __vita__
+#include "gfx/vita_gl.h"
+/* vitaGL's glGetUniformLocation() returns -((int32_t)uniform_ptr) for active
+ * uniforms (negative when heap addr < 0x80000000) and -1 when not found. */
+#define GFX_UNIFORM_VALID(loc) ((loc) != -1 && (loc) != 0)
+#else
 #ifdef USE_GLES
 #ifdef ALICEHUB_IOS
 #include <OpenGLES/ES3/gl.h>
@@ -29,6 +35,8 @@
 #else
 #include <GL/glew.h>
 #endif
+#endif
+#define GFX_UNIFORM_VALID(loc) ((loc) >= 0)
 #endif
 
 #endif /* SYSTEM4_GFX_GL_H */

@@ -1071,11 +1071,12 @@ typedef struct { int tag; } Texture;
 enum font_weight { FONT_WEIGHT_NORMAL = 0, FONT_WEIGHT_BOLD = 1, FONT_WEIGHT_HEAVY = 2 };
 struct font { int unused; };
 struct font_size { float size; struct font *font; };
-struct glyph { Texture t[3]; Rectangle rect; float advance; };
+struct glyph { Texture t[3]; Rectangle rect[3]; float advance; };
 struct font_ft {
     struct font super;
     FT_Face font;
     struct font_ft *fallback;
+    bool proportional;
     unsigned current_size;
 };
 

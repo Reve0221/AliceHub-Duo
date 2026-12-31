@@ -15,6 +15,7 @@
  */
 
 #include <ctype.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <cglm/cglm.h>
@@ -31,8 +32,14 @@
 
 static char *read_cstring(struct buffer *r)
 {
-	char *s = strdup(buffer_strdata(r));
-	buffer_skip(r, strlen(s) + 1);
+	const char *start = buffer_strdata(r);
+	const char *end = memchr(start, '\0', buffer_remaining(r));
+	if (!end)
+		ERROR("Unterminated string");
+	size_t size = (size_t)(end - start) + 1;
+	char *s = xmalloc(size);
+	memcpy(s, start, size);
+	buffer_skip(r, size);
 	return s;
 }
 
@@ -177,6 +184,16 @@ static void destroy_vertex(struct pol_vertex *v)
 		free(v->weights);
 }
 
+// Replaces indices that are out of range. The arrays have room for at least one
+// element, even if they are empty.
+static void clamp_indices(uint32_t index[3], uint32_t nr_elements)
+{
+	for (int i = 0; i < 3; i++) {
+		if (index[i] >= nr_elements)
+			index[i] = 0;
+	}
+}
+
 static void parse_triangle(struct buffer *r, struct pol_mesh *mesh, int triangle_index, const struct pol_material_group *mg)
 {
 	struct pol_triangle *t = &mesh->triangles[triangle_index];
@@ -210,6 +227,14 @@ static void parse_triangle(struct buffer *r, struct pol_mesh *mesh, int triangle
 		t->blend_weight_index[1] = buffer_read_int32(r);
 		t->blend_weight_index[2] = buffer_read_int32(r);
 	}
+
+	clamp_indices(t->vert_index, mesh->nr_vertices);
+	clamp_indices(t->uv_index, mesh->nr_uvs);
+	clamp_indices(t->light_uv_index, mesh->nr_light_uvs);
+	clamp_indices(t->blend_uv_index, mesh->nr_blend_uvs);
+	clamp_indices(t->color_index, mesh->nr_colors);
+	clamp_indices(t->alpha_index, mesh->nr_alphas);
+	clamp_indices(t->blend_weight_index, mesh->nr_blend_weights);
 
 	read_direction(r, t->normals[0]);
 	read_direction(r, t->normals[1]);
@@ -534,6 +559,10 @@ struct amt *amt_parse(uint8_t *data, size_t size)
 		return NULL;
 	}
 	int nr_materials = buffer_read_int32(&r);
+	if (nr_materials < 0 || (size_t)nr_materials > buffer_remaining(&r) / (sizeof(float) * nr_fields)) {
+		WARNING("invalid number of materials: %d", nr_materials);
+		return NULL;
+	}
 
 	struct amt *amt = xmalloc(sizeof(struct amt) + sizeof(struct amt_material *) * nr_materials);
 	amt->version = version;
@@ -830,6 +859,30 @@ void txtex_opr_load(uint8_t *data, size_t size, struct pol *pol)
 	struct ex *ex = ex_read(data, size);
 	if (!ex)
 		return;
+
+	struct ex_value *scale_v = RE_ex_block(ex, "スケール");
+	float model_scale = 1.0f;
+	if (scale_v && ex_val_to_float(scale_v, &model_scale) && isfinite(model_scale) && model_scale > 0.0f)
+		pol->scale = model_scale;
+
+	struct ex_value *offset_v = RE_ex_block(ex, "オフセット位置");
+	if (offset_v && offset_v->type == EX_LIST && offset_v->list && offset_v->list->nr_items >= 3) {
+		float ox, oy, oz;
+		if (ex_val_to_float(ex_list_get(offset_v->list, 0), &ox) &&
+		    ex_val_to_float(ex_list_get(offset_v->list, 1), &oy) &&
+		    ex_val_to_float(ex_list_get(offset_v->list, 2), &oz) &&
+		    isfinite(ox) && isfinite(oy) && isfinite(oz)) {
+			pol->offset[0] = ox;
+			pol->offset[1] = oy;
+			pol->offset[2] = -oz;
+		}
+	}
+
+	struct ex_value *srad_v = RE_ex_block(ex, "影ボーン半径");
+	float srad = 0.1f;
+	if (srad_v && ex_val_to_float(srad_v, &srad) && isfinite(srad) && srad >= 0.0f)
+		pol->shadow_bone_radius = srad;
+
 	struct ex_value *meshes_v = RE_ex_block(ex, "メッシュ追加データ");
 	if (!meshes_v || meshes_v->type != EX_TREE || meshes_v->tree->is_leaf) {
 		ex_free(ex);

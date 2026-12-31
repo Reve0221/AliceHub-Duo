@@ -108,6 +108,29 @@ ExternalProject_Add(
 
 set(TARGET_CC "${CMAKE_ANDROID_NDK_TOOLCHAIN_UNIFIED}/bin/clang -target ${CMAKE_C_COMPILER_TARGET}")
 
+# MangaGamer's Rance VI opening is ASF (VC-1 + WMA Pro) and Beat Blades Haruka
+# ENG's .alm movies are WebM/Matroska (VP8 + Vorbis). Build just the local-file
+# playback components, alongside PL_MPEG and APEG.
+ExternalProject_Add(
+  ffmpeg
+  URL https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz
+  URL_HASH SHA256=d1406dea139dba8b99409d78222272fe25fe30cc5dad7e11c70874f45e4ed17f
+  CONFIGURE_COMMAND <SOURCE_DIR>/configure
+    --prefix=${stagingDir}
+    --enable-cross-compile --target-os=android --arch=${CMAKE_SYSTEM_PROCESSOR}
+    "--cc=${TARGET_CC}" --ar=${CMAKE_AR} --nm=${CMAKE_NM}
+    --ranlib=${CMAKE_RANLIB} --strip=${CMAKE_STRIP}
+    --disable-everything --disable-autodetect --disable-network
+    --disable-programs --disable-doc --disable-debug
+    --disable-avdevice --disable-avfilter --disable-swresample --disable-postproc
+    --enable-static --disable-shared --enable-pic --enable-small
+    --enable-protocol=file --enable-demuxer=asf,matroska
+    --enable-parser=vc1,vp8,vp9,vorbis,opus
+    --enable-decoder=vc1,wmv3,wmv2,wmapro,wmav2,vp8,vp9,vorbis,opus
+  BUILD_COMMAND make -j4
+  INSTALL_COMMAND make install
+)
+
 ExternalProject_Add(
   libffi
   URL https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz
@@ -266,6 +289,85 @@ ExternalProject_Add(
 ExternalProject_Add_StepDependencies(archive_jni configure libarchive)
 
 ExternalProject_Add(
+  mbedtls
+  URL https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.3/mbedtls-3.6.3.tar.bz2
+  URL_HASH SHA256=64cd73842cdc05e101172f7b437c65e7312e476206e1dbfd644433d11bc56327
+  CMAKE_ARGS ${COMMON_CMAKE_ARGS}
+             -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+             -DCMAKE_INSTALL_LIBDIR=lib
+             -DENABLE_TESTING=OFF
+             -DENABLE_PROGRAMS=OFF
+             -DUSE_SHARED_MBEDTLS_LIBRARY=OFF
+             -DUSE_STATIC_MBEDTLS_LIBRARY=ON
+             -DMBEDTLS_FATAL_WARNINGS=OFF
+)
+
+ExternalProject_Add(
+  libsmb2
+  URL https://github.com/sahlberg/libsmb2/archive/refs/tags/libsmb2-7.0.0.tar.gz
+  URL_HASH SHA256=494c238c7b067781d5ceaa89bb588add88d3e6ad3733fb1f65d296ac23fc5590
+  CMAKE_ARGS ${COMMON_CMAKE_ARGS}
+             -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+             -DLIB_SUFFIX=
+             -DBUILD_SHARED_LIBS=OFF
+             -DENABLE_EXAMPLES=OFF
+             -DENABLE_UTILS=OFF
+             -DENABLE_LIBKRB5=OFF
+             -DENABLE_GSSAPI=OFF
+             -DENABLE_LIBDCERPC=OFF
+             -DENABLE_LIBQUIC=OFF
+             -DENABLE_RDMA=OFF
+             -DENABLE_OPENSSL=OFF
+)
+
+ExternalProject_Add(
+  libnfs
+  URL https://github.com/sahlberg/libnfs/archive/refs/tags/libnfs-8.0.1.tar.gz
+  URL_HASH SHA256=03653086471ceddd846077151adc6fda9ebc47118010a196e27f4f2e3e5e32f0
+  CMAKE_ARGS ${COMMON_CMAKE_ARGS}
+             -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+             -DCMAKE_INSTALL_LIBDIR=lib
+             -DBUILD_SHARED_LIBS=OFF
+             -DENABLE_TESTS=OFF
+             -DENABLE_DOCUMENTATION=OFF
+             -DENABLE_UTILS=OFF
+             -DENABLE_EXAMPLES=OFF
+             -DENABLE_MULTITHREADING=OFF
+             -DENABLE_NFS4_2=ON
+             -DENABLE_TLS=OFF
+)
+
+ExternalProject_Add(
+  libssh2
+  URL https://github.com/libssh2/libssh2/releases/download/libssh2-1.11.1/libssh2-1.11.1.tar.xz
+  URL_HASH SHA256=9954cb54c4f548198a7cbebad248bdc87dd64bd26185708a294b2b50771e3769
+  CMAKE_ARGS ${COMMON_CMAKE_ARGS}
+             -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+             -DCMAKE_INSTALL_LIBDIR=lib
+             -DBUILD_STATIC_LIBS=ON
+             -DBUILD_SHARED_LIBS=OFF
+             -DBUILD_EXAMPLES=OFF
+             -DBUILD_TESTING=OFF
+             -DENABLE_ZLIB_COMPRESSION=OFF
+             -DCRYPTO_BACKEND=mbedTLS
+             -DMBEDTLS_INCLUDE_DIR=${stagingDir}/include
+             -DMBEDCRYPTO_LIBRARY=${stagingDir}/lib/libmbedcrypto.a
+)
+
+ExternalProject_Add_StepDependencies(libssh2 configure mbedtls)
+
+ExternalProject_Add(
+  sync_jni
+  SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}/sync_jni
+  CMAKE_ARGS ${COMMON_CMAKE_ARGS}
+             -DCMAKE_C_VISIBILITY_PRESET=hidden
+             -DCMAKE_VISIBILITY_INLINES_HIDDEN=ON
+  BUILD_ALWAYS YES
+)
+
+ExternalProject_Add_StepDependencies(sync_jni configure libsmb2 libnfs libssh2 mbedtls)
+
+ExternalProject_Add(
   xsystem4
   SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}/xsystem4
   CMAKE_ARGS ${COMMON_CMAKE_ARGS}
@@ -279,7 +381,7 @@ ExternalProject_Add(
 )
 
 ExternalProject_Add_StepDependencies(xsystem4 configure
-  SDL2 libjpeg-turbo libwebp libpng libffi libsndfile libdeflate)
+  SDL2 libjpeg-turbo libwebp libpng libffi libsndfile libdeflate ffmpeg)
 
 ExternalProject_Add(
   xsystem35
@@ -310,6 +412,7 @@ install(
         ${stagingDir}/lib/libsystem3.so
         ${stagingDir}/lib/libSDL2.so
         ${stagingDir}/lib/libarchive_jni.so
+        ${stagingDir}/lib/libsync_jni.so
   DESTINATION ${androidProjectDir}/app/src/main/jniLibs/${CMAKE_ANDROID_ARCH_ABI})
 
 install(
@@ -317,7 +420,7 @@ install(
   DESTINATION ${androidProjectDir}/app/src/main/assets)
 
 install(
-  FILES xsystem35/fonts/MTLc3m.ttf xsystem35/fonts/mincho.ttf
+  FILES xsystem35/fonts/MTLc3m.ttf
   DESTINATION ${androidProjectDir}/app/src/main/assets/fonts)
 
 install(DIRECTORY ${stagingDir}/share/system3/mda

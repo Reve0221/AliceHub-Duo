@@ -18,6 +18,8 @@
 #define SYSTEM4_SCENE_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "queue.h"
 
 typedef struct cJSON cJSON;
@@ -29,6 +31,12 @@ struct sprite {
 	int z;
 	// The secondary Z-layer (for GoatGUIEngine)
 	int z2;
+	// Optional PartsEngine v2 equal-Z tie-break coordinates: (round(world_y), round(world_x))
+	// matching Windows CGUIController render ordering.
+	int z_sort_y;
+	int z_sort_x;
+	uint64_t z_seq;
+	bool use_pos_z_tiebreak;
 	// If a sprite does not have pixel data, it will not be added to the scene.
 	bool has_pixel;
 	bool has_alpha;
@@ -54,6 +62,8 @@ void scene_render(void);
 int scene_set_wp(int cg_no);
 int scene_set_wp_color(int r, int g, int b);
 int scene_set_wp_texture(struct texture *tex);
+uint8_t *scene_quicksave_wp(size_t *len_out);
+bool scene_quickload_wp(const uint8_t *data, size_t len);
 void scene_set_sprite_z(struct sprite *sp, int z);
 void scene_set_sprite_z2(struct sprite *sp, int z, int z2);
 bool scene_sprite_check_z_order(struct sprite *sp, int z, int z2);

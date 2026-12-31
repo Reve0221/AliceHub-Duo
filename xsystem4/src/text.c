@@ -16,6 +16,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,7 @@
 #include "system4/string.h"
 #include "system4/utfsjis.h"
 
+#define GFX_FONT_IMPL
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #ifdef __ANDROID__
@@ -36,11 +38,23 @@
 #include <pthread.h>
 #include "input.h"
 #endif
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
+#include <SDL.h>
+#include <errno.h>
+#include <pthread.h>
+#include <time.h>
+#include "input.h"
+#endif
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 #include "sact.h"
 #endif
 #include "vm.h"
 #include "xsystem4.h"
+#if defined(_WIN32) || defined(ALICEHUB_DESKTOP_POSIX)
+#include <SDL.h>
+#include "input.h"
+#include "../../cmake/windows/game_translation.h"
+#endif
 
 /*
  * NOTE: There are two different text rendering APIs: SACT2 and DrawGraph.
@@ -56,14 +70,34 @@
  */
 
 #define DEFAULT_FONT_GOTHIC "fonts/VL-Gothic-Regular.ttf"
+#ifdef ALICEHUB_OHOS
+#define DEFAULT_FONT_MINCHO "fonts/mincho.ttf"
+#else
 #define DEFAULT_FONT_MINCHO "fonts/HanaMinA.ttf"
+#endif
 
 #define MAX_FNL_FONTS 32
 struct font *font_ttf[2] = {0};
+static struct font *font_ttf_prop[2] = {0};
+static bool font_ttf_prop_attempted[2] = { false, false };
 struct font *font_fnl[MAX_FNL_FONTS] = {0};
 
 // Controls whether edge widths are taken into account during text layout.
 bool gfx_text_advance_edges = false;
+
+// Modifier letter spacing: scales the font's default character advance (100 = default).
+// It only stretches the gap between glyphs; the glyphs themselves keep their size.
+static int s_modifier_letter_spacing_pct = 100;
+
+static int s_modifier_line_spacing_pct = 100;
+// User-controlled text overflow guard: when disabled none of the automatic wrap/fit
+// protections that are normally enabled for enlarged/scaled text are applied.
+static int s_overflow_guard_enabled = 1;
+
+static inline float letter_spacing_scale(void)
+{
+	return (float)__atomic_load_n(&s_modifier_letter_spacing_pct, __ATOMIC_RELAXED) / 100.0f;
+}
 
 // Set when a font picked by the user (--font-gothic/--font-mincho) loaded or
 // failed to load. Queried by the Android UI (cross-thread) so it can tell the
@@ -107,6 +141,31 @@ static struct font *load_bundled_font(const char *rel_path)
 		if (font)
 			return font;
 	}
+#elif defined(__vita__)
+	n = snprintf(path, sizeof(path), "app0:/assets/%s", rel_path);
+	if (n > 0 && (size_t)n < sizeof(path)) {
+		struct font *font = ft_font_load(path);
+		if (font)
+			return font;
+	}
+	n = snprintf(path, sizeof(path), "app0:assets/%s", rel_path);
+	if (n > 0 && (size_t)n < sizeof(path)) {
+		struct font *font = ft_font_load(path);
+		if (font)
+			return font;
+	}
+#elif defined(__EMSCRIPTEN__)
+	n = snprintf(path, sizeof(path), "/%s", rel_path);
+	if (n > 0 && (size_t)n < sizeof(path)) {
+		struct font *font = ft_font_load(path);
+		if (font)
+			return font;
+	}
+	if (strcmp(rel_path, DEFAULT_FONT_GOTHIC) == 0) {
+		struct font *font = ft_font_load("/fonts/MTLc3m.ttf");
+		if (font)
+			return font;
+	}
 #endif
 	return ft_font_load(rel_path);
 }
@@ -127,6 +186,18 @@ static struct font *load_font(enum font_face type)
 		"/system/fonts/MiSans-Regular.ttf",
 		"/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
 		"/system/fonts/DroidSansFallback.ttf",
+#elif defined(ALICEHUB_OHOS)
+		"/system/fonts/HarmonyOS_Sans_SC.ttf",
+		"/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+		"/system/fonts/HarmonyOS_Sans_TC.ttf",
+		"/system/fonts/HarmonyOS_Sans.ttf",
+		"/system/fonts/NotoSansCJK-Regular.ttc",
+#elif defined(__vita__)
+		"app0:/assets/fonts/HanaMinA.ttf",
+		"app0:/assets/fonts/VL-Gothic-Regular.ttf",
+#elif defined(__EMSCRIPTEN__)
+		"/fonts/NotoSansCJK-Regular.ttc",
+		"/fonts/HanaMinA.ttf",
 #else
 		"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
 		"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
@@ -138,13 +209,25 @@ static struct font *load_font(enum font_face type)
 	static const char *gbk_mincho_paths[] = {
 #ifdef __ANDROID__
 		"/system/fonts/NotoSerifCJK-Regular.ttc",
+#elif defined(ALICEHUB_OHOS)
+		"/system/fonts/HarmonyOS_Sans_SC.ttf",
+		"/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+		"/system/fonts/HarmonyOS_Sans_TC.ttf",
+		"/system/fonts/HarmonyOS_Sans.ttf",
+		"/system/fonts/NotoSansCJK-Regular.ttc",
+#elif defined(__vita__)
+		"app0:/assets/fonts/HanaMinA.ttf",
+		"app0:/assets/fonts/VL-Gothic-Regular.ttf",
+#elif defined(__EMSCRIPTEN__)
+		"/fonts/NotoSansCJK-Regular.ttc",
+		"/fonts/HanaMinA.ttf",
 #else
 		"/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
 		"/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
 #endif
 	};
 
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX)
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
 	static const char *const default_font_env[2][2] = {
 		{ [FONT_GOTHIC] = "XSYSTEM4_FONT_GOTHIC", [FONT_MINCHO] = "XSYSTEM4_FONT_MINCHO" },
 		{ [FONT_GOTHIC] = "XSYSTEM4_FONT_GOTHIC_SC", [FONT_MINCHO] = "XSYSTEM4_FONT_MINCHO_SC" },
@@ -153,7 +236,7 @@ static struct font *load_font(enum font_face type)
 
 	struct font *font;
 	bool use_sc_fonts = sys4_text_is_gbk || sys4_has_mai_word_table();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_OHOS)
 	const char *ai_inject_env = getenv("XSYSTEM4_AI_INJECT_FONTS");
 	if (ai_inject_env && strcmp(ai_inject_env, "1") == 0)
 		use_sc_fonts = true;
@@ -162,12 +245,17 @@ static struct font *load_font(enum font_face type)
 	// user specified font
 	if (config.font_paths[type] && (font = ft_font_load(config.font_paths[type]))) {
 		user_font_loaded[type] = true;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_OHOS)
 		// The picked font may not cover every glyph the game uses (kana, CJK
 		// punctuation, symbols); fall back to a system CJK or bundled face for
 		// missing codepoints instead of rendering blanks.
 		struct font *fallback = NULL;
-		if (type == FONT_MINCHO) {
+#ifdef ALICEHUB_OHOS
+		const char *env_fallback = getenv("XSYSTEM4_FONT_FALLBACK");
+		if (env_fallback && *env_fallback && strcmp(env_fallback, config.font_paths[type]) != 0)
+			fallback = ft_font_load(env_fallback);
+#endif
+		if (!fallback && type == FONT_MINCHO) {
 			for (size_t i = 0; i < sizeof(gbk_mincho_paths) / sizeof(gbk_mincho_paths[0]); i++) {
 				if (!strcmp(gbk_mincho_paths[i], config.font_paths[type]))
 					continue;
@@ -187,6 +275,21 @@ static struct font *load_font(enum font_face type)
 			fallback = load_bundled_font(local_font_paths[type]);
 		if (fallback)
 			ft_font_set_fallback(font, fallback);
+#elif defined(ALICEHUB_WINDOWS) || defined(__EMSCRIPTEN__) || defined(__vita__)
+		const char *env_fallback = getenv("XSYSTEM4_FONT_FALLBACK");
+		if (env_fallback && *env_fallback && strcmp(env_fallback, config.font_paths[type]) != 0)
+			ft_font_set_fallback(font, ft_font_load(env_fallback));
+#ifdef __EMSCRIPTEN__
+		else {
+			struct font *fb = NULL;
+			if (strcmp("/fonts/NotoSansCJK-Regular.ttc", config.font_paths[type]) != 0)
+				fb = ft_font_load("/fonts/NotoSansCJK-Regular.ttc");
+			if (!fb && strcmp("/fonts/HanaMinA.ttf", config.font_paths[type]) != 0)
+				fb = ft_font_load("/fonts/HanaMinA.ttf");
+			if (fb)
+				ft_font_set_fallback(font, fb);
+		}
+#endif
 #endif
 		return font;
 	}
@@ -195,17 +298,22 @@ static struct font *load_font(enum font_face type)
 		// going with its built-in font instead of showing no text at all.
 		__atomic_store_n(&user_font_failed, true, __ATOMIC_RELEASE);
 	}
-#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX)
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
 	// platform default set by the launcher
 	const char *env_font = getenv(default_font_env[use_sc_fonts][type]);
 	if (env_font && *env_font && (font = ft_font_load(env_font))) {
 		struct font *fallback = NULL;
-#ifdef ALICEHUB_LINUX
+		bool skip_default_fallback = false;
+#if defined(ALICEHUB_LINUX) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
 		const char *env_fallback = getenv("XSYSTEM4_FONT_FALLBACK");
-		if (env_fallback && *env_fallback && strcmp(env_fallback, env_font) != 0)
-			fallback = ft_font_load(env_fallback);
+		if (env_fallback && *env_fallback) {
+			if (strcmp(env_fallback, env_font) != 0)
+				fallback = ft_font_load(env_fallback);
+			else
+				skip_default_fallback = true;
+		}
 #endif
-		if (!fallback)
+		if (!fallback && !skip_default_fallback)
 			fallback = load_bundled_font(local_font_paths[FONT_MINCHO]);
 		ft_font_set_fallback(font, fallback);
 		return font;
@@ -218,7 +326,7 @@ static struct font *load_font(enum font_face type)
 			: sizeof(gbk_mincho_paths) / sizeof(gbk_mincho_paths[0]);
 		for (size_t i = 0; i < nr_paths; i++) {
 			if ((font = ft_font_load(paths[i]))) {
-#ifdef ALICEHUB_LINUX
+#if defined(ALICEHUB_LINUX) || defined(__EMSCRIPTEN__) || defined(ALICEHUB_OHOS)
 				const char *env_fallback = getenv("XSYSTEM4_FONT_FALLBACK");
 				if (env_fallback && *env_fallback && strcmp(env_fallback, paths[i]) != 0)
 					ft_font_set_fallback(font, ft_font_load(env_fallback));
@@ -235,9 +343,14 @@ static struct font *load_font(enum font_face type)
 	}
 	// installed / relocatable / local default font
 	if ((font = load_bundled_font(local_font_paths[type]))) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(ALICEHUB_OHOS)
 		struct font *fallback = NULL;
-		if (type == FONT_MINCHO) {
+#ifdef ALICEHUB_OHOS
+		const char *env_fallback = getenv("XSYSTEM4_FONT_FALLBACK");
+		if (env_fallback && *env_fallback)
+			fallback = ft_font_load(env_fallback);
+#endif
+		if (!fallback && type == FONT_MINCHO) {
 			for (size_t i = 0; i < sizeof(gbk_mincho_paths) / sizeof(gbk_mincho_paths[0]); i++) {
 				if ((fallback = ft_font_load(gbk_mincho_paths[i])))
 					break;
@@ -252,7 +365,7 @@ static struct font *load_font(enum font_face type)
 		if (fallback)
 			ft_font_set_fallback(font, fallback);
 #endif
-#ifdef ALICEHUB_LINUX
+#if defined(ALICEHUB_LINUX) || defined(__EMSCRIPTEN__)
 		const char *env_fallback = getenv("XSYSTEM4_FONT_FALLBACK");
 		if (env_fallback && *env_fallback)
 			ft_font_set_fallback(font, ft_font_load(env_fallback));
@@ -263,11 +376,35 @@ static struct font *load_font(enum font_face type)
 	if ((font = ft_font_load_switch_shared(use_sc_fonts)))
 		return font;
 #endif
+#ifdef ALICEHUB_OHOS
+	{
+		const char *const *sys_paths = type == FONT_GOTHIC ? gbk_gothic_paths : gbk_mincho_paths;
+		size_t nr_sys = type == FONT_GOTHIC
+			? sizeof(gbk_gothic_paths) / sizeof(gbk_gothic_paths[0])
+			: sizeof(gbk_mincho_paths) / sizeof(gbk_mincho_paths[0]);
+		for (size_t i = 0; i < nr_sys; i++) {
+			if ((font = ft_font_load(sys_paths[i])))
+				return font;
+		}
+		static const char *const ohos_bundled_fallbacks[] = {
+			"fonts/mincho.ttf",
+			"fonts/VL-Gothic-Regular.ttf",
+			"fonts/MTLc3m.ttf",
+		};
+		for (size_t i = 0; i < sizeof(ohos_bundled_fallbacks) / sizeof(ohos_bundled_fallbacks[0]); i++) {
+			if ((font = load_bundled_font(ohos_bundled_fallbacks[i])))
+				return font;
+		}
+	}
+#endif
 	ERROR("Failed to load %s font", type == FONT_GOTHIC ? "gothic" : "mincho");
 }
 
 static bool font_initialized = false;
-#ifdef ALICEHUB_IOS
+#if ALICEHUB_HAS_TEXT_TRANSLATE
+static bool s_ai_inject_fonts_env = false;
+#endif
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 static struct fnl *session_fnl;
 #endif
 
@@ -287,11 +424,8 @@ static bool fnl_uses_ttf_substitute(void)
 {
 	// Only bypass a usable .fnl bitmap library when a user-picked Gothic TTF
 	// actually loaded (get_font() routes .fnl face >= 256 to font_ttf[FONT_GOTHIC]).
-#ifdef __ANDROID__
-	if (text_inject_is_enabled())
-		return true;
-	const char *ai_inject_env = getenv("XSYSTEM4_AI_INJECT_FONTS");
-	if (ai_inject_env && strcmp(ai_inject_env, "1") == 0)
+#if ALICEHUB_HAS_TEXT_TRANSLATE
+	if (text_inject_is_enabled() || s_ai_inject_fonts_env)
 		return true;
 #endif
 	return sys4_text_is_gbk || sys4_has_mai_word_table() || !config.fnl_path
@@ -459,6 +593,19 @@ void gfx_font_init(void)
 	if (__atomic_load_n(&font_initialized, __ATOMIC_ACQUIRE))
 		return;
 	__atomic_store_n(&user_font_failed, false, __ATOMIC_RELEASE);
+#if ALICEHUB_HAS_TEXT_TRANSLATE
+	const char *ai_inject_env = getenv("XSYSTEM4_AI_INJECT_FONTS");
+	s_ai_inject_fonts_env = (ai_inject_env && strcmp(ai_inject_env, "1") == 0);
+#endif
+	const char *env_ls = getenv("XSYS4_LETTER_SPACING");
+	if (env_ls && env_ls[0])
+		gfx_set_letter_spacing_pct(atoi(env_ls));
+	const char *env_lh = getenv("XSYS4_LINE_SPACING");
+	if (env_lh && env_lh[0])
+		gfx_set_line_spacing_pct(atoi(env_lh));
+	const char *env_og = getenv("XSYS4_OVERFLOW_GUARD");
+	if (env_og && env_og[0])
+		gfx_set_overflow_guard_enabled(atoi(env_og) != 0);
 	ft_font_init();
 	font_ttf[FONT_GOTHIC] = load_font(FONT_GOTHIC);
 	font_ttf[FONT_MINCHO] = load_font(FONT_MINCHO);
@@ -466,7 +613,7 @@ void gfx_font_init(void)
 
 	if (config.fnl_path && !fnl_uses_ttf_substitute()) {
 		struct fnl *fnl = fnl_open(config.fnl_path);
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 		session_fnl = fnl;
 #endif
 		if (!fnl)
@@ -499,6 +646,99 @@ static struct font *get_font(unsigned face)
 	return font_ttf[face];
 }
 
+static bool font_has_proportional_latin(struct font *font)
+{
+	if (!font || !font->get_size || !font->size_char_kerning)
+		return false;
+	struct font_size *fs = font->get_size(font, 20.0f);
+	if (!fs)
+		return false;
+	float w_i = font->size_char_kerning(fs, 'i', 0);
+	float w_m = font->size_char_kerning(fs, 'm', 0);
+	return w_i > 0.0f && w_m > w_i + 1.5f;
+}
+
+static struct font *load_proportional_font(enum font_face type)
+{
+	struct font *base = font_ttf[type];
+	if (user_font_loaded[type]) {
+		if (!config.font_paths[type] || !font_has_proportional_latin(base))
+			return NULL;
+		struct font *font = ft_font_load(config.font_paths[type]);
+		if (!font)
+			return NULL;
+		if (GFX_HAS_FT_FONT_OPTIONAL_FN(ft_font_set_proportional))
+			ft_font_set_proportional(font, true);
+		if (base && GFX_HAS_FT_FONT_OPTIONAL_FN(ft_font_set_shared_fallback))
+			ft_font_set_shared_fallback(font, base);
+		return font;
+	}
+
+	static const char *const sans_paths[] = {
+#ifdef __ANDROID__
+		"/system/fonts/Roboto-Regular.ttf",
+		"/system/fonts/NotoSans-Regular.ttf",
+		"/system/fonts/DroidSans.ttf",
+#elif defined(ALICEHUB_OHOS)
+		"/system/fonts/HarmonyOS_Sans.ttf",
+		"/system/fonts/HarmonyOS_Sans_SC.ttf",
+#elif defined(_WIN32)
+		"C:/Windows/Fonts/arial.ttf",
+		"C:/Windows/Fonts/segoeui.ttf",
+#elif defined(__APPLE__)
+		"/System/Library/Fonts/Supplemental/Arial.ttf",
+		"/System/Library/Fonts/Helvetica.ttc",
+		"/System/Library/Fonts/Core/Helvetica.ttc",
+		"/System/Library/Fonts/SFNS.ttf",
+		"/System/Library/Fonts/CoreUI/SFUI.ttf",
+#else
+		"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+		"/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+		"/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+		"/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+		"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+		"/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+#endif
+	};
+	static const char *const serif_paths[] = {
+#ifdef __ANDROID__
+		"/system/fonts/NotoSerif-Regular.ttf",
+		"/system/fonts/DroidSerif-Regular.ttf",
+#elif defined(_WIN32)
+		"C:/Windows/Fonts/times.ttf",
+#elif defined(__APPLE__)
+		"/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+		"/System/Library/Fonts/Times.ttc",
+#else
+		"/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+		"/usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf",
+		"/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
+#endif
+		NULL
+	};
+
+	struct font *font = NULL;
+	if (type == FONT_MINCHO) {
+		for (size_t i = 0; serif_paths[i]; i++) {
+			if ((font = ft_font_load(serif_paths[i])))
+				break;
+		}
+	}
+	if (!font) {
+		for (size_t i = 0; i < sizeof(sans_paths) / sizeof(*sans_paths); i++) {
+			if ((font = ft_font_load(sans_paths[i])))
+				break;
+		}
+	}
+	if (!font)
+		return NULL;
+	if (GFX_HAS_FT_FONT_OPTIONAL_FN(ft_font_set_proportional))
+		ft_font_set_proportional(font, true);
+	if (base && GFX_HAS_FT_FONT_OPTIONAL_FN(ft_font_set_shared_fallback))
+		ft_font_set_shared_fallback(font, base);
+	return font;
+}
+
 struct font_size *gfx_font_get_size(unsigned face, float size)
 {
 	struct font *font = get_font(face);
@@ -508,9 +748,23 @@ struct font_size *gfx_font_get_size(unsigned face, float size)
 	return font->get_size(font, size);
 }
 
+struct font_size *gfx_font_get_proportional_size(unsigned face, float size)
+{
+	if (face > 255)
+		return gfx_font_get_size(face, size);
+	unsigned idx = face > 1 ? FONT_GOTHIC : face;
+	if (!font_ttf_prop_attempted[idx]) {
+		font_ttf_prop_attempted[idx] = true;
+		font_ttf_prop[idx] = load_proportional_font((enum font_face)idx);
+	}
+	if (font_ttf_prop[idx])
+		return font_ttf_prop[idx]->get_size(font_ttf_prop[idx], size);
+	return gfx_font_get_size(face, size);
+}
+
 static struct font_size *text_style_font_size(struct text_style *ts)
 {
-#ifdef __ANDROID__
+#if ALICEHUB_HAS_TEXT_TRANSLATE
 	if (ts->font_size && text_inject_is_enabled() &&
 			ts->font_size->font && ts->font_size->font->charmap == CHARMAP_SJIS) {
 		if (fnl_substitute_count == 0)
@@ -564,8 +818,10 @@ static void free_cached_glyph(void *val)
 	struct glyph *g = val;
 	if (!g)
 		return;
-	for (size_t i = 0; i < sizeof(g->t) / sizeof(g->t[0]); i++)
-		gfx_delete_texture(&g->t[i]);
+	for (size_t i = 0; i < sizeof(g->t) / sizeof(g->t[0]); i++) {
+		if (g->atlas_page_plus1[i] == 0)
+			gfx_delete_texture(&g->t[i]);
+	}
 	free(g);
 }
 
@@ -650,11 +906,27 @@ static struct glyph *font_get_glyph(struct font_size *size, uint32_t code, enum 
 	unsigned *cached_count = get_glyph_cache_count(size);
 	// return cached glyph if available
 	struct ht_slot *slot = ht_put_int(size->glyph_table, code, NULL);
-	if (slot->value)
-		gfx_remap_texture(&((struct glyph*)slot->value)->t[weight]);
-	if (slot->value && ((struct glyph*)slot->value)->t[weight].handle) {
-		((struct glyph*)slot->value)->last_used = ++glyph_lru_clock;
-		return slot->value;
+	if (slot->value) {
+		struct glyph *cached = slot->value;
+		if (cached->atlas_page_plus1[weight] > 0) {
+			if (GFX_HAS_OPTIONAL_FN(gfx_glyph_atlas_is_valid)
+					&& gfx_glyph_atlas_is_valid(cached->atlas_page_plus1[weight] - 1,
+						cached->atlas_gen[weight], &cached->t[weight])) {
+				cached->last_used = ++glyph_lru_clock;
+				return cached;
+			}
+			cached->t[weight] = (Texture){0};
+			cached->rect[weight] = (Rectangle){0};
+			cached->atlas_page_plus1[weight] = 0;
+			cached->atlas_gen[weight] = 0;
+			cached->atlas_rect[weight] = (Rectangle){0};
+		} else {
+			gfx_remap_texture(&cached->t[weight]);
+			if (cached->t[weight].handle) {
+				cached->last_used = ++glyph_lru_clock;
+				return cached;
+			}
+		}
 	}
 	if (!slot->value && *cached_count >= MAX_CACHED_GLYPHS_PER_SIZE) {
 		evict_oldest_glyphs(size, cached_count);
@@ -666,10 +938,26 @@ static struct glyph *font_get_glyph(struct font_size *size, uint32_t code, enum 
 		(*cached_count)++;
 	}
 	// render glyph
+	if (GFX_HAS_OPTIONAL_FN(gfx_glyph_atlas_clear_last_alloc))
+		gfx_glyph_atlas_clear_last_alloc();
 	if (!size->font->get_glyph(size, slot->value, code, weight))
 		return NULL;
-	((struct glyph*)slot->value)->last_used = ++glyph_lru_clock;
-	return slot->value;
+	struct glyph *g = slot->value;
+	int apage = -1;
+	uint32_t agen = 0;
+	Rectangle arect = { 0, 0, g->t[weight].w, g->t[weight].h };
+	if (GFX_HAS_OPTIONAL_FN(gfx_glyph_atlas_take_last_alloc)
+			&& gfx_glyph_atlas_take_last_alloc(&apage, &agen, &arect)) {
+		g->atlas_page_plus1[weight] = apage + 1;
+		g->atlas_gen[weight] = agen;
+		g->atlas_rect[weight] = arect;
+	} else {
+		g->atlas_page_plus1[weight] = 0;
+		g->atlas_gen[weight] = 0;
+		g->atlas_rect[weight] = (Rectangle){ 0, 0, g->t[weight].w, g->t[weight].h };
+	}
+	g->last_used = ++glyph_lru_clock;
+	return g;
 }
 
 static float font_size_char(struct font_size *size, uint32_t code)
@@ -704,10 +992,22 @@ float gfx_size_char_unstyled(struct text_style *ts, const char *ch)
 float gfx_size_char(struct text_style *ts, const char *ch)
 {
 	float w = gfx_size_char_unstyled(ts, ch);
-	if (gfx_text_advance_edges)
+	if (text_style_advance_edges(ts))
 		w += text_style_side_pad(ts->edge_left, ts->bold_width)
 			+ text_style_side_pad(ts->edge_right, ts->bold_width);
-	return w * ts->scale_x;
+	return w * ts->scale_x * letter_spacing_scale();
+}
+
+static inline bool text_edge_outer_only(const struct text_style *ts)
+{
+	// MangaGamer's English Rance 03 sizes outlined UI text canvases without adding
+	// extra outline padding (beyond bold_width) to every character advance, while
+	// Parts@initAsText still sets bold_width > 0 and char_space = -2 expecting
+	// 2 * ceil(bold_width) per character to cancel out char_space. Keep bold_width
+	// padding per character and apply only the extra outline extent once around
+	// the string boundary so outlines stay intact without clipping (#377) or
+	// squishing text (#387).
+	return game_rance03_mg && text_style_advance_edges(ts);
 }
 
 float gfx_size_text(struct text_style *ts, const char *text)
@@ -715,15 +1015,24 @@ float gfx_size_text(struct text_style *ts, const char *text)
 	struct font_size *size = text_style_font_size(ts);
 	if (!size)
 		return 0.0f;
-	float edge_advance = gfx_text_advance_edges
-		? text_style_side_pad(ts->edge_left, ts->bold_width)
-			+ text_style_side_pad(ts->edge_right, ts->bold_width)
+	bool outer_only = text_edge_outer_only(ts);
+	float edge_advance = text_style_advance_edges(ts)
+		? text_style_per_char_side_pad(ts->edge_left, ts->bold_width, outer_only)
+			+ text_style_per_char_side_pad(ts->edge_right, ts->bold_width, outer_only)
 		: 0.0f;
 	float x = 0.0f;
+	bool has_chars = *text != '\0';
 	while (*text) {
-		x += font_size_char(size, char_to_code(text, size->font->charmap));
+		float cw = font_size_char(size, char_to_code(text, size->font->charmap));
+		if (game_evenicle_mg)
+			cw = roundf(cw);
+		x += cw * letter_spacing_scale();
 		x += edge_advance;
 		text += (SJIS_2BYTE(*text) && text[1] != '\0') ? 2 : 1;
+	}
+	if (outer_only && has_chars) {
+		x += text_style_outer_extra_side_pad(ts->edge_left, ts->bold_width, true)
+			+ text_style_outer_extra_side_pad(ts->edge_right, ts->bold_width, true);
 	}
 	return x * ts->scale_x;
 }
@@ -755,6 +1064,9 @@ float _gfx_render_text(Texture *dst, char *msg, struct text_render_metrics *tm)
 	bool pin = dst && dst->handle && dst != gfx_main_surface();
 	if (pin)
 		gfx_begin_draw_target(dst);
+	bool has_batch_api = GFX_HAS_OPTIONAL_FN(gfx_glyph_batch_begin);
+	bool batch_active = has_batch_api
+		&& gfx_glyph_batch_begin(dst, tm->color, tm->edge_width, (int)tm->mode);
 
 	while (*msg) {
 		// get glyph for character
@@ -770,28 +1082,58 @@ float _gfx_render_text(Texture *dst, char *msg, struct text_render_metrics *tm)
 
 		// render glyph
 		Texture *t = &glyph->t[tm->weight];
-		if (tm->mode == RENDER_COPY) {
-			float x = pos_x - glyph->rect.x * draw_scale_x;
-			int y = pos_y - glyph->rect.y;
+		Rectangle rect = glyph->rect[tm->weight];
+		if (has_batch_api) {
+			if (batch_active) {
+				Rectangle tile = glyph->atlas_page_plus1[tm->weight] > 0
+					? glyph->atlas_rect[tm->weight]
+					: (Rectangle){ 0, 0, t->w, t->h };
+				if (tm->mode == RENDER_PMAP || tm->mode == RENDER_AMAP) {
+					Rectangle src = {
+						tile.x + rect.x,
+						tile.y + rect.y,
+						rect.w,
+						rect.h
+					};
+					gfx_glyph_batch_push(t, src, tile,
+							(int)pos_x, pos_y,
+							(int)(rect.w * draw_scale_x),
+							rect.h);
+				} else {
+					float x = pos_x - rect.x * draw_scale_x;
+					gfx_glyph_batch_push(t, tile, tile,
+							(int)roundf(x), pos_y - rect.y,
+							(int)(tile.w * draw_scale_x),
+							tile.h);
+				}
+			}
+		} else if (tm->mode == RENDER_COPY) {
+			float x = pos_x - rect.x * draw_scale_x;
+			int y = pos_y - rect.y;
 			gfx_draw_glyph(dst, x, y, t, tm->color, draw_scale_x, tm->edge_width, false);
 		} else if (tm->mode == RENDER_BLENDED) {
-			float x = pos_x - glyph->rect.x * draw_scale_x;
-			int y = pos_y - glyph->rect.y;
+			float x = pos_x - rect.x * draw_scale_x;
+			int y = pos_y - rect.y;
 			gfx_draw_glyph(dst, x, y, t, tm->color, draw_scale_x, tm->edge_width, true);
 		} else if (tm->mode == RENDER_PMAP) {
-			gfx_draw_glyph_to_pmap(dst, pos_x, pos_y, t, glyph->rect, tm->color, draw_scale_x);
+			gfx_draw_glyph_to_pmap(dst, pos_x, pos_y, t, rect, tm->color, draw_scale_x);
 		} else if (tm->mode == RENDER_AMAP) {
-			gfx_draw_glyph_to_amap(dst, pos_x, pos_y, t, glyph->rect, draw_scale_x);
+			gfx_draw_glyph_to_amap(dst, pos_x, pos_y, t, rect, draw_scale_x);
 		} else if (tm->mode == RENDER_BLEND_ALPHA || tm->mode == RENDER_ALPHA_ONLY) {
-			gfx_draw_glyph_mode(dst, pos_x - glyph->rect.x * draw_scale_x, pos_y - glyph->rect.y,
+			gfx_draw_glyph_mode(dst, pos_x - rect.x * draw_scale_x, pos_y - rect.y,
 					t, tm->color, draw_scale_x, tm->edge_width,
 					tm->mode == RENDER_BLEND_ALPHA ? GLYPH_BLEND_ALPHA : GLYPH_ALPHA_ONLY);
 		}
 
 		// advance
-		pos_x += glyph->advance * draw_scale_x + tm->font_spacing;
+		float adv = glyph->advance * draw_scale_x * letter_spacing_scale() + tm->font_spacing;
+		if (game_evenicle_mg)
+			adv = roundf(adv);
+		pos_x += adv;
 		pos_x += edge_spacing;
 	}
+	if (batch_active)
+		gfx_glyph_batch_end();
 	if (pin)
 		gfx_end_draw_target();
 	return pos_x - tm->x;
@@ -821,10 +1163,16 @@ float gfx_render_text_mode(Texture *dst, float x, int y, char *msg, struct text_
 	float edge_width = text_style_edge_width(ts);
 	int fnl_y_pad = gfx_get_fnl_substitute_y_pad(ts->face, ts->size);
 
-	float edge_advance = gfx_text_advance_edges
-		? text_style_edge_pad(ts)
+	bool adv_edges = text_style_advance_edges(ts);
+	bool outer_only = text_edge_outer_only(ts);
+	float edge_advance = adv_edges
+		? text_style_per_char_side_pad(edge_width, ts->bold_width, outer_only)
 		: 0.f;
-	int edge_y = (gfx_text_advance_edges
+	float edge_start_x = outer_only
+		? text_style_outer_extra_side_pad(ts->edge_left, ts->bold_width, true)
+			* ts->scale_x * config.text_x_scale
+		: 0.f;
+	int edge_y = (adv_edges
 		? lroundf(text_style_side_pad(ts->edge_up, ts->bold_width))
 		: 0) + fnl_y_pad;
 
@@ -833,7 +1181,7 @@ float gfx_render_text_mode(Texture *dst, float x, int y, char *msg, struct text_
 		gfx_begin_draw_target(dst);
 	if (edge_width > 0.01f) {
 		struct text_render_metrics metrics = {
-			.x = x,
+			.x = x + edge_start_x,
 			.y = y + edge_y,
 			.color = ts->edge_color,
 			.weight = weight,
@@ -850,7 +1198,7 @@ float gfx_render_text_mode(Texture *dst, float x, int y, char *msg, struct text_
 			mode = RENDER_BLENDED;  // core text is blended on top of the edge
 	}
 	struct text_render_metrics metrics = {
-		.x = x,
+		.x = x + edge_start_x,
 		.y = y + edge_y,
 		.color = ts->color,
 		.weight = weight,
@@ -876,10 +1224,12 @@ float gfx_render_text_edge_only(Texture *dst, float x, int y, char *msg, struct 
 	enum font_weight weight = gfx_int_to_font_weight(ts->weight);
 	struct font_size *font_size = text_style_font_size(ts);
 	int fnl_y_pad = gfx_get_fnl_substitute_y_pad(ts->face, ts->size);
-	float edge_advance = gfx_text_advance_edges
-		? text_style_edge_pad(ts)
+	bool adv_edges = text_style_advance_edges(ts);
+	bool outer_only = text_edge_outer_only(ts);
+	float edge_advance = adv_edges
+		? text_style_per_char_side_pad(edge_width, ts->bold_width, outer_only)
 		: 0.f;
-	int edge_y = (gfx_text_advance_edges
+	int edge_y = (adv_edges
 		? lroundf(text_style_side_pad(ts->edge_up, ts->bold_width))
 		: 0) + fnl_y_pad;
 	struct text_render_metrics metrics = {
@@ -903,10 +1253,12 @@ float gfx_render_text_core_only(Texture *dst, float x, int y, char *msg, struct 
 	enum font_weight weight = gfx_int_to_font_weight(ts->weight);
 	struct font_size *font_size = text_style_font_size(ts);
 	int fnl_y_pad = gfx_get_fnl_substitute_y_pad(ts->face, ts->size);
-	float edge_advance = gfx_text_advance_edges
-		? text_style_edge_pad(ts)
+	bool adv_edges = text_style_advance_edges(ts);
+	bool outer_only = text_edge_outer_only(ts);
+	float edge_advance = adv_edges
+		? text_style_per_char_side_pad(text_style_edge_width(ts), ts->bold_width, outer_only)
 		: 0.f;
-	int edge_y = (gfx_text_advance_edges
+	int edge_y = (adv_edges
 		? lroundf(text_style_side_pad(ts->edge_up, ts->bold_width))
 		: 0) + fnl_y_pad;
 	struct text_render_metrics metrics = {
@@ -983,7 +1335,37 @@ static struct font_metrics font_metrics = {
 	}
 };
 
-#ifdef ALICEHUB_IOS
+static _Atomic int s_modifier_font_scale_pct = 100;
+
+#define MAX_FONT_SCALE_REFRESH_CBS 8
+static void (*s_font_scale_refresh_cbs[MAX_FONT_SCALE_REFRESH_CBS])(void);
+static int s_nr_font_scale_refresh_cbs = 0;
+
+#define DRAW_TEXT_TRACK_SLOTS 8
+struct draw_text_track_entry {
+	const Texture *dst;
+	GLuint handle;
+	uint32_t ctx_gen;
+	enum text_render_mode mode;
+	int raw_x;
+	int raw_y;
+	int eff_y;
+	int eff_x_end;
+	int eff_bottom;
+	float base_size;
+	float eff_size;
+	float eff_scale_x;
+	uint32_t text_hash;
+	bool valid;
+};
+
+static struct draw_text_track_entry draw_text_track[DRAW_TEXT_TRACK_SLOTS];
+static int draw_text_track_next = 0;
+static uint32_t s_draw_text_track_gen = 0;
+static uint32_t s_draw_text_track_seen_gen = 0;
+
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
+static void ohos_ai_reset_session(void);
 void gfx_font_size_fini(struct font_size *size)
 {
 	if (!size->glyph_table)
@@ -995,6 +1377,8 @@ void gfx_font_size_fini(struct font_size *size)
 
 void gfx_font_fini(void)
 {
+	ohos_ai_reset_session();
+	s_ai_inject_fonts_env = false;
 	text_sprite_ts.font_size = NULL;
 	for (unsigned i = 0; i < MAX_FNL_FONTS; i++) {
 		fnl_font_free(font_fnl[i]);
@@ -1003,10 +1387,17 @@ void gfx_font_fini(void)
 	if (session_fnl)
 		fnl_free(session_fnl);
 	session_fnl = NULL;
+	for (unsigned i = 0; i < sizeof(font_ttf_prop) / sizeof(*font_ttf_prop); i++) {
+		ft_font_free(font_ttf_prop[i]);
+		font_ttf_prop[i] = NULL;
+		font_ttf_prop_attempted[i] = false;
+	}
 	for (unsigned i = 0; i < sizeof(font_ttf) / sizeof(*font_ttf); i++) {
 		ft_font_free(font_ttf[i]);
 		font_ttf[i] = NULL;
 	}
+	if (GFX_HAS_OPTIONAL_FN(gfx_glyph_atlas_fini))
+		gfx_glyph_atlas_fini();
 	ft_font_fini();
 	free(glyph_cache_trackers);
 	glyph_cache_trackers = NULL;
@@ -1017,6 +1408,14 @@ void gfx_font_fini(void)
 	gfx_text_advance_edges = false;
 	font_metrics = (struct font_metrics){ .size = 16, .face = FONT_GOTHIC, .weight = FW_BOLD,
 		.color = { 255, 255, 255, 255 } };
+	atomic_store_explicit(&s_modifier_font_scale_pct, 100, memory_order_release);
+	__atomic_store_n(&s_modifier_letter_spacing_pct, 100, __ATOMIC_RELEASE);
+	__atomic_store_n(&s_overflow_guard_enabled, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&s_modifier_line_spacing_pct, 100, __ATOMIC_RELEASE);
+	memset(draw_text_track, 0, sizeof(draw_text_track));
+	draw_text_track_next = 0;
+	__atomic_store_n(&s_draw_text_track_gen, 0, __ATOMIC_RELEASE);
+	s_draw_text_track_seen_gen = 0;
 	user_font_loaded[FONT_GOTHIC] = false;
 	user_font_loaded[FONT_MINCHO] = false;
 	__atomic_store_n(&user_font_failed, false, __ATOMIC_RELEASE);
@@ -1024,23 +1423,266 @@ void gfx_font_fini(void)
 }
 #endif
 
+void gfx_set_modifier_font_scale(int pct)
+{
+	if (pct < 70)
+		pct = 70;
+	if (pct > 180)
+		pct = 180;
+	if (atomic_exchange_explicit(&s_modifier_font_scale_pct, pct, memory_order_acq_rel) != pct) {
+		__atomic_add_fetch(&s_draw_text_track_gen, 1, __ATOMIC_RELEASE);
+	}
+}
+
+int gfx_get_modifier_font_scale(void)
+{
+	return atomic_load_explicit(&s_modifier_font_scale_pct, memory_order_acquire);
+}
+
+void gfx_set_letter_spacing_pct(int pct)
+{
+	if (pct < 50)
+		pct = 50;
+	if (pct > 200)
+		pct = 200;
+	if (__atomic_load_n(&s_modifier_letter_spacing_pct, __ATOMIC_RELAXED) == pct)
+		return;
+	__atomic_store_n(&s_modifier_letter_spacing_pct, pct, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&s_draw_text_track_gen, 1, __ATOMIC_RELEASE);
+}
+
+int gfx_get_letter_spacing_pct(void)
+{
+	return __atomic_load_n(&s_modifier_letter_spacing_pct, __ATOMIC_RELAXED);
+}
+
+void gfx_set_line_spacing_pct(int pct)
+{
+	if (pct < 50)
+		pct = 50;
+	if (pct > 200)
+		pct = 200;
+	if (__atomic_load_n(&s_modifier_line_spacing_pct, __ATOMIC_RELAXED) == pct)
+		return;
+	__atomic_store_n(&s_modifier_line_spacing_pct, pct, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&s_draw_text_track_gen, 1, __ATOMIC_RELEASE);
+}
+
+int gfx_get_line_spacing_pct(void)
+{
+	return __atomic_load_n(&s_modifier_line_spacing_pct, __ATOMIC_RELAXED);
+}
+
+// Scales the vertical pitch between two text lines (line height + line space).
+float gfx_scale_line_pitch(float pitch)
+{
+	int pct = gfx_get_line_spacing_pct();
+	if (pct == 100 || pitch <= 0.0f)
+		return pitch;
+	return pitch * (float)pct / 100.0f;
+}
+
+void gfx_set_overflow_guard_enabled(int enabled)
+{
+	int val = enabled ? 1 : 0;
+	if (__atomic_load_n(&s_overflow_guard_enabled, __ATOMIC_RELAXED) == val)
+		return;
+	__atomic_store_n(&s_overflow_guard_enabled, val, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&s_draw_text_track_gen, 1, __ATOMIC_RELEASE);
+}
+
+int gfx_overflow_guard_enabled(void)
+{
+	return __atomic_load_n(&s_overflow_guard_enabled, __ATOMIC_RELAXED);
+}
+
+void gfx_register_font_scale_refresh_callback(void (*cb)(void))
+{
+	if (!cb)
+		return;
+	for (int i = 0; i < s_nr_font_scale_refresh_cbs; i++) {
+		if (s_font_scale_refresh_cbs[i] == cb)
+			return;
+	}
+	if (s_nr_font_scale_refresh_cbs < MAX_FONT_SCALE_REFRESH_CBS) {
+		s_font_scale_refresh_cbs[s_nr_font_scale_refresh_cbs++] = cb;
+	}
+}
+
+void gfx_refresh_live_font_scale(void)
+{
+	for (int i = 0; i < s_nr_font_scale_refresh_cbs; i++) {
+		s_font_scale_refresh_cbs[i]();
+	}
+}
+
+static uint32_t draw_text_hash(const char *s)
+{
+	uint32_t h = 2166136261u;
+	if (!s)
+		return h;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		h ^= *p;
+		h *= 16777619u;
+	}
+	return h;
+}
+
 static void gfx_draw_text(Texture *dst, int x, int y, char *text, enum text_render_mode mode)
 {
-	struct font_size *font_size = gfx_font_get_size(font_metrics.face, font_metrics.size);
+	uint32_t track_gen = __atomic_load_n(&s_draw_text_track_gen, __ATOMIC_ACQUIRE);
+	if (track_gen != s_draw_text_track_seen_gen) {
+		memset(draw_text_track, 0, sizeof(draw_text_track));
+		draw_text_track_next = 0;
+		s_draw_text_track_seen_gen = track_gen;
+	}
+	int pct = atomic_load_explicit(&s_modifier_font_scale_pct, memory_order_acquire);
+	float base_size = (float)font_metrics.size;
+	float eff_size = gfx_scale_modifier_font_size_pct(base_size, pct);
+	float eff_scale_x = 1.0f;
+	int eff_y = y;
+	bool paired_match = false;
+	uint32_t hash = draw_text_hash(text);
+
+	if ((gfx_overflow_guard_enabled() && (pct > 100 || gfx_get_letter_spacing_pct() > 100)) && dst && base_size > 0.0f) {
+		// 1. Reuse layout for paired PMAP/AMAP or small drop-shadow offset draws of the same string.
+		for (int i = 0; i < DRAW_TEXT_TRACK_SLOTS; i++) {
+			struct draw_text_track_entry *e = &draw_text_track[i];
+			if (!e->valid || e->dst != dst || e->handle != dst->handle || e->ctx_gen != dst->ctx_gen)
+				continue;
+			int dx = x - e->raw_x;
+			int dy = y - e->raw_y;
+			if (abs(dx) <= 3 && abs(dy) <= 3 && e->text_hash == hash
+					&& (e->mode != mode || dx != 0 || dy != 0)) {
+				eff_y = e->eff_y + dy;
+				eff_size = e->eff_size;
+				eff_scale_x = e->eff_scale_x;
+				paired_match = true;
+				break;
+			}
+		}
+
+		// 2. Multi-line overlap guard: when a script loops with hardcoded y += step on the same texture,
+		//    shift subsequent rows down below the previous scaled row's bottom edge.
+		if (!paired_match) {
+			struct draw_text_track_entry *best_prev = NULL;
+			for (int i = 0; i < DRAW_TEXT_TRACK_SLOTS; i++) {
+				struct draw_text_track_entry *e = &draw_text_track[i];
+				if (!e->valid || e->dst != dst || e->handle != dst->handle || e->ctx_gen != dst->ctx_gen)
+					continue;
+				int min_step = max(4, (int)(e->base_size * 0.5f));
+				if (y >= e->raw_y + min_step && (abs(x - e->raw_x) <= 64 || (x >= e->raw_x && x < e->eff_x_end))) {
+					if (!best_prev || e->raw_y > best_prev->raw_y)
+						best_prev = e;
+				}
+			}
+			if (best_prev) {
+				int orig_gap = max(0, (y - best_prev->raw_y) - (int)ceilf(best_prev->base_size));
+				int min_y = best_prev->eff_bottom + orig_gap;
+				if (eff_y < min_y) {
+					if (dst->h <= 0 || min_y + (int)ceilf(eff_size) <= dst->h) {
+						eff_y = min_y;
+					} else if (best_prev->eff_bottom < dst->h) {
+						eff_y = max(y, best_prev->eff_bottom);
+						int rem_h = dst->h - eff_y;
+						if (rem_h > 0 && eff_size > (float)rem_h)
+							eff_size = max(8.0f, (float)rem_h);
+					}
+				}
+			}
+
+			// 3. Canvas boundary fit (vertical & horizontal) so fixed-size buttons/labels don't clip.
+			if (dst->h > 0 && eff_y >= 0) {
+				int avail_h = dst->h - eff_y;
+				if (avail_h > 0 && eff_size > (float)avail_h) {
+					eff_size = max(8.0f, min(eff_size, (float)avail_h));
+				}
+			}
+			if (dst->w > 0 && x >= 0 && text && text[0]) {
+				int avail_w = dst->w - x;
+				if (avail_w > 0) {
+					struct text_style measure_ts = {
+						.face = font_metrics.face,
+						.size = eff_size,
+						.weight = font_metrics.weight,
+						.scale_x = 1.0f,
+						.space_scale_x = 1.0f,
+						.font_spacing = (float)font_metrics.space,
+						.font_size = NULL,
+					};
+					float w = gfx_size_text(&measure_ts, text);
+					if (w > (float)avail_w) {
+						float min_size = fminf(base_size, eff_size);
+						float target_size = floorf(eff_size * ((float)avail_w / w));
+						if (target_size < min_size)
+							target_size = min_size;
+						if (target_size < 8.0f)
+							target_size = 8.0f;
+						eff_size = target_size;
+						measure_ts.size = eff_size;
+						measure_ts.font_size = NULL;
+						w = gfx_size_text(&measure_ts, text);
+						while (w > (float)avail_w && eff_size > min_size && eff_size > 8.0f) {
+							eff_size -= 1.0f;
+							measure_ts.size = eff_size;
+							measure_ts.font_size = NULL;
+							w = gfx_size_text(&measure_ts, text);
+						}
+						if (w > (float)avail_w && eff_size > min_size) {
+							float sx = (float)avail_w / w;
+							if (sx >= 0.78f)
+								eff_scale_x = sx;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	struct font_size *font_size = gfx_font_get_size(font_metrics.face, eff_size);
 	struct text_render_metrics metrics = {
 		.x = x,
-		.y = y + gfx_get_fnl_substitute_y_pad(font_metrics.face, font_metrics.size),
+		.y = eff_y + gfx_get_fnl_substitute_y_pad(font_metrics.face, eff_size),
 		.color = font_metrics.color,
 		.weight = gfx_int_to_font_weight(font_metrics.weight),
 		.edge_width = 0.0f,
-		.scale_x = 1.0f,
+		.scale_x = eff_scale_x,
 		.space_scale_x = 1.0f,
 		.font_spacing = font_metrics.space,
 		.mode = mode,
 		.font_size = font_size,
 	};
 	// TODO: underline and strikethrough
-	_gfx_render_text(dst, text, &metrics);
+	float adv = _gfx_render_text(dst, text, &metrics);
+
+	if ((gfx_overflow_guard_enabled() && (pct > 100 || gfx_get_letter_spacing_pct() > 100)) && dst && base_size > 0.0f && !paired_match) {
+		// Invalidate stale entries on the same texture if cursor jumped back to top.
+		for (int i = 0; i < DRAW_TEXT_TRACK_SLOTS; i++) {
+			struct draw_text_track_entry *e = &draw_text_track[i];
+			if (e->valid && e->dst == dst && e->handle == dst->handle && e->ctx_gen == dst->ctx_gen
+					&& y < e->raw_y - 3 && abs(x - e->raw_x) <= 64) {
+				e->valid = false;
+			}
+		}
+		struct draw_text_track_entry *slot = &draw_text_track[draw_text_track_next];
+		draw_text_track_next = (draw_text_track_next + 1) % DRAW_TEXT_TRACK_SLOTS;
+		*slot = (struct draw_text_track_entry) {
+			.dst = dst,
+			.handle = dst->handle,
+			.ctx_gen = dst->ctx_gen,
+			.mode = mode,
+			.raw_x = x,
+			.raw_y = y,
+			.eff_y = eff_y,
+			.eff_x_end = x + (int)ceilf(adv),
+			.eff_bottom = eff_y + (int)ceilf(eff_size),
+			.base_size = base_size,
+			.eff_size = eff_size,
+			.eff_scale_x = eff_scale_x,
+			.text_hash = hash,
+			.valid = true,
+		};
+	}
 }
 
 void gfx_draw_text_to_amap(Texture *dst, int x, int y, char *text)
@@ -1189,6 +1831,580 @@ int gfx_user_font_status(void)
 	return __atomic_load_n(&user_font_failed, __ATOMIC_ACQUIRE) ? 3 : 2;
 }
 
+#if defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS) || defined(ALICEHUB_MACOS) || defined(__SWITCH__) || defined(ALICEHUB_VITA) || defined(ALICEHUB_RUNTIME_MENU) || defined(__EMSCRIPTEN__)
+#define ALICEHUB_XSYS4_CALLBACK_AI 1
+#else
+#define ALICEHUB_XSYS4_CALLBACK_AI 0
+#endif
+
+#if ALICEHUB_XSYS4_CALLBACK_AI
+#define OHOS_AI_CACHE_CAP 256
+#define ALICEHUB_CAP_RING_CAP 64
+#define ALICEHUB_CAP_ENTRY_MAX 4096
+
+typedef void (*ohos_ai_translate_cb_t)(const char *source_utf8);
+
+struct ohos_ai_cache_entry {
+	char *source;
+	char *translated;
+	uint64_t stamp;
+};
+
+struct alicehub_cap_entry {
+	int64_t seq;
+	char kind;
+	char *text;
+	size_t len;
+};
+
+static pthread_mutex_t ohos_ai_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ohos_ai_cond = PTHREAD_COND_INITIALIZER;
+static ohos_ai_translate_cb_t ohos_ai_cb = NULL;
+static int ohos_ai_enabled = 0;
+static int ohos_ai_prefetch = 0;
+static int alicehub_cap_enabled = 0;
+static struct ohos_ai_cache_entry ohos_ai_cache[OHOS_AI_CACHE_CAP];
+static uint64_t ohos_ai_clock = 0;
+static struct string **ohos_prefetch_last_msgs = NULL;
+static int ohos_prefetch_last_start = -1;
+static Uint32 ohos_prefetch_last_ticks = 0;
+
+static struct alicehub_cap_entry alicehub_cap_ring[ALICEHUB_CAP_RING_CAP];
+static int alicehub_cap_head = 0;
+static int alicehub_cap_count = 0;
+static int64_t alicehub_cap_seq = 0;
+
+static const char *ohos_ai_cache_find_locked(const char *src)
+{
+	for (int i = 0; i < OHOS_AI_CACHE_CAP; i++) {
+		if (ohos_ai_cache[i].source && !strcmp(ohos_ai_cache[i].source, src)) {
+			ohos_ai_cache[i].stamp = ++ohos_ai_clock;
+			return ohos_ai_cache[i].translated;
+		}
+	}
+	return NULL;
+}
+
+static void ohos_ai_cache_put_locked(const char *src, const char *dst)
+{
+	int victim = 0;
+	uint64_t best_stamp = UINT64_MAX;
+	for (int i = 0; i < OHOS_AI_CACHE_CAP; i++) {
+		if (ohos_ai_cache[i].source && !strcmp(ohos_ai_cache[i].source, src)) {
+			free(ohos_ai_cache[i].translated);
+			ohos_ai_cache[i].translated = xstrdup(dst);
+			ohos_ai_cache[i].stamp = ++ohos_ai_clock;
+			return;
+		}
+		if (!ohos_ai_cache[i].source) {
+			victim = i;
+			best_stamp = 0;
+			break;
+		}
+		if (ohos_ai_cache[i].stamp < best_stamp) {
+			best_stamp = ohos_ai_cache[i].stamp;
+			victim = i;
+		}
+	}
+	free(ohos_ai_cache[victim].source);
+	free(ohos_ai_cache[victim].translated);
+	ohos_ai_cache[victim].source = xstrdup(src);
+	ohos_ai_cache[victim].translated = xstrdup(dst);
+	ohos_ai_cache[victim].stamp = ++ohos_ai_clock;
+}
+
+static void alicehub_cap_push_locked(char kind, const char *utf)
+{
+	if (!utf || !utf[0])
+		return;
+	size_t len = strlen(utf);
+	if (len > ALICEHUB_CAP_ENTRY_MAX)
+		len = ALICEHUB_CAP_ENTRY_MAX;
+	char *copy = (char *)malloc(len + 1);
+	if (!copy)
+		return;
+	for (size_t i = 0; i < len; i++) {
+		unsigned char ch = (unsigned char)utf[i];
+		copy[i] = (ch == 0x1e || ch == 0x00) ? ' ' : (char)ch;
+	}
+	copy[len] = '\0';
+	int slot = (alicehub_cap_head + alicehub_cap_count) % ALICEHUB_CAP_RING_CAP;
+	if (alicehub_cap_count == ALICEHUB_CAP_RING_CAP) {
+		free(alicehub_cap_ring[alicehub_cap_head].text);
+		alicehub_cap_ring[alicehub_cap_head].text = NULL;
+		alicehub_cap_head = (alicehub_cap_head + 1) % ALICEHUB_CAP_RING_CAP;
+	} else {
+		alicehub_cap_count++;
+	}
+	alicehub_cap_seq++;
+	alicehub_cap_ring[slot].seq = alicehub_cap_seq;
+	alicehub_cap_ring[slot].kind = kind;
+	alicehub_cap_ring[slot].text = copy;
+	alicehub_cap_ring[slot].len = len;
+}
+
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
+static void ohos_ai_reset_session(void)
+{
+	pthread_mutex_lock(&ohos_ai_lock);
+	for (int i = 0; i < OHOS_AI_CACHE_CAP; i++) {
+		free(ohos_ai_cache[i].source);
+		free(ohos_ai_cache[i].translated);
+		ohos_ai_cache[i].source = NULL;
+		ohos_ai_cache[i].translated = NULL;
+		ohos_ai_cache[i].stamp = 0;
+	}
+	for (int i = 0; i < alicehub_cap_count; i++) {
+		int idx = (alicehub_cap_head + i) % ALICEHUB_CAP_RING_CAP;
+		free(alicehub_cap_ring[idx].text);
+		alicehub_cap_ring[idx].text = NULL;
+	}
+	alicehub_cap_head = 0;
+	alicehub_cap_count = 0;
+	ohos_ai_clock = 0;
+	ohos_prefetch_last_msgs = NULL;
+	ohos_prefetch_last_start = -1;
+	ohos_prefetch_last_ticks = 0;
+	pthread_cond_broadcast(&ohos_ai_cond);
+	pthread_mutex_unlock(&ohos_ai_lock);
+	sys4_dyn_unicode_reset();
+}
+#endif
+
+__attribute__((visibility("default")))
+void alicehub_xsystem4_set_ai_callback(alicehub_ai_translate_cb_t cb)
+{
+	pthread_mutex_lock(&ohos_ai_lock);
+	ohos_ai_cb = cb;
+	pthread_cond_broadcast(&ohos_ai_cond);
+	pthread_mutex_unlock(&ohos_ai_lock);
+}
+
+__attribute__((visibility("default")))
+void alicehub_xsystem4_submit_ai_translation(const char *source_utf8, const char *translated_utf8)
+{
+	if (!source_utf8 || !source_utf8[0] || !translated_utf8)
+		return;
+	pthread_mutex_lock(&ohos_ai_lock);
+	ohos_ai_cache_put_locked(source_utf8, translated_utf8);
+	pthread_cond_broadcast(&ohos_ai_cond);
+	pthread_mutex_unlock(&ohos_ai_lock);
+}
+
+__attribute__((visibility("default")))
+void alicehub_xsystem4_set_ai_enabled(bool enabled, bool prefetch)
+{
+	pthread_mutex_lock(&ohos_ai_lock);
+	ohos_prefetch_last_msgs = NULL;
+	ohos_prefetch_last_start = -1;
+	__atomic_store_n(&ohos_ai_prefetch, prefetch ? 1 : 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&ohos_ai_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+	pthread_cond_broadcast(&ohos_ai_cond);
+	pthread_mutex_unlock(&ohos_ai_lock);
+}
+
+__attribute__((visibility("default")))
+void alicehub_xsystem4_set_text_capture_enabled(bool enabled)
+{
+	__atomic_store_n(&alicehub_cap_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("default")))
+char *alicehub_xsystem4_poll_captured_text(int64_t after_seq)
+{
+	pthread_mutex_lock(&ohos_ai_lock);
+	if (alicehub_cap_count == 0 || alicehub_cap_seq <= after_seq) {
+		pthread_mutex_unlock(&ohos_ai_lock);
+		return NULL;
+	}
+	char header[32];
+	int hlen = snprintf(header, sizeof(header), "%lld\n", (long long)alicehub_cap_seq);
+	if (hlen < 0)
+		hlen = 0;
+	size_t total = (size_t)hlen;
+	int matched = 0;
+	for (int i = 0; i < alicehub_cap_count; i++) {
+		int idx = (alicehub_cap_head + i) % ALICEHUB_CAP_RING_CAP;
+		if (alicehub_cap_ring[idx].seq > after_seq && alicehub_cap_ring[idx].text) {
+			if (matched > 0)
+				total += 1;
+			total += 2 + alicehub_cap_ring[idx].len;
+			matched++;
+		}
+	}
+	if (matched == 0) {
+		pthread_mutex_unlock(&ohos_ai_lock);
+		return NULL;
+	}
+	char *buf = (char *)malloc(total + 1);
+	if (!buf) {
+		pthread_mutex_unlock(&ohos_ai_lock);
+		return NULL;
+	}
+	size_t pos = 0;
+	memcpy(buf + pos, header, (size_t)hlen);
+	pos += (size_t)hlen;
+	int emitted = 0;
+	for (int i = 0; i < alicehub_cap_count; i++) {
+		int idx = (alicehub_cap_head + i) % ALICEHUB_CAP_RING_CAP;
+		if (alicehub_cap_ring[idx].seq > after_seq && alicehub_cap_ring[idx].text) {
+			if (emitted > 0)
+				buf[pos++] = (char)0x1e;
+			buf[pos++] = alicehub_cap_ring[idx].kind;
+			buf[pos++] = '\t';
+			memcpy(buf + pos, alicehub_cap_ring[idx].text, alicehub_cap_ring[idx].len);
+			pos += alicehub_cap_ring[idx].len;
+			emitted++;
+		}
+	}
+	buf[pos] = '\0';
+	pthread_mutex_unlock(&ohos_ai_lock);
+	return buf;
+}
+
+__attribute__((visibility("default")))
+void text_ohos_set_ai_callback(ohos_ai_translate_cb_t cb)
+{
+	alicehub_xsystem4_set_ai_callback(cb);
+}
+
+__attribute__((visibility("default")))
+void text_ohos_submit_ai_translation(const char *source_utf8, const char *translated_utf8)
+{
+	alicehub_xsystem4_submit_ai_translation(source_utf8, translated_utf8);
+}
+
+__attribute__((visibility("default")))
+void text_ohos_set_ai_enabled(bool enabled, bool prefetch)
+{
+	alicehub_xsystem4_set_ai_enabled(enabled, prefetch);
+}
+
+static bool cb_ai_capture_is_enabled(void)
+{
+	if (__atomic_load_n(&alicehub_cap_enabled, __ATOMIC_RELAXED))
+		return true;
+	pthread_mutex_lock(&ohos_ai_lock);
+	bool active = (ohos_ai_cb != NULL) && !__atomic_load_n(&ohos_ai_enabled, __ATOMIC_RELAXED);
+	pthread_mutex_unlock(&ohos_ai_lock);
+	return active;
+}
+
+static void cb_ai_capture_push_vm_string(const char *raw, size_t len)
+{
+	if (!raw || len == 0)
+		return;
+	char *utf = mai_sjis2utf(raw, len);
+	if (!utf)
+		return;
+	if (utf[0]) {
+		pthread_mutex_lock(&ohos_ai_lock);
+		ohos_ai_translate_cb_t cb = ohos_ai_cb;
+		if (__atomic_load_n(&alicehub_cap_enabled, __ATOMIC_RELAXED))
+			alicehub_cap_push_locked('L', utf);
+		pthread_mutex_unlock(&ohos_ai_lock);
+		if (cb)
+			cb(utf);
+	}
+	free(utf);
+}
+
+static bool cb_ai_inject_is_enabled(void)
+{
+	return __atomic_load_n(&ohos_ai_enabled, __ATOMIC_RELAXED) != 0;
+}
+
+static struct string *cb_ai_inject_translate_vm_string(const char *raw, size_t len)
+{
+	if (!raw || len == 0 || !cb_ai_inject_is_enabled())
+		return NULL;
+	char *utf = mai_sjis2utf(raw, len);
+	if (!utf)
+		return NULL;
+	if (!utf[0]) {
+		free(utf);
+		return NULL;
+	}
+
+	char *translated = NULL;
+	ohos_ai_translate_cb_t cb = NULL;
+	pthread_mutex_lock(&ohos_ai_lock);
+	const char *hit = ohos_ai_cache_find_locked(utf);
+	if (hit)
+		translated = xstrdup(hit);
+	cb = ohos_ai_cb;
+	if (!translated && __atomic_load_n(&alicehub_cap_enabled, __ATOMIC_RELAXED))
+		alicehub_cap_push_locked('L', utf);
+	pthread_mutex_unlock(&ohos_ai_lock);
+
+	bool cache_only = input_get_touch_ctrl_skip() || key_is_down(VK_CONTROL) || msgskip_is_active();
+	if (!translated && cb) {
+		cb(utf);
+#ifndef __EMSCRIPTEN__
+		if (!cache_only) {
+			Uint32 start_ticks = SDL_GetTicks();
+			bool waited_significantly = false;
+			while (cb_ai_inject_is_enabled() &&
+			       !input_is_force_quit_requested() &&
+			       !vm_reset_requested() &&
+			       !input_get_touch_ctrl_skip() &&
+			       !key_is_down(VK_CONTROL) &&
+			       !msgskip_is_active()) {
+				Uint32 elapsed = (Uint32)(SDL_GetTicks() - start_ticks);
+				if (elapsed >= 15000U)
+					break;
+				SDL_PumpEvents();
+				if (SDL_HasEvent(SDL_QUIT) || input_is_force_quit_requested() || vm_reset_requested())
+					break;
+
+				Uint32 remain_ms = 15000U - elapsed;
+				Uint32 slice_ms = remain_ms < 50U ? remain_ms : 50U;
+				struct timespec ts;
+				clock_gettime(CLOCK_REALTIME, &ts);
+				ts.tv_nsec += (long)slice_ms * 1000000L;
+				if (ts.tv_nsec >= 1000000000L) {
+					ts.tv_sec += ts.tv_nsec / 1000000000L;
+					ts.tv_nsec %= 1000000000L;
+				}
+
+				pthread_mutex_lock(&ohos_ai_lock);
+				const char *ready = ohos_ai_cache_find_locked(utf);
+				bool has_cb = (ohos_ai_cb != NULL);
+				if (!ready && has_cb && cb_ai_inject_is_enabled() &&
+				    !input_is_force_quit_requested() && !vm_reset_requested()) {
+					(void)pthread_cond_timedwait(&ohos_ai_cond, &ohos_ai_lock, &ts);
+					ready = ohos_ai_cache_find_locked(utf);
+					has_cb = (ohos_ai_cb != NULL);
+				}
+				if (ready)
+					translated = xstrdup(ready);
+				pthread_mutex_unlock(&ohos_ai_lock);
+
+				if ((Uint32)(SDL_GetTicks() - start_ticks) >= 20U)
+					waited_significantly = true;
+				if (translated || !has_cb)
+					break;
+			}
+			if (waited_significantly)
+				input_drain_stale_taps_after_wait();
+		}
+#else
+		(void)cache_only;
+#endif
+	}
+
+	free(utf);
+	if (!translated || !translated[0]) {
+		free(translated);
+		return NULL;
+	}
+	char *encoded = sys4_utf8_to_vm_inject(translated, strlen(translated));
+	free(translated);
+	struct string *result = (encoded && encoded[0]) ? make_string(encoded, strlen(encoded)) : NULL;
+	free(encoded);
+	return result;
+}
+
+static void cb_ai_inject_prefetch_vm_strings(struct string **msgs, int start_idx, int nr_messages)
+{
+	if (!msgs || start_idx < 0 || start_idx >= nr_messages ||
+	    !__atomic_load_n(&ohos_ai_prefetch, __ATOMIC_RELAXED) ||
+	    !cb_ai_inject_is_enabled())
+		return;
+	if (input_get_touch_ctrl_skip() || key_is_down(VK_CONTROL) || msgskip_is_active())
+		return;
+	Uint32 now = SDL_GetTicks();
+	pthread_mutex_lock(&ohos_ai_lock);
+	ohos_ai_translate_cb_t cb = ohos_ai_cb;
+	bool cap = __atomic_load_n(&alicehub_cap_enabled, __ATOMIC_RELAXED) != 0;
+	bool dup = (msgs == ohos_prefetch_last_msgs &&
+	            start_idx == ohos_prefetch_last_start &&
+	            (Uint32)(now - ohos_prefetch_last_ticks) < 3000U);
+	if ((cb || cap) && !dup) {
+		ohos_prefetch_last_msgs = msgs;
+		ohos_prefetch_last_start = start_idx;
+		ohos_prefetch_last_ticks = now;
+	}
+	pthread_mutex_unlock(&ohos_ai_lock);
+	if ((!cb && !cap) || dup)
+		return;
+
+	int sent = 0;
+	for (int i = start_idx; i < nr_messages && i < start_idx + 16 && sent < 8; i++) {
+		struct string *s = msgs[i];
+		if (!s || s->size <= 0)
+			continue;
+		char *u = mai_sjis2utf(s->text, (size_t)s->size);
+		if (!u)
+			continue;
+		size_t ulen = strlen(u);
+		if (ulen > 0 && ulen <= 1500) {
+			pthread_mutex_lock(&ohos_ai_lock);
+			bool cached = (ohos_ai_cache_find_locked(u) != NULL);
+			if (!cached && cap && !cb)
+				alicehub_cap_push_locked('P', u);
+			pthread_mutex_unlock(&ohos_ai_lock);
+			if (!cached) {
+				if (cb)
+					cb(u);
+				sent++;
+			}
+		}
+		free(u);
+	}
+}
+
+#if !defined(_WIN32) && !defined(ALICEHUB_DESKTOP_POSIX) && !defined(__ANDROID__)
+bool text_capture_is_enabled(void)
+{
+	return cb_ai_capture_is_enabled();
+}
+
+void text_capture_push_vm_string(const char *raw, size_t len)
+{
+	cb_ai_capture_push_vm_string(raw, len);
+}
+
+bool text_inject_is_enabled(void)
+{
+	return cb_ai_inject_is_enabled();
+}
+
+struct string *text_inject_translate_vm_string(const char *raw, size_t len)
+{
+	return cb_ai_inject_translate_vm_string(raw, len);
+}
+
+void text_inject_prefetch_vm_strings(struct string **msgs, int start_idx, int nr_messages)
+{
+	cb_ai_inject_prefetch_vm_strings(msgs, start_idx, nr_messages);
+}
+#endif
+#endif
+
+#if defined(_WIN32) || defined(ALICEHUB_DESKTOP_POSIX)
+bool text_capture_is_enabled(void)
+{
+	if (alicehub_translation_mode() == 'S')
+		return true;
+#if ALICEHUB_XSYS4_CALLBACK_AI
+	return cb_ai_capture_is_enabled();
+#else
+	return false;
+#endif
+}
+
+void text_capture_push_vm_string(const char *raw, size_t len)
+{
+	if (alicehub_translation_mode() == 'S') {
+		char *utf8 = mai_sjis2utf(raw, len);
+		alicehub_translation_request('S', utf8, NULL);
+		free(utf8);
+		return;
+	}
+#if ALICEHUB_XSYS4_CALLBACK_AI
+	cb_ai_capture_push_vm_string(raw, len);
+#endif
+}
+
+bool text_inject_is_enabled(void)
+{
+	if (alicehub_translation_mode() == 'I')
+		return true;
+#if ALICEHUB_XSYS4_CALLBACK_AI
+	return cb_ai_inject_is_enabled();
+#else
+	return false;
+#endif
+}
+
+static bool pump_translation_events(void)
+{
+	SDL_PumpEvents();
+	return !SDL_HasEvent(SDL_QUIT);
+}
+
+struct string *text_inject_translate_vm_string(const char *raw, size_t len)
+{
+	if (alicehub_translation_mode() == 'I') {
+		char *utf8 = mai_sjis2utf(raw, len);
+		char *translated = alicehub_translation_request(
+			key_is_down(VK_CONTROL) || msgskip_is_active() ? 'C' : 'I', utf8, pump_translation_events);
+		free(utf8);
+		if (!translated)
+			return NULL;
+		char *encoded = sys4_utf8_to_vm_inject(translated, strlen(translated));
+		free(translated);
+		struct string *result = encoded && *encoded ? make_string(encoded, strlen(encoded)) : NULL;
+		free(encoded);
+		return result;
+	}
+#if ALICEHUB_XSYS4_CALLBACK_AI
+	return cb_ai_inject_translate_vm_string(raw, len);
+#else
+	return NULL;
+#endif
+}
+
+static struct string **desktop_prefetch_last_msgs = NULL;
+static int desktop_prefetch_last_start = -1;
+static Uint32 desktop_prefetch_last_ticks = 0;
+
+void text_inject_prefetch_vm_strings(struct string **msgs, int start_idx, int nr_messages)
+{
+	if (alicehub_translation_mode() != 'I') {
+#if ALICEHUB_XSYS4_CALLBACK_AI
+		cb_ai_inject_prefetch_vm_strings(msgs, start_idx, nr_messages);
+#endif
+		return;
+	}
+	if (!msgs || start_idx < 0 || start_idx >= nr_messages)
+		return;
+	if (key_is_down(VK_CONTROL) || msgskip_is_active())
+		return;
+	Uint32 now = SDL_GetTicks();
+	if (msgs == desktop_prefetch_last_msgs &&
+	    start_idx == desktop_prefetch_last_start &&
+	    (Uint32)(now - desktop_prefetch_last_ticks) < 3000U)
+		return;
+
+	char payload[ALICEHUB_TRANSLATION_MAX + 1];
+	size_t off = 0;
+	int count = 0;
+	for (int i = start_idx; i < nr_messages && i < start_idx + 48 && count < 24; i++) {
+		struct string *s = msgs[i];
+		if (!s || s->size <= 0)
+			continue;
+		char *u = mai_sjis2utf(s->text, (size_t)s->size);
+		if (!u)
+			continue;
+		size_t ulen = strlen(u);
+		if (ulen == 0 || ulen > 1500) {
+			free(u);
+			continue;
+		}
+		size_t need = ulen + (count > 0 ? 1 : 0);
+		if (off + need > ALICEHUB_TRANSLATION_MAX) {
+			free(u);
+			break;
+		}
+		if (count > 0)
+			payload[off++] = (char)0x1e;
+		memcpy(payload + off, u, ulen);
+		off += ulen;
+		free(u);
+		count++;
+	}
+	if (count == 0 || off == 0)
+		return;
+	payload[off] = '\0';
+	desktop_prefetch_last_msgs = msgs;
+	desktop_prefetch_last_start = start_idx;
+	desktop_prefetch_last_ticks = now;
+	alicehub_translation_request('P', payload, NULL);
+}
+#endif
+
 #ifdef __ANDROID__
 #define TEXT_CAPTURE_RING_CAP 64
 #define TEXT_CAPTURE_ENTRY_MAX 4096
@@ -1202,6 +2418,7 @@ struct text_capture_entry {
 
 static int text_capture_enabled = 0;
 static int text_inject_enabled = 0;
+static int text_prefetch_enabled = 0;
 static JavaVM *text_inject_jvm = NULL;
 static jclass text_inject_bridge_cls = NULL;
 static jmethodID text_inject_mid = NULL;
@@ -1364,13 +2581,24 @@ struct string *text_inject_translate_vm_string(const char *raw, size_t len)
 static struct string **text_inject_last_prefetch_msgs = NULL;
 static int text_inject_last_prefetch_start = -1;
 static Uint32 text_inject_last_prefetch_ticks = 0;
+static uint32_t text_inject_prefetch_epoch = 0;
+static uint32_t text_inject_seen_prefetch_epoch = 0;
 
 void text_inject_prefetch_vm_strings(struct string **msgs, int start_idx, int nr_messages)
 {
-	if (!msgs || start_idx < 0 || start_idx >= nr_messages || !text_inject_is_enabled())
+	if (!msgs || start_idx < 0 || start_idx >= nr_messages ||
+	    !__atomic_load_n(&text_prefetch_enabled, __ATOMIC_RELAXED))
 		return;
 	if (input_get_touch_ctrl_skip() || key_is_down(VK_CONTROL) || msgskip_is_active())
 		return;
+
+	uint32_t cur_epoch = __atomic_load_n(&text_inject_prefetch_epoch, __ATOMIC_ACQUIRE);
+	if (cur_epoch != text_inject_seen_prefetch_epoch) {
+		text_inject_seen_prefetch_epoch = cur_epoch;
+		text_inject_last_prefetch_msgs = NULL;
+		text_inject_last_prefetch_start = -1;
+		text_inject_last_prefetch_ticks = 0;
+	}
 
 	// Deduplicate only exact same start_idx within 3s; Kotlin manages sliding-window
 	// watermarks and coalescing so no lookahead window is ever silently dropped.
@@ -1537,7 +2765,7 @@ Java_io_github_kichikuou_xsystem4_AiTranslateBridge_nativeSetTextCaptureEnabled(
 
 JNIEXPORT void JNICALL
 Java_io_github_kichikuou_xsystem4_AiTranslateBridge_nativeSetInjectEnabled(
-		JNIEnv *env, jclass clazz, jboolean enabled)
+		JNIEnv *env, jclass clazz, jboolean enabled, jboolean prefetch_enabled)
 {
 	pthread_mutex_lock(&text_inject_jni_lock);
 	if (!text_inject_jvm) {
@@ -1575,8 +2803,8 @@ Java_io_github_kichikuou_xsystem4_AiTranslateBridge_nativeSetInjectEnabled(
 		}
 	}
 	pthread_mutex_unlock(&text_inject_jni_lock);
-	text_inject_last_prefetch_msgs = NULL;
-	text_inject_last_prefetch_start = -1;
+	__atomic_add_fetch(&text_inject_prefetch_epoch, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&text_prefetch_enabled, prefetch_enabled == JNI_TRUE, __ATOMIC_RELEASE);
 	__atomic_store_n(&text_inject_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
 }
 
@@ -1651,3 +2879,5 @@ Java_io_github_kichikuou_xsystem4_FontStatusBridge_nativeGetFontStatus(JNIEnv *e
 	return (jint)gfx_user_font_status();
 }
 #endif
+
+/* Callback-based AI translation now lives in ALICEHUB_XSYS4_CALLBACK_AI above. */

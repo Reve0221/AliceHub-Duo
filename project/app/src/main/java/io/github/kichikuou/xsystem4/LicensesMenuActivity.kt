@@ -38,7 +38,12 @@ class LicensesMenuActivity : ThemedActivity() {
             Entry("minimp3", "minimp3", "https://github.com/lieff/minimp3", "CC0-1.0"),
             Entry("cglm", "cglm", "https://github.com/recp/cglm", "MIT"),
             Entry("FreeType", "freetype", "https://freetype.org/", "FTL / GPL-2.0"),
+            Entry("FFmpeg", "FFmpeg", "https://ffmpeg.org/", "LGPL-2.1+"),
             Entry("libarchive", "libarchive", "https://www.libarchive.org/", "BSD-2-Clause"),
+            Entry("mbedTLS", "mbedtls", "https://www.trustedfirmware.org/projects/mbed-tls/", "Apache-2.0"),
+            Entry("libsmb2", "libsmb2", "https://github.com/sahlberg/libsmb2", "LGPL-2.1"),
+            Entry("libnfs", "libnfs", "https://github.com/sahlberg/libnfs", "LGPL-2.1"),
+            Entry("libssh2", "libssh2", "https://libssh2.org/", "BSD-3-Clause"),
             Entry("XZ Utils (liblzma)", "xz", "https://tukaani.org/xz/", "0BSD"),
             Entry("zlib", "zlib", "https://zlib.net/", "zlib"),
             Entry("libdeflate", "libdeflate", "https://github.com/ebiggers/libdeflate", "MIT"),
@@ -65,6 +70,7 @@ class LicensesMenuActivity : ThemedActivity() {
 
             // Android runtime libraries
             Entry("Kotlin Standard Library & Coroutines", "kotlin", "https://kotlinlang.org/", "Apache-2.0"),
+            Entry("commonmark-java", "commonmark", "https://github.com/commonmark/commonmark-java", "BSD-2-Clause"),
 
             // Bundled fonts
             Entry("VL Gothic Regular", "VL-Gothic-Regular", "http://vlgothic.dicey.org/", "BSD / M+"),

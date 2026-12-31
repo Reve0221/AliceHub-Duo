@@ -3,7 +3,6 @@ package io.github.kichikuou.xsystem4
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.Dialog
-import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Bundle
 import android.view.LayoutInflater
@@ -64,6 +63,7 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
     private var selectedGroup: String = ""
     private var userPickedGroup: Boolean = false
     private var renderedGroupKey: String? = null
+    private var appliedAccentColor: Int? = null
     private var isLoadingCatalog: Boolean = false
     private var catalogLoadError: Boolean = false
 
@@ -73,6 +73,7 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         if (::descriptor.isInitialized) descriptor.accentColor else null
 
     private fun <T : Dialog> trackDialog(dlg: T): T {
+        HighRefreshRate.apply(dlg)
         if (dlg is AlertDialog && ::descriptor.isInitialized) {
             UiKit.tintAlertDialog(dlg, descriptor.accentColor)
         }
@@ -101,6 +102,12 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
             }
         }
     }
+
+    private fun isOnlineModCatalogEnabled(): Boolean =
+        ::descriptor.isInitialized &&
+            descriptor.supportsOnlineMod &&
+            descriptor.effectiveOverlayCdnUrl != null &&
+            AppSettings.isOnlineInstallEnabled(this)
 
     private fun isInstallingCurrentTarget(): Boolean {
         if (!::gameList.isInitialized) return false
@@ -158,6 +165,7 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
 
         adapter = ModReleaseAdapter()
         listView.adapter = adapter
+        applyThemeAccent(descriptor.accentColor)
 
         findViewById<View>(R.id.btn_mod_mgr_switch_game).setOnClickListener {
             showSwitchGameDialog()
@@ -171,6 +179,12 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         findViewById<View>(R.id.btn_mod_mgr_restore).setOnClickListener {
             confirmRestoreVanilla()
         }
+        findViewById<View>(R.id.mod_mgr_uid_card).setOnClickListener {
+            openRance10UidManager()
+        }
+        findViewById<View>(R.id.btn_mod_mgr_uid_open).setOnClickListener {
+            openRance10UidManager()
+        }
 
         listView.setOnItemClickListener { _, _, pos, _ ->
             val index = pos - listView.headerViewsCount
@@ -180,10 +194,18 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         }
 
         handleRestoreDialogIntent(intent)
-        if (AppSettings.isOnlineInstallEnabled(this)) {
+        if (isOnlineModCatalogEnabled()) {
             loadCatalog()
         } else {
             updateUi()
+        }
+    }
+
+    override fun onPostCreate(savedInstanceState: Bundle?) {
+        super.onPostCreate(savedInstanceState)
+        if (::descriptor.isInitialized) {
+            appliedAccentColor = null
+            applyThemeAccent(descriptor.accentColor)
         }
     }
 
@@ -233,7 +255,7 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
             userPickedGroup = false
             renderedGroupKey = null
             catalogLoadError = false
-            if (AppSettings.isOnlineInstallEnabled(this)) {
+            if (isOnlineModCatalogEnabled()) {
                 loadCatalog()
             }
         }
@@ -272,7 +294,7 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
             return
         }
         gameList.observer = this
-        val onlineEnabled = AppSettings.isOnlineInstallEnabled(this)
+        val onlineEnabled = isOnlineModCatalogEnabled()
         if (!onlineEnabled) {
             catalogLoadGen++
             catalogJob?.cancel()
@@ -414,7 +436,8 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
     }
 
     private fun loadCatalog() {
-        if (!AppSettings.isOnlineInstallEnabled(this)) {
+        val rawCdnBaseUrl = if (isOnlineModCatalogEnabled()) descriptor.effectiveOverlayCdnUrl else null
+        if (rawCdnBaseUrl == null) {
             catalogLoadGen++
             catalogJob?.cancel()
             catalogJob = null
@@ -434,9 +457,7 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         catalogLoadError = false
         updateUi()
 
-        val cdnBaseUrl = AppSettings.canonicalCdnUrl(
-            descriptor.effectiveOverlayCdnUrl ?: OnlineInstaller.RANCE10_CDN_URL
-        )
+        val cdnBaseUrl = AppSettings.canonicalCdnUrl(rawCdnBaseUrl)
         val catalogRelPath = descriptor.overlayCatalogRelPath
         catalogJob = scope.launch {
             try {
@@ -502,6 +523,29 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         }
     }
 
+    private fun applyThemeAccent(accent: Int) {
+        if (appliedAccentColor == accent) return
+        appliedAccentColor = accent
+        findViewById<View>(R.id.mod_mgr_header_card)?.background =
+            UiKit.accentCard(this, accent, R.dimen.ui_radius_card, clickable = false)
+        findViewById<View>(R.id.mod_mgr_uid_card)?.background =
+            UiKit.accentCard(this, accent, R.dimen.ui_radius_card, clickable = true)
+        findViewById<Button>(R.id.btn_mod_mgr_update)?.let {
+            UiKit.styleFilledAccentButton(it, accent)
+        }
+        for (id in intArrayOf(
+            R.id.btn_mod_mgr_local,
+            R.id.btn_mod_mgr_switch_game,
+            R.id.btn_mod_mgr_uid_open
+        )) {
+            findViewById<Button>(id)?.let { UiKit.styleTonalAccentButton(it, accent) }
+        }
+        if (::adapter.isInitialized) {
+            adapter.accentColor = accent
+        }
+        renderedGroupKey = null
+    }
+
     private fun renderGroupTabs(groups: List<String>, visible: Boolean, enabled: Boolean) {
         val container = findViewById<LinearLayout>(R.id.mod_mgr_group_tabs) ?: return
         if (!visible || groups.size <= 1) {
@@ -513,7 +557,8 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
             return
         }
         container.visibility = View.VISIBLE
-        val renderKey = "${groups.joinToString("\u0001")}|$selectedGroup|$enabled"
+        val accent = descriptor.accentColor
+        val renderKey = "${groups.joinToString("\u0001")}|$selectedGroup|$enabled|$accent"
         if (renderedGroupKey == renderKey && container.childCount == groups.size) {
             return
         }
@@ -530,6 +575,11 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
             val btn = Button(this, null, 0, styleRes).apply {
                 text = group
                 isEnabled = enabled
+                if (isSelected) {
+                    UiKit.styleFilledAccentButton(this, accent)
+                } else {
+                    UiKit.styleTonalAccentButton(this, accent)
+                }
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
                     if (i > 0) marginStart = gap
                 }
@@ -547,7 +597,8 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
 
     private fun updateUi() {
         val target = currentTarget ?: return
-        val onlineEnabled = AppSettings.isOnlineInstallEnabled(this)
+        applyThemeAccent(descriptor.accentColor)
+        val onlineEnabled = isOnlineModCatalogEnabled()
         val hasMod = gameList.hasInstalledMod(target)
         val installed = gameList.getInstalledModInfo(target)
         val groups = availableGroups()
@@ -620,6 +671,8 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
             btnRestore.requestLayout()
         }
         btnRestore.isEnabled = canRestore && !isBusy
+
+        updateUidCard(target, isBusy)
 
         renderGroupTabs(groups, visible = onlineEnabled && groups.size > 1, enabled = !isBusy)
 
@@ -695,7 +748,9 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         }
 
         val emptyView = findViewById<TextView>(R.id.mod_mgr_empty_view)
-        if (visible.isEmpty()) {
+        if (!descriptor.supportsOnlineMod) {
+            emptyView.visibility = View.GONE
+        } else if (visible.isEmpty()) {
             emptyView.visibility = View.VISIBLE
             val label = when {
                 !onlineEnabled -> getString(R.string.mod_mgr_online_disabled)
@@ -713,6 +768,47 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
         }
 
         adapter.rebuild(visible)
+    }
+
+    private fun isRance10UidSupported(): Boolean =
+        targetGameId == GameCatalog.ID_RANCE10 && !isCnPatch
+
+    private fun updateUidCard(target: Item, isBusy: Boolean) {
+        val card = findViewById<View>(R.id.mod_mgr_uid_card) ?: return
+        if (!isRance10UidSupported()) {
+            card.visibility = View.GONE
+            return
+        }
+        card.visibility = View.VISIBLE
+        val state = Rance10UidManager.readState(target.path)
+        val valueView = findViewById<TextView>(R.id.mod_mgr_uid_value)
+        val statusView = findViewById<TextView>(R.id.mod_mgr_uid_status)
+
+        valueView.text = when {
+            state.isLaunchConfigConflict -> getString(R.string.mod_mgr_uid_conflict)
+            state.uid != null -> getString(R.string.mod_mgr_uid_value_format, state.uid)
+            state.isMalformedUidFile -> getString(R.string.mod_mgr_uid_malformed)
+            else -> getString(R.string.mod_mgr_uid_unset)
+        }
+        statusView.text = when {
+            state.isBoundLocally -> getString(R.string.mod_mgr_uid_bind_cached, state.boundUid ?: "")
+            state.boundUid != null -> getString(R.string.mod_mgr_uid_bind_mismatch, state.boundUid)
+            else -> getString(R.string.mod_mgr_uid_bind_none)
+        }
+        card.isEnabled = !isBusy
+        findViewById<Button>(R.id.btn_mod_mgr_uid_open).isEnabled = !isBusy
+    }
+
+    private fun openRance10UidManager() {
+        if (!isRance10UidSupported()) return
+        if (gameList.installState is InstallState.Installing || gameList.isRestoringMod) return
+        val target = currentTarget ?: return
+        startActivity(
+            Intent(this, Rance10UidManagerActivity::class.java).apply {
+                putExtra(Rance10UidManagerActivity.EXTRA_GAME_PATH, target.path.path)
+                putExtra(Rance10UidManagerActivity.EXTRA_GAME_ID, targetGameId)
+            }
+        )
     }
 
     private fun showOtherInstallBusyToast() {
@@ -787,48 +883,28 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
                 .setItems(options) { _, which ->
                     when (which) {
                         0 -> {
-                            val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                                addCategory(Intent.CATEGORY_OPENABLE)
-                                type = "*/*"
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
                             val chooseTitle = getString(
                                 if (isCnPatch) R.string.cn_patch_choose_zip else R.string.mod_choose_zip
                             )
-                            try {
-                                startActivityForResult(
-                                    Intent.createChooser(i, chooseTitle),
-                                    REQ_MOD_LOCAL_ARCHIVE
-                                )
-                            } catch (_: ActivityNotFoundException) {
-                                Toast.makeText(
+                            if (!DocumentPickerLauncher.launch(
                                     this,
-                                    GamepadBridge.tr(
-                                        this,
-                                        "未找到可用的文件选择器",
-                                        "ファイルピッカーが見つかりません",
-                                        "No file picker available"
-                                    ),
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                                    REQ_MOD_LOCAL_ARCHIVE,
+                                    allowMultiple = false,
+                                    fallbackChooserTitle = chooseTitle
+                                )
+                            ) {
+                                DocumentPickerLauncher.showUnavailable(this)
                             }
                         }
                         1 -> {
-                            try {
-                                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }, REQ_MOD_LOCAL_DIR)
-                            } catch (_: ActivityNotFoundException) {
-                                Toast.makeText(
+                            if (!FolderPickerLauncher.launch(
                                     this,
-                                    GamepadBridge.tr(
-                                        this,
-                                        "未找到可用的文件夹选择器",
-                                        "フォルダピッカーが見つかりません",
-                                        "No folder picker available"
-                                    ),
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                                    REQ_MOD_LOCAL_DIR,
+                                    allowWrite = false,
+                                    persistable = false
+                                )
+                            ) {
+                                FolderPickerLauncher.showUnavailable(this)
                             }
                         }
                     }
@@ -849,6 +925,7 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
             }
             return
         }
+        if (!isOnlineModCatalogEnabled()) return
         if (catalogLoadError && releases.isEmpty()) {
             loadCatalog()
             return
@@ -920,6 +997,7 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
                     "Restoring vanilla files…"
                 )
                 show()
+                UiKit.tintProgressDialog(this, descriptor.accentColor)
             }
             scope.launch {
                 while (gameList.isRestoringMod) {
@@ -1101,7 +1179,7 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
     }
 
     private fun executeSteps(steps: List<ModReleaseEntry>) {
-        if (!AppSettings.isOnlineInstallEnabled(this)) return
+        if (!isOnlineModCatalogEnabled()) return
         if (steps.isEmpty() || gameList.installState is InstallState.Installing || gameList.isRestoringMod) return
         ensureGameNotRunning(this) {
             InstallForegroundService.requestNotificationPermissionIfNeeded(this)
@@ -1233,6 +1311,7 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
                     gameList.cancelInstall()
                 }
                 show()
+                UiKit.tintProgressDialog(this, descriptor.accentColor)
             }
         }
         val dlg = progressDialog ?: return
@@ -1277,9 +1356,13 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
 
         private inner class ViewHolder(
             val title: TextView,
+            val chip1: TextView?,
+            val chip2: TextView?,
+            val chip3: TextView?,
             val meta: TextView
         )
 
+        var accentColor: Int? = null
         private val inflater: LayoutInflater = LayoutInflater.from(this@ModManagerActivity)
         private var rows: List<BoundRow> = emptyList()
 
@@ -1358,6 +1441,9 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
                 view = inflater.inflate(R.layout.list_item_entry, parent, false)
                 holder = ViewHolder(
                     title = view.findViewById(R.id.title),
+                    chip1 = view.findViewById(R.id.chip1),
+                    chip2 = view.findViewById(R.id.chip2),
+                    chip3 = view.findViewById(R.id.chip3),
                     meta = view.findViewById(R.id.meta)
                 )
                 view.tag = holder
@@ -1365,6 +1451,15 @@ class ModManagerActivity : ThemedActivity(), GameListObserver, GameAccentHost {
             val row = rows[position]
             holder.title.text = row.entry.version
             UiKit.bindChips(view, row.tags)
+            val customAccent = accentColor
+            if (customAccent != null) {
+                val chipViews = arrayOf(holder.chip1, holder.chip2, holder.chip3)
+                for ((idx, tag) in row.tags.withIndex()) {
+                    if (tag.tone == UiKit.Tone.PRIMARY) {
+                        chipViews.getOrNull(idx)?.let { UiKit.styleAccentChip(it, customAccent) }
+                    }
+                }
+            }
             holder.meta.text = row.metaText
             return view
         }

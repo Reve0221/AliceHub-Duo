@@ -14,6 +14,12 @@
     native <methods>;
 }
 
+# libxsystem4 returns the completed sample buffer to the SDL Activity by name.
+-keepclassmembers class io.github.kichikuou.xsystem4.System4RenderActivity {
+    public void onRenderTestComplete(int[], java.lang.String);
+    public void onRenderTestPhase(int);
+}
+
 # XSystem4Activity methods invoked from native engines (xsystem35, system3) via JNI GetMethodID.
 -keepclassmembers class io.github.kichikuou.xsystem4.XSystem4Activity {
     public java.lang.String inputString(java.lang.String, int);
@@ -46,4 +52,16 @@
     public static byte[] beginTranslateForInject(byte[], boolean);
     public static byte[] pollTranslateForInject(byte[]);
     public static void prefetchBatchForInject(byte[], boolean);
+}
+
+# HttpDownloaderBridge JNI callbacks invoked from xsystem4 HTTPDownloader HLL via GetStaticMethodID.
+-keep class io.github.kichikuou.xsystem4.HttpDownloaderBridge {
+    public static byte[] request(int, byte[], byte[]);
+    public static void cancel(int);
+}
+
+# Android 15 (API 35) invokes Service.onTimeout(int, int) on dataSync FGS timeout;
+# preserve it when compiling against API 34 so R8 does not strip or obfuscate it.
+-keepclassmembers class io.github.kichikuou.xsystem4.InstallForegroundService {
+    public void onTimeout(int, int);
 }

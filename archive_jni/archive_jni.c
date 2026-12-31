@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <locale.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -327,8 +328,126 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len, int *out_errno)
 struct extracted_path {
 	char *name;
 	char *path;
+	uint64_t hash;
 	struct extracted_path *next;
 };
+
+struct extracted_path_table {
+	struct extracted_path **buckets;
+	size_t bucket_count;
+	size_t count;
+};
+
+static uint64_t hash_string_fnv1a(const char *s)
+{
+	uint64_t h = 14695981039346656037ULL;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		h ^= (uint64_t)(*p);
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static struct extracted_path *extracted_table_find(
+	const struct extracted_path_table *table, const char *name)
+{
+	if (!table || !table->buckets || table->bucket_count == 0 || !name)
+		return NULL;
+	uint64_t h = hash_string_fnv1a(name);
+	size_t idx = (size_t)(h & (uint64_t)(table->bucket_count - 1));
+	struct extracted_path *node = table->buckets[idx];
+	while (node) {
+		if (node->hash == h && strcmp(node->name, name) == 0)
+			return node;
+		node = node->next;
+	}
+	return NULL;
+}
+
+static int extracted_table_grow(struct extracted_path_table *table, size_t new_buckets)
+{
+	struct extracted_path **nb = calloc(new_buckets, sizeof(*nb));
+	if (!nb)
+		return -1;
+	if (table->buckets) {
+		for (size_t i = 0; i < table->bucket_count; i++) {
+			struct extracted_path *node = table->buckets[i];
+			while (node) {
+				struct extracted_path *next = node->next;
+				size_t idx = (size_t)(node->hash & (uint64_t)(new_buckets - 1));
+				node->next = nb[idx];
+				nb[idx] = node;
+				node = next;
+			}
+		}
+		free(table->buckets);
+	}
+	table->buckets = nb;
+	table->bucket_count = new_buckets;
+	return 0;
+}
+
+/* Takes ownership of name and path on success (returns 0).
+ * Returns -1 on allocation failure without freeing either pointer. */
+static int extracted_table_insert(
+	struct extracted_path_table *table, char *name, char *path)
+{
+	uint64_t h = hash_string_fnv1a(name);
+	if (table->buckets && table->bucket_count > 0) {
+		size_t idx = (size_t)(h & (uint64_t)(table->bucket_count - 1));
+		struct extracted_path *existing = table->buckets[idx];
+		while (existing) {
+			if (existing->hash == h && strcmp(existing->name, name) == 0) {
+				free(existing->path);
+				existing->path = path;
+				free(name);
+				return 0;
+			}
+			existing = existing->next;
+		}
+	}
+
+	if (table->bucket_count == 0) {
+		if (extracted_table_grow(table, 256) < 0)
+			return -1;
+	} else if (table->count >= (table->bucket_count / 4) * 3 &&
+		table->bucket_count <= (SIZE_MAX / 2) / sizeof(*table->buckets)) {
+		if (extracted_table_grow(table, table->bucket_count * 2) < 0)
+			return -1;
+	}
+
+	struct extracted_path *node = malloc(sizeof(*node));
+	if (!node)
+		return -1;
+	size_t idx = (size_t)(h & (uint64_t)(table->bucket_count - 1));
+	node->name = name;
+	node->path = path;
+	node->hash = h;
+	node->next = table->buckets[idx];
+	table->buckets[idx] = node;
+	table->count++;
+	return 0;
+}
+
+static void extracted_table_free(struct extracted_path_table *table)
+{
+	if (!table || !table->buckets)
+		return;
+	for (size_t i = 0; i < table->bucket_count; i++) {
+		struct extracted_path *node = table->buckets[i];
+		while (node) {
+			struct extracted_path *next = node->next;
+			free(node->name);
+			free(node->path);
+			free(node);
+			node = next;
+		}
+	}
+	free(table->buckets);
+	table->buckets = NULL;
+	table->bucket_count = 0;
+	table->count = 0;
+}
 
 static int copy_link_target(const char *source, const char *destination)
 {
@@ -515,9 +634,10 @@ Java_io_github_kichikuou_xsystem4_ArchiveExtractor_nativeExtractFd(
 	archive_read_support_filter_all(a);
 
 	int extracted_files = -1;
-	struct extracted_path *paths = NULL;
+	struct extracted_path_table paths = {0};
 	char *pending_path = NULL;
 	int out_fd = -1;
+	bool unlink_pending = false;
 	uint8_t *io_buf = malloc(ARCHIVE_JNI_IO_BUF_SIZE);
 	if (!io_buf) {
 		throw_io_exception(env, "Out of memory allocating extraction write buffer");
@@ -563,7 +683,7 @@ Java_io_github_kichikuou_xsystem4_ArchiveExtractor_nativeExtractFd(
 		}
 
 		int fmt_base = archive_format(a) & ARCHIVE_FORMAT_BASE_MASK;
-		int track_hardlinks = (fmt_base != ARCHIVE_FORMAT_ZIP);
+		int track_hardlinks = (fmt_base != ARCHIVE_FORMAT_ZIP && fmt_base != ARCHIVE_FORMAT_7ZIP);
 
 		mode_t ft = archive_entry_filetype(entry);
 		if (ft == AE_IFDIR || (ft != AE_IFREG && ft != 0)) {
@@ -678,8 +798,7 @@ Java_io_github_kichikuou_xsystem4_ArchiveExtractor_nativeExtractFd(
 				throw_io_exception(env, "Invalid or escaping archive hard link target");
 				goto cleanup;
 			}
-			struct extracted_path *source = paths;
-			while (source && strcmp(source->name, target)) source = source->next;
+			struct extracted_path *source = extracted_table_find(&paths, target);
 			free(target);
 			if (!source) {
 				throw_io_exception(env, "Archive hard link target was not previously extracted");
@@ -688,9 +807,13 @@ Java_io_github_kichikuou_xsystem4_ArchiveExtractor_nativeExtractFd(
 			if (replace_hard_link(source->path, pending_path) != 0) {
 				int link_error = errno;
 				char msg[512];
-				snprintf(msg, sizeof(msg), "Cannot create archive hard link: %s%s",
-					(link_error == ENOSPC || link_error == EDQUOT) ? "ENOSPC: " : "",
-					strerror(link_error));
+				if (link_error == ENOSPC || link_error == EDQUOT) {
+					snprintf(msg, sizeof(msg), "ENOSPC: Cannot create archive hard link: %s",
+						strerror(link_error));
+				} else {
+					snprintf(msg, sizeof(msg), "Cannot create archive hard link: %s",
+						strerror(link_error));
+				}
 				throw_io_exception(env, msg);
 				goto cleanup;
 			}
@@ -712,6 +835,7 @@ Java_io_github_kichikuou_xsystem4_ArchiveExtractor_nativeExtractFd(
 			throw_io_exception(env, msg);
 			goto cleanup;
 		}
+		unlink_pending = true;
 
 		const void *chunk = NULL;
 		size_t chunk_len = 0;
@@ -872,20 +996,16 @@ Java_io_github_kichikuou_xsystem4_ArchiveExtractor_nativeExtractFd(
 			throw_io_exception(env, msg);
 			goto cleanup;
 		}
+		unlink_pending = false;
 	entry_complete:;
 		if (track_hardlinks) {
 			char *name = relative_link_name(raw_path);
 			if (name) {
-				struct extracted_path *saved = malloc(sizeof(*saved));
-				if (!saved) {
+				if (extracted_table_insert(&paths, name, pending_path) != 0) {
 					free(name);
 					throw_io_exception(env, "Out of memory recording extracted archive path");
 					goto cleanup;
 				}
-				saved->name = name;
-				saved->path = pending_path;
-				saved->next = paths;
-				paths = saved;
 				pending_path = NULL;
 			}
 		}
@@ -907,19 +1027,13 @@ cleanup:
 	if (out_fd >= 0) {
 		close(out_fd);
 		out_fd = -1;
-		if (pending_path) {
-			unlink(pending_path);
-		}
+	}
+	if (unlink_pending && pending_path) {
+		unlink(pending_path);
 	}
 	free(io_buf);
 	free(pending_path);
-	while (paths) {
-		struct extracted_path *next = paths->next;
-		free(paths->name);
-		free(paths->path);
-		free(paths);
-		paths = next;
-	}
+	extracted_table_free(&paths);
 	archive_read_free(a);
 	return (jint)extracted_files;
 }

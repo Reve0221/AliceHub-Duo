@@ -147,6 +147,9 @@ static struct RE_instance *create_instance(struct RE_plugin *plugin)
 	glm_vec2_copy((vec2){1.0f, 1.0f}, instance->vertex_uv[3]);
 	glm_mat4_identity(instance->local_transform);
 	glm_mat3_identity(instance->normal_transform);
+	glm_aabb_invalidate(instance->anim_aabb);
+	glm_aabb_invalidate(instance->bone_origin_aabb);
+	glm_aabb_invalidate(instance->cull_world_aabb);
 	return instance;
 }
 
@@ -155,9 +158,12 @@ static void free_instance(struct RE_instance *instance);
 static void unload_instance(struct RE_instance *instance)
 {
 	clear_instance_mesh_hidden(instance);
-	// A billboard's motion holds frame animation state that the game can set
-	// before loading the instance data, so it must survive unloads.
-	if (instance->motion && instance->type != RE_ITYPE_BILLBOARD) {
+	// Billboard and particle-effect motions hold frame animation state that
+	// games can set before loading the instance data (e.g. Evenicle's
+	// CCharaPolyData@InitEffectData), so they must survive unloads.
+	if (instance->motion &&
+	    instance->type != RE_ITYPE_BILLBOARD &&
+	    instance->type != RE_ITYPE_PARTICLE_EFFECT) {
 		motion_free(instance->motion);
 		instance->motion = NULL;
 	}
@@ -182,8 +188,18 @@ static void unload_instance(struct RE_instance *instance)
 		instance->bone_transforms_texture = 0;
 		xfree_aligned(instance->bone_transforms);
 		instance->bone_transforms = NULL;
-		instance->bones_dirty = false;
 	}
+	instance->bones_dirty = false;
+	instance->bone_texture_dirty = false;
+	glm_aabb_invalidate(instance->anim_aabb);
+	instance->anim_aabb_valid = false;
+	glm_aabb_invalidate(instance->bone_origin_aabb);
+	instance->bone_origin_aabb_valid = false;
+	glm_aabb_invalidate(instance->cull_world_aabb);
+	instance->cull_world_aabb_valid = false;
+	instance->culled_main = false;
+	instance->culled_outline = false;
+	glm_vec4_zero(instance->bounding_sphere);
 	if (instance->billboard_frames) {
 		// No need to free the textures, they are owned by the renderer.
 		free(instance->billboard_frames);
@@ -194,6 +210,7 @@ static void unload_instance(struct RE_instance *instance)
 		RE_renderer_free_height_detector(instance->height_detector);
 		instance->height_detector = NULL;
 	}
+	instance->height_detector_failed = false;
 	if (instance->shadow_volume_instance) {
 		free_instance(instance->shadow_volume_instance);
 		instance->shadow_volume_instance = NULL;
@@ -322,16 +339,38 @@ static void init_instance_bone_texture(struct RE_instance *instance)
 	glBindTexture(GL_TEXTURE_2D, 0);
 }
 
-static void update_bones(struct RE_instance *inst)
+static void update_bounding_sphere(struct RE_instance *inst)
+{
+	if (!inst->bone_origin_aabb_valid)
+		return;
+	vec3 center;
+	glm_aabb_center(inst->bone_origin_aabb, center);
+	glm_mat4_mulv3(inst->local_transform, center, 1.0f, inst->bounding_sphere);
+	float model_scale = (inst->model && inst->model->scale > 0.0f) ? inst->model->scale : 1.0f;
+	float max_scale = fmaxf(fabsf(inst->scale[0]), fmaxf(fabsf(inst->scale[1]), fabsf(inst->scale[2]))) * model_scale;
+	inst->bounding_sphere[3] = glm_aabb_radius(inst->bone_origin_aabb) * max_scale + inst->shadow_volume_bone_radius;
+
+	struct RE_instance *shvol = inst->shadow_volume_instance;
+	if (shvol) {
+		glm_vec3_copy(inst->bounding_sphere, shvol->pos);
+		glm_vec3_broadcast(inst->bounding_sphere[3], shvol->scale);
+		RE_instance_update_local_transform(shvol);
+	}
+}
+
+static void update_bones_cpu(struct RE_instance *inst)
 {
 	if (!inst->motion || !inst->model || !inst->bone_transforms || inst->model->nr_bones <= 0)
 		return;
 
 	mat4 parent_transforms[MAX_BONES];
-	vec3 aabb[2];
-	glm_aabb_invalidate(aabb);
+	vec3 origin_aabb[2];
+	vec3 anim_aabb[2];
+	glm_aabb_invalidate(origin_aabb);
+	glm_aabb_invalidate(anim_aabb);
+	bool anim_valid = false;
 
-	// Update inst->bone_transforms.
+	// Update inst->bone_transforms (CPU only; GPU texture upload is deferred).
 	for (int i = 0; i < inst->model->nr_bones; i++) {
 		struct mot_frame mf;
 		calc_motion_frame(inst->motion, i, &mf);
@@ -350,46 +389,74 @@ static void update_bones(struct RE_instance *inst)
 		}
 		glm_mat4_copy(bone_transform, parent_transforms[i]);
 
-		glm_vec3_minv(aabb[0], bone_transform[3], aabb[0]);
-		glm_vec3_maxv(aabb[1], bone_transform[3], aabb[1]);
+		glm_vec3_minv(origin_aabb[0], bone_transform[3], origin_aabb[0]);
+		glm_vec3_maxv(origin_aabb[1], bone_transform[3], origin_aabb[1]);
+
+		float r = inst->model->bones[i].bound_radius;
+		if (r >= 0.0f) {
+			vec3 bmin = { bone_transform[3][0] - r, bone_transform[3][1] - r, bone_transform[3][2] - r };
+			vec3 bmax = { bone_transform[3][0] + r, bone_transform[3][1] + r, bone_transform[3][2] + r };
+			glm_vec3_minv(anim_aabb[0], bmin, anim_aabb[0]);
+			glm_vec3_maxv(anim_aabb[1], bmax, anim_aabb[1]);
+			anim_valid = true;
+		}
 
 		glm_mat4_mul(bone_transform, inst->model->bones[i].inverse_bind_matrix, bone_transform);
 		glm_mat4_transpose(bone_transform);  // column major -> row major
 		glm_mat3x4_copy(bone_transform, inst->bone_transforms[i]);
 	}
-	if (!inst->bone_transforms_texture) {
-		init_instance_bone_texture(inst);
-	} else {
-		glActiveTexture(GL_TEXTURE0);
-		glBindTexture(GL_TEXTURE_2D, inst->bone_transforms_texture);
-		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, inst->model->nr_bones * 3, 1, GL_RGBA, GL_FLOAT, inst->bone_transforms);
-		glBindTexture(GL_TEXTURE_2D, 0);
-	}
-	inst->bones_dirty = false;
 
-	// Update inst->bounding_sphere.
-	vec3 center;
-	glm_aabb_center(aabb, center);
+	if (inst->model->has_unweighted_vertices) {
+		glm_vec3_minv(anim_aabb[0], inst->model->unweighted_aabb[0], anim_aabb[0]);
+		glm_vec3_maxv(anim_aabb[1], inst->model->unweighted_aabb[1], anim_aabb[1]);
+		anim_valid = true;
+	}
+
+	glm_vec3_copy(anim_aabb[0], inst->anim_aabb[0]);
+	glm_vec3_copy(anim_aabb[1], inst->anim_aabb[1]);
+	inst->anim_aabb_valid = anim_valid;
+
+	glm_vec3_copy(origin_aabb[0], inst->bone_origin_aabb[0]);
+	glm_vec3_copy(origin_aabb[1], inst->bone_origin_aabb[1]);
+	inst->bone_origin_aabb_valid = true;
+
+	inst->bones_dirty = false;
+	inst->bone_texture_dirty = true;
+
+	// Update inst->bounding_sphere (and debug shadow_volume_instance if any).
 	if (inst->local_transform_needs_update)
 		RE_instance_update_local_transform(inst);
-	glm_mat4_mulv3(inst->local_transform, center, 1.0f, inst->bounding_sphere);
-	float max_scale = fmaxf(fabsf(inst->scale[0]), fmaxf(fabsf(inst->scale[1]), fabsf(inst->scale[2])));
-	inst->bounding_sphere[3] = glm_aabb_radius(aabb) * max_scale + inst->shadow_volume_bone_radius;
-
-	struct RE_instance *shvol = inst->shadow_volume_instance;
-	if (shvol) {
-		glm_vec3_copy(inst->bounding_sphere, shvol->pos);
-		glm_vec3_broadcast(inst->bounding_sphere[3], shvol->scale);
-		RE_instance_update_local_transform(shvol);
-	}
+	else
+		update_bounding_sphere(inst);
 }
 
 void RE_instance_sync_bones(struct RE_instance *inst)
 {
 	if (!inst || inst->type != RE_ITYPE_SKINNED || !inst->motion || !inst->bones_dirty)
 		return;
-	update_bones(inst);
+	update_bones_cpu(inst);
 	inst->bones_dirty = false;
+}
+
+void RE_instance_upload_bones(struct RE_instance *inst)
+{
+	if (!inst || !inst->model || !inst->bone_transforms || inst->model->nr_bones <= 0)
+		return;
+	if (!inst->bone_transforms_texture) {
+		init_instance_bone_texture(inst);
+		inst->bone_texture_dirty = false;
+		return;
+	}
+	if (!inst->bone_texture_dirty)
+		return;
+	int nr_bones = inst->model->nr_bones;
+	if (nr_bones > MAX_BONES)
+		nr_bones = MAX_BONES;
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, inst->bone_transforms_texture);
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, nr_bones * 3, 1, GL_RGBA, GL_FLOAT, inst->bone_transforms);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	inst->bone_texture_dirty = false;
 }
 
 static void reset_cached_model_cb(struct ht_slot *slot, void *data)
@@ -413,6 +480,7 @@ static void reset_instance_gl(struct RE_instance *inst, struct archive *aar, enu
 {
 	if (!inst)
 		return;
+	inst->height_detector_failed = false;
 	if (inst->bone_transforms) {
 		inst->bone_transforms_texture = 0;
 		init_instance_bone_texture(inst);
@@ -976,6 +1044,8 @@ bool RE_build_model(struct RE_plugin *plugin, int elapsed_ms)
 		struct RE_instance *inst = plugin->instances[i];
 		if (!inst)
 			continue;
+		if (inst->type == RE_ITYPE_PARTICLE_EFFECT && !inst->s3de_effect && !inst->effect)
+			continue;
 
 		float delta_frame = inst->fps * elapsed_ms / 1000.0;
 		if (inst->use_mag_speed)
@@ -985,14 +1055,11 @@ bool RE_build_model(struct RE_plugin *plugin, int elapsed_ms)
 		if (moved)
 			inst->bones_dirty = true;
 
-		if (inst->type == RE_ITYPE_SKINNED && inst->motion &&
-		    (inst->bones_dirty || !inst->bone_transforms_texture))
-			update_bones(inst);
 		inst->texture_animation_index = inst->motion ? inst->motion->texture_index : 0;
 	}
 
-	// Update particle effects in a second pass, because it uses the results of
-	// update_bones().
+	// Update particle effects in a second pass; PARTICLE_POS_UNIT_BONE syncs
+	// target bone matrices on demand via RE_instance_trans_local_pos_to_world_pos_by_bone().
 	for (int i = 0; i < plugin->nr_instances; i++) {
 		struct RE_instance *inst = plugin->instances[i];
 		if (!inst || inst->type != RE_ITYPE_PARTICLE_EFFECT)
@@ -1080,6 +1147,7 @@ bool RE_instance_set_type(struct RE_instance *instance, int type)
 	case RE_ITYPE_SKINNED:
 		break;
 	case RE_ITYPE_BILLBOARD:
+	case RE_ITYPE_PARTICLE_EFFECT:
 		if (!instance->motion) {
 			instance->motion = xcalloc(1, sizeof(struct motion));
 			instance->motion->instance = instance;
@@ -1092,8 +1160,6 @@ bool RE_instance_set_type(struct RE_instance *instance, int type)
 		}
 		break;
 	case RE_ITYPE_SPECULAR_LIGHT:
-		break;
-	case RE_ITYPE_PARTICLE_EFFECT:
 		break;
 	case RE_ITYPE_PATH_LINE:
 		break;
@@ -1238,11 +1304,16 @@ bool RE_instance_load(struct RE_instance *instance, const char *name)
 			if (instance->model)
 				ht_put(instance->plugin->model_cache, name, instance->model);
 		}
+		if (instance->model) {
+			instance->shadow_volume_bone_radius = instance->model->shadow_bone_radius;
+			instance->local_transform_needs_update = true;
+		}
 		if (instance->model && instance->model->nr_bones > 0) {
 			instance->bone_transforms = xcalloc_aligned(instance->model->nr_bones, mat3x4);
 			init_bone_transforms_identity(instance->bone_transforms, instance->model->nr_bones);
 			init_instance_bone_texture(instance);
 			instance->bones_dirty = false;
+			instance->bone_texture_dirty = false;
 		}
 		return !!instance->model;
 	case RE_ITYPE_PARTICLE_EFFECT:
@@ -1258,8 +1329,8 @@ bool RE_instance_load(struct RE_instance *instance, const char *name)
 			if (!instance->motion) {
 				instance->motion = xcalloc(1, sizeof(struct motion));
 				instance->motion->instance = instance;
-				s3de_calc_frame_range(instance->s3de_effect->s3de, instance->motion);
 			}
+			s3de_calc_frame_range(instance->s3de_effect->s3de, instance->motion);
 		} else {
 			struct pae *pae = ht_get(instance->plugin->effect_cache, name, NULL);
 			if (!pae) {
@@ -1272,8 +1343,8 @@ bool RE_instance_load(struct RE_instance *instance, const char *name)
 			if (!instance->motion) {
 				instance->motion = xcalloc(1, sizeof(struct motion));
 				instance->motion->instance = instance;
-				pae_calc_frame_range(instance->effect->pae, instance->motion);
 			}
+			pae_calc_frame_range(instance->effect->pae, instance->motion);
 		}
 		return true;
 	case RE_ITYPE_BILLBOARD:
@@ -1318,8 +1389,12 @@ bool RE_instance_load_motion(struct RE_instance *instance, const char *name)
 	if (instance->motion)
 		motion_free(instance->motion);
 	instance->motion = motion_load(name, instance, instance->plugin->aar);
-	if (instance->motion)
+	if (instance->motion) {
 		instance->bones_dirty = true;
+	} else {
+		instance->anim_aabb_valid = false;
+		instance->bone_origin_aabb_valid = false;
+	}
 	return !!instance->motion;
 }
 
@@ -1327,10 +1402,11 @@ bool RE_instance_load_next_motion(struct RE_instance *instance, const char *name
 {
 	if (!instance || !name)
 		return false;
+	bool had_next = instance->next_motion != NULL;
 	if (instance->next_motion)
 		motion_free(instance->next_motion);
 	instance->next_motion = motion_load(name, instance, instance->plugin->aar);
-	if (instance->next_motion)
+	if (had_next || instance->next_motion)
 		instance->bones_dirty = true;
 	return !!instance->next_motion;
 }
@@ -1420,25 +1496,28 @@ bool RE_instance_calc_height_ex(struct RE_instance *instance, float x, float z, 
 	float sx = instance->scale[0] != 0.0f ? instance->scale[0] : 1.0f;
 	float sy = instance->scale[1] != 0.0f ? instance->scale[1] : 1.0f;
 	float sz = instance->scale[2] != 0.0f ? instance->scale[2] : 1.0f;
-	float lx = (x - instance->pos[0]) / sx;
-	float lz = (z - instance->pos[2]) / sz;
+	float ms = instance->model->scale > 0.0f ? instance->model->scale : 1.0f;
+	float lx = ((x - instance->pos[0]) / sx - instance->model->offset[0]) / ms;
+	float lz = ((z - instance->pos[2]) / sz - instance->model->offset[2]) / ms;
 
 	float y;
 	if (instance->model->collider && collider_height(instance->model->collider, (vec2){ lx, lz }, &y)) {
-		*y_out = y * sy + instance->pos[1];
+		*y_out = (y * ms + instance->model->offset[1]) * sy + instance->pos[1];
 		return true;
 	}
 
 	if (!instance->height_detector) {
-		if (!instance->plugin || !instance->plugin->renderer)
+		if (instance->height_detector_failed || !instance->plugin || !instance->plugin->renderer)
 			return false;
 		instance->height_detector = RE_renderer_create_height_detector(instance->plugin->renderer, instance->model);
-		if (!instance->height_detector)
+		if (!instance->height_detector) {
+			instance->height_detector_failed = true;
 			return false;
+		}
 	}
 
 	if (RE_renderer_detect_height(instance->height_detector, lx, lz, &y)) {
-		*y_out = y * sy + instance->pos[1];
+		*y_out = (y * ms + instance->model->offset[1]) * sy + instance->pos[1];
 		return true;
 	}
 
@@ -1451,7 +1530,7 @@ bool RE_instance_calc_height_ex(struct RE_instance *instance, float x, float z, 
 	if (RE_renderer_detect_height(instance->height_detector, lx, lz + 0.5f, &y)) { cnt++; total += y; }
 	if (!cnt)
 		return false;
-	*y_out = (total / cnt) * sy + instance->pos[1];
+	*y_out = ((total / cnt) * ms + instance->model->offset[1]) * sy + instance->pos[1];
 	return true;
 }
 
@@ -1494,8 +1573,15 @@ bool RE_instance_set_debug_draw_shadow_volume(struct RE_instance *inst, bool dra
 		inst->shadow_volume_instance = create_instance(inst->plugin);
 		inst->shadow_volume_instance->model = model_create_sphere(255, 0, 0, 64);
 	}
-	if (inst->shadow_volume_instance)
+	if (inst->shadow_volume_instance) {
 		inst->shadow_volume_instance->draw = draw;
+		if (draw && inst->bone_origin_aabb_valid) {
+			if (inst->local_transform_needs_update)
+				RE_instance_update_local_transform(inst);
+			else
+				update_bounding_sphere(inst);
+		}
+	}
 	return true;
 }
 
@@ -1825,6 +1911,12 @@ void RE_instance_update_local_transform(struct RE_instance *inst)
 	glm_translate_make(inst->local_transform, inst->pos);
 	glm_mat4_mul(inst->local_transform, rot, inst->local_transform);
 	glm_scale(inst->local_transform, inst->scale);
+	if (inst->model) {
+		if (inst->model->offset[0] != 0.0f || inst->model->offset[1] != 0.0f || inst->model->offset[2] != 0.0f)
+			glm_translate(inst->local_transform, inst->model->offset);
+		if (inst->model->scale > 0.0f && inst->model->scale != 1.0f)
+			glm_scale_uni(inst->local_transform, inst->model->scale);
+	}
 
 	mat3 normal;
 	glm_mat4_pick3(inst->local_transform, normal);
@@ -1832,6 +1924,8 @@ void RE_instance_update_local_transform(struct RE_instance *inst)
 	glm_mat3_transpose_to(normal, inst->normal_transform);
 
 	inst->local_transform_needs_update = false;
+	if (inst->bone_origin_aabb_valid)
+		update_bounding_sphere(inst);
 }
 
 int RE_motion_get_state(struct motion *motion)
@@ -2446,7 +2540,8 @@ static void load_re_motion(struct iarray_reader *r, struct RE_instance *inst, bo
 	if (!is_next) {
 		if (mot_name && mot_name[0] && inst->model)
 			RE_instance_load_motion(inst, mot_name);
-		if (!inst->motion && inst->type == RE_ITYPE_BILLBOARD) {
+		if (!inst->motion &&
+		    (inst->type == RE_ITYPE_BILLBOARD || inst->type == RE_ITYPE_PARTICLE_EFFECT)) {
 			inst->motion = xcalloc(1, sizeof(struct motion));
 			inst->motion->instance = inst;
 		}
@@ -2579,7 +2674,6 @@ static void load_re_instance(struct RE_plugin *plugin, int slot, struct iarray_r
 		inst->draw_edge = draw_edge;
 		inst->draw_shadow = draw_shadow;
 		inst->make_shadow = make_shadow;
-		inst->shadow_volume_bone_radius = sh_rad;
 		inst->draw_bump = draw_bump;
 		inst->fps = fps;
 		inst->use_mag_speed = use_mag;
@@ -2630,12 +2724,13 @@ static void load_re_instance(struct RE_plugin *plugin, int slot, struct iarray_r
 	load_re_motion(r, inst, true);
 
 	if (inst) {
+		inst->shadow_volume_bone_radius = sh_rad;
 		inst->texture_animation_index = tex_anim_idx;
 		if (debug_shvol)
 			RE_instance_set_debug_draw_shadow_volume(inst, true);
 		RE_instance_update_local_transform(inst);
 		if (inst->type == RE_ITYPE_SKINNED && inst->model && inst->model->nr_bones > 0 && inst->motion)
-			update_bones(inst);
+			update_bones_cpu(inst);
 	}
 }
 

@@ -4,13 +4,16 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Log
@@ -24,6 +27,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -41,6 +45,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.lang.ref.WeakReference
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val LAUNCHER_INSTALL_ARCHIVE_REQ = 31
@@ -52,10 +58,12 @@ private const val STATE_SEARCH_VISIBLE = "STATE_SEARCH_VISIBLE"
 private const val STATE_SEARCH_QUERY = "STATE_SEARCH_QUERY"
 private const val STATE_AVAILABLE_RELEASE = "STATE_AVAILABLE_RELEASE"
 private const val STATE_ACTIVE_FILTER = "STATE_ACTIVE_FILTER"
+private const val STATE_ENGINE_FILTER = "STATE_ENGINE_FILTER"
 private const val STATE_DEFAULT_HOME_FILTER = "STATE_DEFAULT_HOME_FILTER"
+private const val STATE_ENGINES_EXPANDED = "STATE_ENGINES_EXPANDED"
 private const val STATE_PENDING_LINK_PERMISSION = "STATE_PENDING_LINK_PERMISSION"
 
-private class GameSelectAdapter(
+internal class GameSelectAdapter(
     private val activity: Activity,
     private var gameList: GameList,
     initialRunningRoot: String? = GameCatalog.getRunningGameRoot(activity)
@@ -63,16 +71,223 @@ private class GameSelectAdapter(
     companion object {
         const val VIEW_TYPE_GAME = 0
         const val VIEW_TYPE_HEADER = 1
+        private const val HEADER_ID_FAVORITES = -1L
+        private const val HEADER_ID_ALL_GAMES = -2L
+        private const val TOUCH_ICON_DELAY_MS = 100L
+        private const val PREFETCH_ROWS = 6
+        private const val SEARCH_FIELD_SEP = '\u0000'
+
+        private val EXTRA_SEARCH_KEYWORDS: Map<String, String> = mapOf(
+            GameCatalog.ID_TSUMAMIGUI3JUN to "tsuma3so_junai",
+            GameCatalog.ID_TSUMAMIGUI3NTR to "tsuma3so_netorare"
+        )
+
+        /**
+         * Prebuilt O(1) lookup index mapping catalog game IDs to their alias predicate,
+         * avoiding a 160-branch sequential scan per row on every search keystroke.
+         */
+        internal val ALIAS_MATCHERS: Map<String, (String) -> Boolean> = HashMap<String, (String) -> Boolean>(256).apply {
+            put(GameCatalog.ID_RANCE04, GameCatalog::isRance04Alias)
+            put(GameCatalog.ID_RANCE41, GameCatalog::isRance41Alias)
+            put(GameCatalog.ID_RANCE42, GameCatalog::isRance42Alias)
+            put(GameCatalog.ID_RANCE5D, GameCatalog::isRance5dAlias)
+            put(GameCatalog.ID_RANCE06, GameCatalog::isRance06Alias)
+            put(GameCatalog.ID_DAIAKUJI, GameCatalog::isDaiakujiAlias)
+            put(GameCatalog.ID_DAIBANCHOU, GameCatalog::isDaibanchouAlias)
+            put(GameCatalog.ID_DAITEIKOKU, GameCatalog::isDaiteikokuAlias)
+            put(GameCatalog.ID_GALZOO, GameCatalog::isGalzooAlias)
+            put(GameCatalog.ID_IXSEAL, GameCatalog::isIxsealAlias)
+            put(GameCatalog.ID_HARUKA, GameCatalog::isHarukaAlias)
+            put(GameCatalog.ID_TSUMASHIBORI, GameCatalog::isTsumashiboriAlias)
+            put(GameCatalog.ID_TSUMAMIGUI, GameCatalog::isTsumamiguiAlias)
+            put(GameCatalog.ID_TSUMAMIGUI3, GameCatalog::isTsumamigui3Alias)
+            put(GameCatalog.ID_KAERUNYO, GameCatalog::isKaerunyoAlias)
+            put(GameCatalog.ID_ATLACHNACHA, GameCatalog::isAtlachnachaAlias)
+            put(GameCatalog.ID_REISHIKI, GameCatalog::isReishikiAlias)
+            put(GameCatalog.ID_HARUURARE, GameCatalog::isHaruurareAlias)
+            put(GameCatalog.ID_OKUSAMAJUN, GameCatalog::isOkusamaJunAlias)
+            put(GameCatalog.ID_OKUSAMANTR, GameCatalog::isOkusamaNtrAlias)
+            put(GameCatalog.ID_EVENICLE2RANCE, GameCatalog::isEvenicle2RanceAlias)
+            put(GameCatalog.ID_EVENICLEGAIDEN, GameCatalog::isEvenicleGaidenAlias)
+            put(GameCatalog.ID_WAIDONYO, GameCatalog::isWaidonyoAlias)
+            put(GameCatalog.ID_RANCE6AFTER, GameCatalog::isRance6AfterAlias)
+            put(GameCatalog.ID_YAKATA2, GameCatalog::isYakata2Alias)
+            put(GameCatalog.ID_SDPSMARIA, GameCatalog::isSdpsMariaAlias)
+            put(GameCatalog.ID_TOUSHIN3, GameCatalog::isToushin3Alias)
+            put(GameCatalog.ID_OYAKORANKAN, GameCatalog::isOyakorankanAlias)
+            put(GameCatalog.ID_YORUGAKURU, GameCatalog::isYorugakuruAlias)
+            put(GameCatalog.ID_RANCE1DIGEST, GameCatalog::isRance1DigestAlias)
+            put(GameCatalog.ID_MAMAN, GameCatalog::isMamanAlias)
+            put(GameCatalog.ID_EVENICLERANCE, GameCatalog::isEvenicleRanceAlias)
+            put(GameCatalog.ID_HAHARANMAN, GameCatalog::isHaharanmanAlias)
+            put(GameCatalog.ID_TSUMAMIGUI2, GameCatalog::isTsumamigui2Alias)
+            put(GameCatalog.ID_TSUMAMIGUI3JUN, GameCatalog::isTsumamigui3JunAlias)
+            put(GameCatalog.ID_TSUMAMIGUI3NTR, GameCatalog::isTsumamigui3NtrAlias)
+            put(GameCatalog.ID_DIABOLIQUE, GameCatalog::isDiaboliqueAlias)
+            put(GameCatalog.ID_GAKUENKING, GameCatalog::isGakuenKingAlias)
+            put(GameCatalog.ID_GAKUENKINGEX, GameCatalog::isGakuenKingExAlias)
+            put(GameCatalog.ID_OUDOUYUUSHA, GameCatalog::isOudouYuushaAlias)
+            put(GameCatalog.ID_TOUSHIN1, GameCatalog::isToushin1Alias)
+            put(GameCatalog.ID_TOUSHIN2, GameCatalog::isToushin2Alias)
+            put(GameCatalog.ID_DARCROWS, GameCatalog::isDarcrowsAlias)
+            put(GameCatalog.ID_IKUSAMIKO, GameCatalog::isIkusaMikoAlias)
+            put(GameCatalog.ID_ONLYYOU, GameCatalog::isOnlyYouAlias)
+            put(GameCatalog.ID_SANBIKI, GameCatalog::isSanbikiAlias)
+            put(GameCatalog.ID_PERSIOM, GameCatalog::isPersiomAlias)
+            put(GameCatalog.ID_SEEINAO, GameCatalog::isSeeInAoAlias)
+            put(GameCatalog.ID_HUSHABY, GameCatalog::isHushabyAlias)
+            put(GameCatalog.ID_AYUMI, GameCatalog::isAyumiAlias)
+            put(GameCatalog.ID_CIELCLAIRE, GameCatalog::isCielClaireAlias)
+            put(GameCatalog.ID_NIGHTDEMON, GameCatalog::isNightDemonAlias)
+            put(GameCatalog.ID_KATSUMI, GameCatalog::isKatsumiAlias)
+            put(GameCatalog.ID_DRSTOP, GameCatalog::isDrStopAlias)
+            put(GameCatalog.ID_DPSALL, GameCatalog::isDpsAllAlias)
+            put(GameCatalog.ID_KOREDPS, GameCatalog::isKoreDpsAlias)
+            put(GameCatalog.ID_KAERUALICE, GameCatalog::isKaeruAliceAlias)
+            put(GameCatalog.ID_PROSTUDENTG, GameCatalog::isProstudentGAlias)
+            put(GameCatalog.ID_PROSTUDENTGOOD, GameCatalog::isProstudentGoodAlias)
+            put(GameCatalog.ID_PASTELCHIME, GameCatalog::isPastelChimeAlias)
+            put(GameCatalog.ID_PASTELCHIME2, GameCatalog::isPastelChime2Alias)
+            put(GameCatalog.ID_YAKATA3, GameCatalog::isYakata3Alias)
+            put(GameCatalog.ID_DALK, GameCatalog::isDalkAlias)
+            put(GameCatalog.ID_NINGENGARI, GameCatalog::isNingenGariAlias)
+            put(GameCatalog.ID_PASCHACPP, GameCatalog::isPaschaCppAlias)
+            put(GameCatalog.ID_PASCHA3, GameCatalog::isPascha3Alias)
+            put(GameCatalog.ID_MAMATOTO, GameCatalog::isMamatotoAlias)
+            put(GameCatalog.ID_ONLYYOURECROSS, GameCatalog::isOnlyYouReCrossAlias)
+            put(GameCatalog.ID_MAMORIGAMI, GameCatalog::isMamorigamiAlias)
+            put(GameCatalog.ID_AMBIVALENZ, GameCatalog::isAmbivalenzAlias)
+            put(GameCatalog.ID_FUNNYBEE, GameCatalog::isFunnyBeeAlias)
+            put(GameCatalog.ID_TOUSHIN2SP, GameCatalog::isToushin2SpAlias)
+            put(GameCatalog.ID_MUGENHOUYOU, GameCatalog::isMugenHouyouAlias)
+            put(GameCatalog.ID_OTOMESENKI, GameCatalog::isOtomeSenkiAlias)
+            put(GameCatalog.ID_GAKUENHYOURYUU, GameCatalog::isGakuenHyouryuuAlias)
+            put(GameCatalog.ID_MAIDNOSUSUME, GameCatalog::isMaidNoSusumeAlias)
+            put(GameCatalog.ID_DALKGAIDEN, GameCatalog::isDalkGaidenAlias)
+            put(GameCatalog.ID_MAMANYONYO, GameCatalog::isMamanyonyoAlias)
+            put(GameCatalog.ID_MAJONOSHOKUZAI, GameCatalog::isMajoNoShokuzaiAlias)
+            put(GameCatalog.ID_SABOTEN, GameCatalog::isSabotenAlias)
+            put(GameCatalog.ID_DOUBLESENSEI, GameCatalog::isDoubleSenseiAlias)
+            put(GameCatalog.ID_OJOUSAMA, GameCatalog::isOjousamaAlias)
+            put(GameCatalog.ID_EDORANZE, GameCatalog::isEdoranzeAlias)
+            put(GameCatalog.ID_VANISH, GameCatalog::isVanishAlias)
+            put(GameCatalog.ID_HOKENSHITSU, GameCatalog::isHokenshitsuAlias)
+            put(GameCatalog.ID_KAMUNAGARA, GameCatalog::isKamunagaraAlias)
+            put(GameCatalog.ID_ERUMEIFLOWER, GameCatalog::isErumeiFlowerAlias)
+            put(GameCatalog.ID_ERUMEIWAKARE, GameCatalog::isErumeiWakareAlias)
+            put(GameCatalog.ID_MANANA1, GameCatalog::isManana1Alias)
+            put(GameCatalog.ID_MANANA2, GameCatalog::isManana2Alias)
+            put(GameCatalog.ID_MANANA3, GameCatalog::isManana3Alias)
+            put(GameCatalog.ID_MANANA4, GameCatalog::isManana4Alias)
+            put(GameCatalog.ID_MANANA5, GameCatalog::isManana5Alias)
+            put(GameCatalog.ID_TSUMASAKURA, GameCatalog::isTsumaSakuraAlias)
+            put(GameCatalog.ID_SHAMANSSANCTUARY, GameCatalog::isShamansSanctuaryAlias)
+            put(GameCatalog.ID_ALIVEZ, GameCatalog::isAliveZAlias)
+            put(GameCatalog.ID_DUNGEONSDOLLS, GameCatalog::isDungeonsDollsAlias)
+            put(GameCatalog.ID_SUZUMIYA, GameCatalog::isSuzumiyaAlias)
+            put(GameCatalog.ID_SHIMAIMA, GameCatalog::isShimaimaAlias)
+            put(GameCatalog.ID_DAIBANCHOUGAIDEN, GameCatalog::isDaibanchouGaidenAlias)
+            put(GameCatalog.ID_COSPLAYLEMON, GameCatalog::isCosplayLemonAlias)
+            put(GameCatalog.ID_WHIPHONEY, GameCatalog::isWhipHoneyAlias)
+            put(GameCatalog.ID_ONIMUSU, GameCatalog::isOnimusuAlias)
+            put(GameCatalog.ID_PROGRX, GameCatalog::isProGrxAlias)
+            put(GameCatalog.ID_DPSVERN, GameCatalog::isDpsVerNAlias)
+            put(GameCatalog.ID_SUKIIRONO, GameCatalog::isSukiironoAlias)
+            put(GameCatalog.ID_GIRLS, GameCatalog::isGirlsAlias)
+            put(GameCatalog.ID_DEBUT, GameCatalog::isDebutAlias)
+            put(GameCatalog.ID_HARUKAVSESCA, GameCatalog::isHarukaVsEscaAlias)
+            put(GameCatalog.ID_HARUKANINJA, GameCatalog::isHarukaNinjaAlias)
+            put(GameCatalog.ID_MEGANE, GameCatalog::isMeganeAlias)
+            put(GameCatalog.ID_RACHELSAKURA, GameCatalog::isRachelSakuraAlias)
+            put(GameCatalog.ID_SABAKUNIKA, GameCatalog::isSabakuNikaAlias)
+            put(GameCatalog.ID_VANISHPALM, GameCatalog::isVanishPalmAlias)
+            put(GameCatalog.ID_BLADEBRIDERS, GameCatalog::isBladeBridersAlias)
+            put(GameCatalog.ID_DORAPEKO, GameCatalog::isDorapekoAlias)
+            put(GameCatalog.ID_HANIWAPETIT, GameCatalog::isHaniwaPetitAlias)
+            put(GameCatalog.ID_YAKATA456, GameCatalog::isYakata456Alias)
+            put(GameCatalog.ID_UMINIOCHITE, GameCatalog::isUmiNiOchiteAlias)
+            put(GameCatalog.ID_GAKUENHYOURYUU2, GameCatalog::isGakuenHyouryuu2Alias)
+            put(GameCatalog.ID_YOUSEI, GameCatalog::isYouseiAlias)
+            put(GameCatalog.ID_TOBIRA, GameCatalog::isTobiraAlias)
+            put(GameCatalog.ID_BUROBURO, GameCatalog::isBuroburoAlias)
+            put(GameCatalog.ID_KUDAKERO, GameCatalog::isKudakeroAlias)
+            put(GameCatalog.ID_LITTLEVAMPIRE, GameCatalog::isLittleVampireAlias)
+            put(GameCatalog.ID_INTRUDER, GameCatalog::isIntruderAlias)
+            put(GameCatalog.ID_CRESCENT, GameCatalog::isCrescentAlias)
+            put(GameCatalog.ID_TENGU, GameCatalog::isTenguAlias)
+            put(GameCatalog.ID_DPS, GameCatalog::isDpsAlias)
+            put(GameCatalog.ID_YAKATA1, GameCatalog::isYakata1Alias)
+            put(GameCatalog.ID_SDPSTONO, GameCatalog::isSdpsTonoAlias)
+            put(GameCatalog.ID_SDPSKAIZOKU, GameCatalog::isSdpsKaizokuAlias)
+            put(GameCatalog.ID_PROGOMAKE, GameCatalog::isProgOmakeAlias)
+            put(GameCatalog.ID_AYUMIHINT, GameCatalog::isAyumiHintAlias)
+            put(GameCatalog.ID_AYUMILIVE, GameCatalog::isAyumiLiveAlias)
+            put(GameCatalog.ID_NISENAGURI, GameCatalog::isNiseNaguriAlias)
+            put(GameCatalog.ID_CAROL, GameCatalog::isCarolAlias)
+            put(GameCatalog.ID_OTHELLOT, GameCatalog::isOthellotAlias)
+            put(GameCatalog.ID_MASQUERADE, GameCatalog::isMasqueradeAlias)
+            put(GameCatalog.ID_DEKIRUKANA, GameCatalog::isDekirukanaAlias)
+            put(GameCatalog.ID_TATAKIKOROSHI, GameCatalog::isTatakikoroshiAlias)
+            put(GameCatalog.ID_BALLOONPOP, GameCatalog::isBalloonPopAlias)
+            put(GameCatalog.ID_HIYOKO2, GameCatalog::isHiyoko2Alias)
+            put(GameCatalog.ID_SELFGAME, GameCatalog::isSelfGameAlias)
+            put(GameCatalog.ID_MOMOIROGUARDIAN, GameCatalog::isMomoiroGuardianAlias)
+            put(GameCatalog.ID_RANCE1CLASSIC, GameCatalog::isRance1ClassicAlias)
+            put(GameCatalog.ID_RANCE2CLASSIC, GameCatalog::isRance2ClassicAlias)
+            put(GameCatalog.ID_RANCE3CLASSIC, GameCatalog::isRance3ClassicAlias)
+            put(GameCatalog.ID_DPSSGFAHREN, GameCatalog::isDpsSgFahrenAlias)
+            put(GameCatalog.ID_DPSSGKATEI, GameCatalog::isDpsSgKateiAlias)
+            put(GameCatalog.ID_DPSSGNOBUNAGA, GameCatalog::isDpsSgNobunagaAlias)
+            put(GameCatalog.ID_DPSSG2ANTIQUE, GameCatalog::isDpsSg2AntiqueAlias)
+            put(GameCatalog.ID_DPSSG2IKENAI, GameCatalog::isDpsSg2IkenaiAlias)
+            put(GameCatalog.ID_DPSSG2AKAI, GameCatalog::isDpsSg2AkaiAlias)
+            put(GameCatalog.ID_DPSSG3RABBIT, GameCatalog::isDpsSg3RabbitAlias)
+            put(GameCatalog.ID_DPSSG3SHINKON, GameCatalog::isDpsSg3ShinkonAlias)
+            put(GameCatalog.ID_DPSSG3SOTSUGYOU, GameCatalog::isDpsSg3SotsugyouAlias)
+            put(GameCatalog.ID_FUKEI, GameCatalog::isFukeiAlias)
+            put(GameCatalog.ID_BUNKASAI, GameCatalog::isBunkasaiAlias)
+            put(GameCatalog.ID_NINGYO, GameCatalog::isNingyoAlias)
+        }
+
+        internal fun buildSearchHaystackLower(entry: GameSelectEntry, translationLabel: String?): String {
+            val desc = entry.descriptor
+            val sb = StringBuilder(96)
+            fun appendField(value: String?) {
+                if (value.isNullOrEmpty()) return
+                if (sb.isNotEmpty()) sb.append(SEARCH_FIELD_SEP)
+                sb.append(value.lowercase(Locale.ROOT))
+            }
+            appendField(translationLabel)
+            appendField(desc.title)
+            appendField(desc.defaultDirName)
+            appendField(desc.id.removePrefix(GameCatalog.PREFIX_CUSTOM))
+            appendField(desc.expectedAinName)
+            appendField(EXTRA_SEARCH_KEYWORDS[desc.id])
+            for (item in entry.items) {
+                appendField(item.name)
+                appendField(item.path.name)
+            }
+            return sb.toString()
+        }
+    }
+
+    private enum class DiffKind {
+        UNCHANGED,
+        IN_PLACE_CONTENT_ONLY,
+        STRUCTURAL
     }
 
     private data class BoundRow(
+        val stableId: Long,
         val entry: GameSelectEntry,
         val engine: GameEngine,
         val badgeLabel: String,
         val badgeTone: UiKit.Tone,
-        val translationLabel: String,
-        val translationTone: UiKit.Tone,
-        val iconKey: String
+        val translationLabel: String?,
+        val translationTone: UiKit.Tone?,
+        val iconKey: String,
+        val searchHaystackLower: String,
+        val aliasMatcher: ((String) -> Boolean)?
     )
 
     private sealed class AdapterItem {
@@ -82,7 +297,7 @@ private class GameSelectAdapter(
             val isFavorites: Boolean
         ) : AdapterItem()
 
-        data class GameRow(val row: BoundRow) : AdapterItem()
+        data class GameRow(val row: BoundRow, val isFavorite: Boolean) : AdapterItem()
     }
 
     private class HeaderViewHolder(
@@ -90,30 +305,152 @@ private class GameSelectAdapter(
         val icon: ImageView,
         val title: TextView,
         val count: TextView
-    )
+    ) {
+        var boundTitleRes: Int = 0
+        var boundCount: Int = -1
+        var boundIsFavorites: Boolean? = null
+        var boundPrimaryColor: Int = 0
+    }
 
     private class RowViewHolder(
         val card: View,
+        val colors: UiKit.ListColors,
+        val night: Boolean,
+        var boundAccent: Int,
+        var boundGameId: String,
         val iconFrame: View,
         val icon: ImageView,
         val title: TextView,
         val badge: TextView,
-        val translationBadge: TextView
+        val translationBadge: TextView,
+        val engineBadge: TextView,
+        val favoriteStar: ImageView
     ) {
-        var boundAccent: Int = 0
-        var boundNight: Boolean? = null
+        val cardStyle = UiKit.AccentCard(card.context, boundAccent, R.dimen.ui_radius_card, clickable = true, colors = colors)
         var boundIconKey: String? = null
+        var boundTitle: String? = null
+        var boundBadgeLabel: String? = null
         var boundChipTone: UiKit.Tone? = null
+        var boundTranslationVisible: Boolean? = null
+        var boundTranslationLabel: String? = null
         var boundTranslationTone: UiKit.Tone? = null
+        var boundEngineTone: UiKit.Tone? = null
+        var boundEngineLabel: String? = null
+        var boundIsFavorite: Boolean? = null
+
+        init {
+            card.background = cardStyle.background
+        }
     }
 
     private val context: Context = activity
     private val inflater: LayoutInflater = LayoutInflater.from(context)
+    private val favoriteStarDesc: String = context.getString(R.string.action_favorite)
+    // ThemedActivity recreates this adapter on palette and night-mode changes.
+    private val colors = UiKit.ListColors(context)
+    private val night = UiKit.isNight(context)
+    private val headerSidePad = UiKit.dpInt(context, 4)
+    private val headerFavTopPad = UiKit.dpInt(context, 4)
+    private val headerOtherTopPad = UiKit.dpInt(context, 12)
+    private val stableRowIds = HashMap<String, Long>(256)
+    private var nextStableRowId: Long = 1L
+    private var attachedListViewRef: WeakReference<ListView>? = null
     private var runningRoot: String? = initialRunningRoot
     private var allRows: List<BoundRow> = buildRows(GameCatalog.buildSelectEntries(activity, gameList))
     private var filterQuery: String = ""
     private var categoryFilter: LauncherHomeFilter = LauncherHomeFilter.ALL
-    private var displayItems: List<AdapterItem> = buildDisplayItems(allRows, AppSettings.getFavoriteGameIds(context))
+    private var engineFilter: LauncherHomeFilter? = null
+    private var cachedFavoriteIds: Set<String> = AppSettings.getFavoriteGameIds(context)
+    private var displayItems: List<AdapterItem> = buildDisplayItems(allRows, cachedFavoriteIds)
+    private var deferAsyncIconDecode = false
+    private var touchScrolling = false
+    private var prefetchJob: Job? = null
+    private var prefetchStart = 0
+    private var prefetchStep = 0
+    private var lastFirst = -1
+    private var lastTop = 0
+    private var fillDueAt = 0L
+    private val fillPausedIcons = object : Runnable {
+        override fun run() {
+            val list = attachedListViewRef?.get() ?: return
+            val remaining = fillDueAt - SystemClock.uptimeMillis()
+            if (remaining > 0) {
+                list.postDelayed(this, remaining)
+            } else {
+                fillDueAt = 0L
+                bindVisibleDeferredIcons(list)
+            }
+        }
+    }
+    internal var notifyDataSetChangedCountForTest: Int = 0
+    internal var inPlaceRowRebindCountForTest: Int = 0
+
+    fun attachListView(listView: ListView?) {
+        cancelPausedIcons()
+        cancelPrefetch()
+        attachedListViewRef = if (listView != null) WeakReference(listView) else null
+    }
+
+    fun cancelPausedIcons() {
+        if (fillDueAt == 0L) return
+        fillDueAt = 0L
+        attachedListViewRef?.get()?.removeCallbacks(fillPausedIcons)
+    }
+
+    // One timer per held drag. Moving a few pixels within the same row must push
+    // the deadline back too, without removing and posting a callback every frame.
+    private fun schedulePausedIcons() {
+        val list = attachedListViewRef?.get() ?: return
+        if (fillDueAt == 0L) list.postDelayed(fillPausedIcons, TOUCH_ICON_DELAY_MS)
+        fillDueAt = SystemClock.uptimeMillis() + TOUCH_ICON_DELAY_MS
+    }
+
+    fun cancelPrefetch() {
+        prefetchJob?.cancel()
+        prefetchJob = null
+        prefetchStep = 0
+    }
+
+    fun onScroll(list: ListView, scope: CoroutineScope) {
+        val top = list.getChildAt(0)?.top ?: return
+        val first = list.firstVisiblePosition
+        val moved = first != lastFirst || top != lastTop
+        if (!moved && prefetchStep != 0) return
+        val backwards = first < lastFirst || (first == lastFirst && top > lastTop)
+        lastFirst = first
+        lastTop = top
+        if (moved && fillDueAt != 0L) schedulePausedIcons()
+
+        // Keep a small lead in the direction of travel. Refill halfway through
+        // the window or on reversal, not for each pixel or every new row.
+        val step = if (backwards) -1 else 1
+        val start = (if (backwards) first - 1 else first + list.childCount) - list.headerViewsCount
+        if (step == prefetchStep && (start - prefetchStart) * step in 0 until PREFETCH_ROWS / 2) return
+        cancelPrefetch()
+        prefetchStart = start
+        prefetchStep = step
+        if (start !in displayItems.indices) return
+        val icons = ArrayList<GameDescriptor>(PREFETCH_ROWS)
+        for (offset in 0 until PREFETCH_ROWS) {
+            getGameEntry(start + offset * step)?.let { icons.add(it.descriptor) }
+        }
+        prefetchJob = UiKit.prefetchBuiltInIcons(scope, context, icons)
+    }
+
+    fun onScrollStateChanged(state: Int) {
+        cancelPausedIcons()
+        touchScrolling = state == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL
+        val wasDeferred = deferAsyncIconDecode
+        deferAsyncIconDecode = state != AbsListView.OnScrollListener.SCROLL_STATE_IDLE
+        // Catching a fling starts another drag. Don't decode a screenful of passing rows.
+        if (touchScrolling && wasDeferred) schedulePausedIcons()
+        if (!deferAsyncIconDecode && wasDeferred) {
+            attachedListViewRef?.get()?.let { bindVisibleDeferredIcons(it) }
+        }
+    }
+
+    private fun stableIdFor(gameId: String): Long =
+        stableRowIds.getOrPut(gameId) { nextStableRowId++ }
 
     fun updateGameList(newGameList: GameList, runningGameRoot: String? = GameCatalog.getRunningGameRoot(context)) {
         gameList = newGameList
@@ -123,22 +460,23 @@ private class GameSelectAdapter(
     fun reload(runningGameRoot: String? = GameCatalog.getRunningGameRoot(context)) {
         runningRoot = runningGameRoot
         allRows = buildRows(GameCatalog.buildSelectEntries(context, gameList))
-        applyFilter()
+        applyFilter(refreshFavorites = true)
     }
 
     fun refreshTransientStates(runningGameRoot: String? = GameCatalog.getRunningGameRoot(context)) {
         runningRoot = runningGameRoot
         allRows = buildRows(allRows.map { it.entry })
-        applyFilter()
+        applyFilter(refreshFavorites = true)
     }
 
     fun refreshFavorites() {
-        applyFilter()
+        applyFilter(refreshFavorites = true)
     }
 
     private fun buildRows(entries: List<GameSelectEntry>): List<BoundRow> {
         AppSettings.migrateReclassifiedFavorites(context, entries)
         val runRoot = runningRoot
+        val onlineInstallEnabled = AppSettings.isOnlineInstallEnabled(context)
         return entries.map { entry ->
             val desc = entry.descriptor
             val primary = entry.primaryItem
@@ -168,19 +506,37 @@ private class GameSelectAdapter(
                     badgeTone = UiKit.Tone.NEUTRAL
                 }
             }
-            val modInfo = if (primary != null) gameList.getInstalledModInfo(primary) else null
-            val hasChinese = GameCatalog.hasChineseTranslation(desc, primary, modInfo)
-            val translationLabel = context.getString(
-                if (hasChinese) R.string.game_translation_cn else R.string.game_translation_raw
-            )
-            val translationTone = if (hasChinese) UiKit.Tone.PRIMARY else UiKit.Tone.WARNING
+            val translationLabel: String?
+            val translationTone: UiKit.Tone?
+            if (onlineInstallEnabled) {
+                val modInfo = if (primary != null) gameList.getInstalledModInfo(primary) else null
+                val hasChinese = GameCatalog.hasChineseTranslation(desc, primary, modInfo)
+                translationLabel = context.getString(
+                    if (hasChinese) R.string.game_translation_cn else R.string.game_translation_raw
+                )
+                translationTone = if (hasChinese) UiKit.Tone.PRIMARY else UiKit.Tone.WARNING
+            } else {
+                translationLabel = null
+                translationTone = null
+            }
             val iconKey = if (GameCatalog.isBuiltInGameId(desc.id)) {
                 "res:${desc.id}:${desc.iconRes}:${desc.iconFrameColor}"
             } else {
                 "file:${desc.id}:${desc.iconFrameColor}:${primary?.icon?.absolutePath.orEmpty()}:${primary?.iconFingerprint().orEmpty()}"
             }
             val engine = GameCatalog.resolveEngine(desc, primary)
-            BoundRow(entry, engine, badgeLabel, badgeTone, translationLabel, translationTone, iconKey)
+            BoundRow(
+                stableId = stableIdFor(desc.id),
+                entry = entry,
+                engine = engine,
+                badgeLabel = badgeLabel,
+                badgeTone = badgeTone,
+                translationLabel = translationLabel,
+                translationTone = translationTone,
+                iconKey = iconKey,
+                searchHaystackLower = buildSearchHaystackLower(entry, translationLabel),
+                aliasMatcher = ALIAS_MATCHERS[desc.id]
+            )
         }
     }
 
@@ -188,21 +544,79 @@ private class GameSelectAdapter(
         val trimmed = query.trim()
         if (trimmed == filterQuery) return
         filterQuery = trimmed
-        applyFilter()
+        applyFilter(refreshFavorites = false)
     }
 
     fun setCategoryFilter(filter: LauncherHomeFilter) {
-        if (filter == categoryFilter) return
-        categoryFilter = filter
-        applyFilter()
+        setFilters(filter, engineFilter)
+    }
+
+    fun setFilters(primaryFilter: LauncherHomeFilter, engineFilter: LauncherHomeFilter?) {
+        if (primaryFilter == categoryFilter && engineFilter == this.engineFilter) return
+        categoryFilter = primaryFilter
+        this.engineFilter = engineFilter
+        applyFilter(refreshFavorites = true)
     }
 
     fun getCategoryFilter(): LauncherHomeFilter = categoryFilter
 
     fun hasQuery(): Boolean = filterQuery.isNotEmpty()
 
-    private fun applyFilter() {
-        val favoriteIds = AppSettings.getFavoriteGameIds(context)
+    private fun matchesRow(row: BoundRow, rawQuery: String, normalizedQuery: String): Boolean {
+        if (row.searchHaystackLower.contains(normalizedQuery)) {
+            return true
+        }
+        return row.aliasMatcher?.invoke(rawQuery) == true
+    }
+
+    private fun sameHeaderVisual(a: AdapterItem.SectionHeader, b: AdapterItem.SectionHeader): Boolean =
+        a.titleRes == b.titleRes && a.count == b.count && a.isFavorites == b.isFavorites
+
+    private fun sameRowVisual(a: AdapterItem.GameRow, b: AdapterItem.GameRow): Boolean =
+        a.isFavorite == b.isFavorite &&
+            a.row.stableId == b.row.stableId &&
+            a.row.engine == b.row.engine &&
+            a.row.entry.descriptor.title == b.row.entry.descriptor.title &&
+            a.row.entry.descriptor.accentColor == b.row.entry.descriptor.accentColor &&
+            a.row.badgeLabel == b.row.badgeLabel &&
+            a.row.badgeTone == b.row.badgeTone &&
+            a.row.translationLabel == b.row.translationLabel &&
+            a.row.translationTone == b.row.translationTone &&
+            a.row.iconKey == b.row.iconKey &&
+            a.row.entry.primaryItem?.path == b.row.entry.primaryItem?.path &&
+            a.row.entry.items.size == b.row.entry.items.size
+
+    private fun diffDisplayItems(oldItems: List<AdapterItem>, newItems: List<AdapterItem>): DiffKind {
+        if (oldItems.size != newItems.size) return DiffKind.STRUCTURAL
+        var contentChanged = false
+        for (i in oldItems.indices) {
+            val oldItem = oldItems[i]
+            val newItem = newItems[i]
+            when {
+                oldItem is AdapterItem.SectionHeader && newItem is AdapterItem.SectionHeader -> {
+                    if (oldItem.isFavorites != newItem.isFavorites) return DiffKind.STRUCTURAL
+                    if (!sameHeaderVisual(oldItem, newItem)) contentChanged = true
+                }
+                oldItem is AdapterItem.GameRow && newItem is AdapterItem.GameRow -> {
+                    if (oldItem.row.stableId != newItem.row.stableId) return DiffKind.STRUCTURAL
+                    if (!sameRowVisual(oldItem, newItem)) contentChanged = true
+                }
+                else -> return DiffKind.STRUCTURAL
+            }
+        }
+        return if (contentChanged) DiffKind.IN_PLACE_CONTENT_ONLY else DiffKind.UNCHANGED
+    }
+
+    override fun notifyDataSetChanged() {
+        notifyDataSetChangedCountForTest++
+        super.notifyDataSetChanged()
+    }
+
+    private fun applyFilter(refreshFavorites: Boolean = true) {
+        if (refreshFavorites) {
+            cachedFavoriteIds = AppSettings.getFavoriteGameIds(context)
+        }
+        val favoriteIds = cachedFavoriteIds
         val byCategory = when (categoryFilter) {
             LauncherHomeFilter.ALL -> allRows
             LauncherHomeFilter.FAVORITES -> allRows.filter { it.entry.descriptor.id in favoriteIds }
@@ -211,213 +625,115 @@ private class GameSelectAdapter(
             LauncherHomeFilter.SYSTEM35 -> allRows.filter { it.engine == GameEngine.SYSTEM35 }
             LauncherHomeFilter.SYSTEM13 -> allRows.filter { it.engine == GameEngine.SYSTEM13 }
         }
+        val byEngine = when (engineFilter) {
+            LauncherHomeFilter.SYSTEM4 -> byCategory.filter { it.engine == GameEngine.SYSTEM4 }
+            LauncherHomeFilter.SYSTEM35 -> byCategory.filter { it.engine == GameEngine.SYSTEM35 }
+            LauncherHomeFilter.SYSTEM13 -> byCategory.filter { it.engine == GameEngine.SYSTEM13 }
+            else -> byCategory
+        }
         val filtered = if (filterQuery.isEmpty()) {
-            byCategory
+            byEngine
         } else {
-            byCategory.filter {
-                it.translationLabel.contains(filterQuery, ignoreCase = true) ||
-                    matchesQuery(it.entry, filterQuery)
+            val normalizedQuery = filterQuery.lowercase(Locale.ROOT)
+            byEngine.filter { matchesRow(it, filterQuery, normalizedQuery) }
+        }
+        val previousItems = displayItems
+        val nextItems = buildDisplayItems(filtered, favoriteIds)
+        val diff = diffDisplayItems(previousItems, nextItems)
+        displayItems = nextItems
+        when (diff) {
+            DiffKind.UNCHANGED -> return
+            DiffKind.IN_PLACE_CONTENT_ONLY -> {
+                val lv = attachedListViewRef?.get()
+                if (lv != null && lv.childCount > 0) {
+                    rebindChangedVisibleViews(lv, previousItems, nextItems)
+                    return
+                }
+                notifyDataSetChanged()
+            }
+            DiffKind.STRUCTURAL -> {
+                cancelPrefetch()
+                notifyDataSetChanged()
             }
         }
-        displayItems = buildDisplayItems(filtered, favoriteIds)
-        notifyDataSetChanged()
+    }
+
+    private fun rebindChangedVisibleViews(
+        listView: ListView,
+        previousItems: List<AdapterItem>,
+        nextItems: List<AdapterItem>
+    ) {
+        val firstVisible = listView.firstVisiblePosition
+        val headerCount = listView.headerViewsCount
+        for (i in 0 until listView.childCount) {
+            val child = listView.getChildAt(i) ?: continue
+            val adapterPos = firstVisible + i - headerCount
+            if (adapterPos !in nextItems.indices || adapterPos !in previousItems.indices) continue
+            val prev = previousItems[adapterPos]
+            val next = nextItems[adapterPos]
+            when {
+                next is AdapterItem.SectionHeader && prev is AdapterItem.SectionHeader -> {
+                    if (!sameHeaderVisual(prev, next)) {
+                        val holder = child.tag as? HeaderViewHolder ?: continue
+                        bindHeaderViewHolder(holder, next)
+                        inPlaceRowRebindCountForTest++
+                    }
+                }
+                next is AdapterItem.GameRow && prev is AdapterItem.GameRow -> {
+                    if (!sameRowVisual(prev, next)) {
+                        val holder = child.tag as? RowViewHolder ?: continue
+                        bindGameRowViewHolder(holder, next.row, next.isFavorite)
+                        inPlaceRowRebindCountForTest++
+                    }
+                }
+            }
+        }
+    }
+
+    private fun bindVisibleDeferredIcons(listView: ListView) {
+        val firstVisible = listView.firstVisiblePosition
+        val headerCount = listView.headerViewsCount
+        for (i in 0 until listView.childCount) {
+            val child = listView.getChildAt(i) ?: continue
+            val holder = child.tag as? RowViewHolder ?: continue
+            val adapterPos = firstVisible + i - headerCount
+            val item = displayItems.getOrNull(adapterPos) as? AdapterItem.GameRow ?: continue
+            val row = item.row
+            if (holder.boundIconKey == row.iconKey || holder.boundGameId != row.entry.descriptor.id) continue
+            val entry = row.entry
+            val bound = UiKit.bindGameIcon(
+                frame = holder.iconFrame,
+                iconView = holder.icon,
+                desc = entry.descriptor,
+                item = entry.primaryItem,
+                radiusDp = 16f,
+                deferAsyncDecode = false
+            )
+            holder.boundIconKey = if (bound) row.iconKey else null
+        }
     }
 
     private fun buildDisplayItems(filtered: List<BoundRow>, favoriteIds: Set<String>): List<AdapterItem> {
         if (filtered.isEmpty()) return emptyList()
         if (categoryFilter == LauncherHomeFilter.FAVORITES || favoriteIds.isEmpty()) {
-            return filtered.map { AdapterItem.GameRow(it) }
+            return filtered.map { AdapterItem.GameRow(it, it.entry.descriptor.id in favoriteIds) }
         }
         val (favRows, otherRows) = filtered.partition { it.entry.descriptor.id in favoriteIds }
         if (favRows.isEmpty()) {
-            return filtered.map { AdapterItem.GameRow(it) }
+            return filtered.map { AdapterItem.GameRow(it, false) }
         }
         val built = ArrayList<AdapterItem>(filtered.size + 2)
         built.add(AdapterItem.SectionHeader(R.string.launcher_section_favorites, favRows.size, isFavorites = true))
         for (row in favRows) {
-            built.add(AdapterItem.GameRow(row))
+            built.add(AdapterItem.GameRow(row, isFavorite = true))
         }
         if (otherRows.isNotEmpty()) {
             built.add(AdapterItem.SectionHeader(R.string.launcher_section_all_games, otherRows.size, isFavorites = false))
             for (row in otherRows) {
-                built.add(AdapterItem.GameRow(row))
+                built.add(AdapterItem.GameRow(row, isFavorite = false))
             }
         }
         return built
-    }
-
-    private fun matchesQuery(entry: GameSelectEntry, q: String): Boolean {
-        val desc = entry.descriptor
-        if (desc.title.contains(q, ignoreCase = true) ||
-            desc.defaultDirName.contains(q, ignoreCase = true) ||
-            desc.id.removePrefix(GameCatalog.PREFIX_CUSTOM).contains(q, ignoreCase = true) ||
-            (desc.expectedAinName?.contains(q, ignoreCase = true) == true) ||
-            (desc.id == GameCatalog.ID_RANCE04 && GameCatalog.isRance04Alias(q)) ||
-            (desc.id == GameCatalog.ID_RANCE41 && GameCatalog.isRance41Alias(q)) ||
-            (desc.id == GameCatalog.ID_RANCE42 && GameCatalog.isRance42Alias(q)) ||
-            (desc.id == GameCatalog.ID_RANCE5D && GameCatalog.isRance5dAlias(q)) ||
-            (desc.id == GameCatalog.ID_RANCE06 && GameCatalog.isRance06Alias(q)) ||
-            (desc.id == GameCatalog.ID_DAIAKUJI && GameCatalog.isDaiakujiAlias(q)) ||
-            (desc.id == GameCatalog.ID_DAIBANCHOU && GameCatalog.isDaibanchouAlias(q)) ||
-            (desc.id == GameCatalog.ID_DAITEIKOKU && GameCatalog.isDaiteikokuAlias(q)) ||
-            (desc.id == GameCatalog.ID_GALZOO && GameCatalog.isGalzooAlias(q)) ||
-            (desc.id == GameCatalog.ID_IXSEAL && GameCatalog.isIxsealAlias(q)) ||
-            (desc.id == GameCatalog.ID_HARUKA && GameCatalog.isHarukaAlias(q)) ||
-            (desc.id == GameCatalog.ID_TSUMASHIBORI && GameCatalog.isTsumashiboriAlias(q)) ||
-            (desc.id == GameCatalog.ID_TSUMAMIGUI && GameCatalog.isTsumamiguiAlias(q)) ||
-            (desc.id == GameCatalog.ID_TSUMAMIGUI3 && GameCatalog.isTsumamigui3Alias(q)) ||
-            (desc.id == GameCatalog.ID_KAERUNYO && GameCatalog.isKaerunyoAlias(q)) ||
-            (desc.id == GameCatalog.ID_ATLACHNACHA && GameCatalog.isAtlachnachaAlias(q)) ||
-            (desc.id == GameCatalog.ID_REISHIKI && GameCatalog.isReishikiAlias(q)) ||
-            (desc.id == GameCatalog.ID_HARUURARE && GameCatalog.isHaruurareAlias(q)) ||
-            (desc.id == GameCatalog.ID_OKUSAMAJUN && GameCatalog.isOkusamaJunAlias(q)) ||
-            (desc.id == GameCatalog.ID_OKUSAMANTR && GameCatalog.isOkusamaNtrAlias(q)) ||
-            (desc.id == GameCatalog.ID_EVENICLE2RANCE && GameCatalog.isEvenicle2RanceAlias(q)) ||
-            (desc.id == GameCatalog.ID_EVENICLEGAIDEN && GameCatalog.isEvenicleGaidenAlias(q)) ||
-            (desc.id == GameCatalog.ID_WAIDONYO && GameCatalog.isWaidonyoAlias(q)) ||
-            (desc.id == GameCatalog.ID_RANCE6AFTER && GameCatalog.isRance6AfterAlias(q)) ||
-            (desc.id == GameCatalog.ID_YAKATA2 && GameCatalog.isYakata2Alias(q)) ||
-            (desc.id == GameCatalog.ID_SDPSMARIA && GameCatalog.isSdpsMariaAlias(q)) ||
-            (desc.id == GameCatalog.ID_TOUSHIN3 && GameCatalog.isToushin3Alias(q)) ||
-            (desc.id == GameCatalog.ID_OYAKORANKAN && GameCatalog.isOyakorankanAlias(q)) ||
-            (desc.id == GameCatalog.ID_YORUGAKURU && GameCatalog.isYorugakuruAlias(q)) ||
-            (desc.id == GameCatalog.ID_RANCE1DIGEST && GameCatalog.isRance1DigestAlias(q)) ||
-            (desc.id == GameCatalog.ID_MAMAN && GameCatalog.isMamanAlias(q)) ||
-            (desc.id == GameCatalog.ID_EVENICLERANCE && GameCatalog.isEvenicleRanceAlias(q)) ||
-            (desc.id == GameCatalog.ID_HAHARANMAN && GameCatalog.isHaharanmanAlias(q)) ||
-            (desc.id == GameCatalog.ID_TSUMAMIGUI2 && GameCatalog.isTsumamigui2Alias(q)) ||
-            (desc.id == GameCatalog.ID_TSUMAMIGUI3JUN && ("tsuma3so_junai".contains(q, ignoreCase = true) || GameCatalog.isTsumamigui3JunAlias(q))) ||
-            (desc.id == GameCatalog.ID_TSUMAMIGUI3NTR && ("tsuma3so_netorare".contains(q, ignoreCase = true) || GameCatalog.isTsumamigui3NtrAlias(q))) ||
-            (desc.id == GameCatalog.ID_DIABOLIQUE && GameCatalog.isDiaboliqueAlias(q)) ||
-            (desc.id == GameCatalog.ID_GAKUENKING && GameCatalog.isGakuenKingAlias(q)) ||
-            (desc.id == GameCatalog.ID_GAKUENKINGEX && GameCatalog.isGakuenKingExAlias(q)) ||
-            (desc.id == GameCatalog.ID_OUDOUYUUSHA && GameCatalog.isOudouYuushaAlias(q)) ||
-            (desc.id == GameCatalog.ID_TOUSHIN1 && GameCatalog.isToushin1Alias(q)) ||
-            (desc.id == GameCatalog.ID_TOUSHIN2 && GameCatalog.isToushin2Alias(q)) ||
-            (desc.id == GameCatalog.ID_DARCROWS && GameCatalog.isDarcrowsAlias(q)) ||
-            (desc.id == GameCatalog.ID_IKUSAMIKO && GameCatalog.isIkusaMikoAlias(q)) ||
-            (desc.id == GameCatalog.ID_ONLYYOU && GameCatalog.isOnlyYouAlias(q)) ||
-            (desc.id == GameCatalog.ID_SANBIKI && GameCatalog.isSanbikiAlias(q)) ||
-            (desc.id == GameCatalog.ID_PERSIOM && GameCatalog.isPersiomAlias(q)) ||
-            (desc.id == GameCatalog.ID_SEEINAO && GameCatalog.isSeeInAoAlias(q)) ||
-            (desc.id == GameCatalog.ID_HUSHABY && GameCatalog.isHushabyAlias(q)) ||
-            (desc.id == GameCatalog.ID_AYUMI && GameCatalog.isAyumiAlias(q)) ||
-            (desc.id == GameCatalog.ID_CIELCLAIRE && GameCatalog.isCielClaireAlias(q)) ||
-            (desc.id == GameCatalog.ID_NIGHTDEMON && GameCatalog.isNightDemonAlias(q)) ||
-            (desc.id == GameCatalog.ID_KATSUMI && GameCatalog.isKatsumiAlias(q)) ||
-            (desc.id == GameCatalog.ID_DRSTOP && GameCatalog.isDrStopAlias(q)) ||
-            (desc.id == GameCatalog.ID_DPSALL && GameCatalog.isDpsAllAlias(q)) ||
-            (desc.id == GameCatalog.ID_KOREDPS && GameCatalog.isKoreDpsAlias(q)) ||
-            (desc.id == GameCatalog.ID_KAERUALICE && GameCatalog.isKaeruAliceAlias(q)) ||
-            (desc.id == GameCatalog.ID_PROSTUDENTG && GameCatalog.isProstudentGAlias(q)) ||
-            (desc.id == GameCatalog.ID_PROSTUDENTGOOD && GameCatalog.isProstudentGoodAlias(q)) ||
-            (desc.id == GameCatalog.ID_PASTELCHIME && GameCatalog.isPastelChimeAlias(q)) ||
-            (desc.id == GameCatalog.ID_PASTELCHIME2 && GameCatalog.isPastelChime2Alias(q)) ||
-            (desc.id == GameCatalog.ID_YAKATA3 && GameCatalog.isYakata3Alias(q)) ||
-            (desc.id == GameCatalog.ID_DALK && GameCatalog.isDalkAlias(q)) ||
-            (desc.id == GameCatalog.ID_NINGENGARI && GameCatalog.isNingenGariAlias(q)) ||
-            (desc.id == GameCatalog.ID_PASCHACPP && GameCatalog.isPaschaCppAlias(q)) ||
-            (desc.id == GameCatalog.ID_PASCHA3 && GameCatalog.isPascha3Alias(q)) ||
-            (desc.id == GameCatalog.ID_MAMATOTO && GameCatalog.isMamatotoAlias(q)) ||
-            (desc.id == GameCatalog.ID_ONLYYOURECROSS && GameCatalog.isOnlyYouReCrossAlias(q)) ||
-            (desc.id == GameCatalog.ID_MAMORIGAMI && GameCatalog.isMamorigamiAlias(q)) ||
-            (desc.id == GameCatalog.ID_AMBIVALENZ && GameCatalog.isAmbivalenzAlias(q)) ||
-            (desc.id == GameCatalog.ID_FUNNYBEE && GameCatalog.isFunnyBeeAlias(q)) ||
-            (desc.id == GameCatalog.ID_TOUSHIN2SP && GameCatalog.isToushin2SpAlias(q)) ||
-            (desc.id == GameCatalog.ID_MUGENHOUYOU && GameCatalog.isMugenHouyouAlias(q)) ||
-            (desc.id == GameCatalog.ID_OTOMESENKI && GameCatalog.isOtomeSenkiAlias(q)) ||
-            (desc.id == GameCatalog.ID_GAKUENHYOURYUU && GameCatalog.isGakuenHyouryuuAlias(q)) ||
-            (desc.id == GameCatalog.ID_MAIDNOSUSUME && GameCatalog.isMaidNoSusumeAlias(q)) ||
-            (desc.id == GameCatalog.ID_DALKGAIDEN && GameCatalog.isDalkGaidenAlias(q)) ||
-            (desc.id == GameCatalog.ID_MAMANYONYO && GameCatalog.isMamanyonyoAlias(q)) ||
-            (desc.id == GameCatalog.ID_MAJONOSHOKUZAI && GameCatalog.isMajoNoShokuzaiAlias(q)) ||
-            (desc.id == GameCatalog.ID_SABOTEN && GameCatalog.isSabotenAlias(q)) ||
-            (desc.id == GameCatalog.ID_DOUBLESENSEI && GameCatalog.isDoubleSenseiAlias(q)) ||
-            (desc.id == GameCatalog.ID_OJOUSAMA && GameCatalog.isOjousamaAlias(q)) ||
-            (desc.id == GameCatalog.ID_EDORANZE && GameCatalog.isEdoranzeAlias(q)) ||
-            (desc.id == GameCatalog.ID_VANISH && GameCatalog.isVanishAlias(q)) ||
-            (desc.id == GameCatalog.ID_HOKENSHITSU && GameCatalog.isHokenshitsuAlias(q)) ||
-            (desc.id == GameCatalog.ID_KAMUNAGARA && GameCatalog.isKamunagaraAlias(q)) ||
-            (desc.id == GameCatalog.ID_ERUMEIFLOWER && GameCatalog.isErumeiFlowerAlias(q)) ||
-            (desc.id == GameCatalog.ID_ERUMEIWAKARE && GameCatalog.isErumeiWakareAlias(q)) ||
-            (desc.id == GameCatalog.ID_MANANA1 && GameCatalog.isManana1Alias(q)) ||
-            (desc.id == GameCatalog.ID_MANANA2 && GameCatalog.isManana2Alias(q)) ||
-            (desc.id == GameCatalog.ID_MANANA3 && GameCatalog.isManana3Alias(q)) ||
-            (desc.id == GameCatalog.ID_MANANA4 && GameCatalog.isManana4Alias(q)) ||
-            (desc.id == GameCatalog.ID_MANANA5 && GameCatalog.isManana5Alias(q)) ||
-            (desc.id == GameCatalog.ID_TSUMASAKURA && GameCatalog.isTsumaSakuraAlias(q)) ||
-            (desc.id == GameCatalog.ID_SHAMANSSANCTUARY && GameCatalog.isShamansSanctuaryAlias(q)) ||
-            (desc.id == GameCatalog.ID_ALIVEZ && GameCatalog.isAliveZAlias(q)) ||
-            (desc.id == GameCatalog.ID_DUNGEONSDOLLS && GameCatalog.isDungeonsDollsAlias(q)) ||
-            (desc.id == GameCatalog.ID_SUZUMIYA && GameCatalog.isSuzumiyaAlias(q)) ||
-            (desc.id == GameCatalog.ID_SHIMAIMA && GameCatalog.isShimaimaAlias(q)) ||
-            (desc.id == GameCatalog.ID_DAIBANCHOUGAIDEN && GameCatalog.isDaibanchouGaidenAlias(q)) ||
-            (desc.id == GameCatalog.ID_COSPLAYLEMON && GameCatalog.isCosplayLemonAlias(q)) ||
-            (desc.id == GameCatalog.ID_WHIPHONEY && GameCatalog.isWhipHoneyAlias(q)) ||
-            (desc.id == GameCatalog.ID_ONIMUSU && GameCatalog.isOnimusuAlias(q)) ||
-            (desc.id == GameCatalog.ID_PROGRX && GameCatalog.isProGrxAlias(q)) ||
-            (desc.id == GameCatalog.ID_DPSVERN && GameCatalog.isDpsVerNAlias(q)) ||
-            (desc.id == GameCatalog.ID_SUKIIRONO && GameCatalog.isSukiironoAlias(q)) ||
-            (desc.id == GameCatalog.ID_GIRLS && GameCatalog.isGirlsAlias(q)) ||
-            (desc.id == GameCatalog.ID_DEBUT && GameCatalog.isDebutAlias(q)) ||
-            (desc.id == GameCatalog.ID_HARUKAVSESCA && GameCatalog.isHarukaVsEscaAlias(q)) ||
-            (desc.id == GameCatalog.ID_HARUKANINJA && GameCatalog.isHarukaNinjaAlias(q)) ||
-            (desc.id == GameCatalog.ID_MEGANE && GameCatalog.isMeganeAlias(q)) ||
-            (desc.id == GameCatalog.ID_RACHELSAKURA && GameCatalog.isRachelSakuraAlias(q)) ||
-            (desc.id == GameCatalog.ID_SABAKUNIKA && GameCatalog.isSabakuNikaAlias(q)) ||
-            (desc.id == GameCatalog.ID_VANISHPALM && GameCatalog.isVanishPalmAlias(q)) ||
-            (desc.id == GameCatalog.ID_BLADEBRIDERS && GameCatalog.isBladeBridersAlias(q)) ||
-            (desc.id == GameCatalog.ID_DORAPEKO && GameCatalog.isDorapekoAlias(q)) ||
-            (desc.id == GameCatalog.ID_HANIWAPETIT && GameCatalog.isHaniwaPetitAlias(q)) ||
-            (desc.id == GameCatalog.ID_YAKATA456 && GameCatalog.isYakata456Alias(q)) ||
-            (desc.id == GameCatalog.ID_UMINIOCHITE && GameCatalog.isUmiNiOchiteAlias(q)) ||
-            (desc.id == GameCatalog.ID_GAKUENHYOURYUU2 && GameCatalog.isGakuenHyouryuu2Alias(q)) ||
-            (desc.id == GameCatalog.ID_YOUSEI && GameCatalog.isYouseiAlias(q)) ||
-            (desc.id == GameCatalog.ID_TOBIRA && GameCatalog.isTobiraAlias(q)) ||
-            (desc.id == GameCatalog.ID_BUROBURO && GameCatalog.isBuroburoAlias(q)) ||
-            (desc.id == GameCatalog.ID_KUDAKERO && GameCatalog.isKudakeroAlias(q)) ||
-            (desc.id == GameCatalog.ID_LITTLEVAMPIRE && GameCatalog.isLittleVampireAlias(q)) ||
-            (desc.id == GameCatalog.ID_INTRUDER && GameCatalog.isIntruderAlias(q)) ||
-            (desc.id == GameCatalog.ID_CRESCENT && GameCatalog.isCrescentAlias(q)) ||
-            (desc.id == GameCatalog.ID_TENGU && GameCatalog.isTenguAlias(q)) ||
-            (desc.id == GameCatalog.ID_DPS && GameCatalog.isDpsAlias(q)) ||
-            (desc.id == GameCatalog.ID_YAKATA1 && GameCatalog.isYakata1Alias(q)) ||
-            (desc.id == GameCatalog.ID_SDPSTONO && GameCatalog.isSdpsTonoAlias(q)) ||
-            (desc.id == GameCatalog.ID_SDPSKAIZOKU && GameCatalog.isSdpsKaizokuAlias(q)) ||
-            (desc.id == GameCatalog.ID_PROGOMAKE && GameCatalog.isProgOmakeAlias(q)) ||
-            (desc.id == GameCatalog.ID_AYUMIHINT && GameCatalog.isAyumiHintAlias(q)) ||
-            (desc.id == GameCatalog.ID_AYUMILIVE && GameCatalog.isAyumiLiveAlias(q)) ||
-            (desc.id == GameCatalog.ID_NISENAGURI && GameCatalog.isNiseNaguriAlias(q)) ||
-            (desc.id == GameCatalog.ID_CAROL && GameCatalog.isCarolAlias(q)) ||
-            (desc.id == GameCatalog.ID_OTHELLOT && GameCatalog.isOthellotAlias(q)) ||
-            (desc.id == GameCatalog.ID_MASQUERADE && GameCatalog.isMasqueradeAlias(q)) ||
-            (desc.id == GameCatalog.ID_DEKIRUKANA && GameCatalog.isDekirukanaAlias(q)) ||
-            (desc.id == GameCatalog.ID_TATAKIKOROSHI && GameCatalog.isTatakikoroshiAlias(q)) ||
-            (desc.id == GameCatalog.ID_BALLOONPOP && GameCatalog.isBalloonPopAlias(q)) ||
-            (desc.id == GameCatalog.ID_HIYOKO2 && GameCatalog.isHiyoko2Alias(q)) ||
-            (desc.id == GameCatalog.ID_SELFGAME && GameCatalog.isSelfGameAlias(q)) ||
-            (desc.id == GameCatalog.ID_MOMOIROGUARDIAN && GameCatalog.isMomoiroGuardianAlias(q)) ||
-            (desc.id == GameCatalog.ID_RANCE1CLASSIC && GameCatalog.isRance1ClassicAlias(q)) ||
-            (desc.id == GameCatalog.ID_RANCE2CLASSIC && GameCatalog.isRance2ClassicAlias(q)) ||
-            (desc.id == GameCatalog.ID_RANCE3CLASSIC && GameCatalog.isRance3ClassicAlias(q)) ||
-            (desc.id == GameCatalog.ID_DPSSGFAHREN && GameCatalog.isDpsSgFahrenAlias(q)) ||
-            (desc.id == GameCatalog.ID_DPSSGKATEI && GameCatalog.isDpsSgKateiAlias(q)) ||
-            (desc.id == GameCatalog.ID_DPSSGNOBUNAGA && GameCatalog.isDpsSgNobunagaAlias(q)) ||
-            (desc.id == GameCatalog.ID_DPSSG2ANTIQUE && GameCatalog.isDpsSg2AntiqueAlias(q)) ||
-            (desc.id == GameCatalog.ID_DPSSG2IKENAI && GameCatalog.isDpsSg2IkenaiAlias(q)) ||
-            (desc.id == GameCatalog.ID_DPSSG2AKAI && GameCatalog.isDpsSg2AkaiAlias(q)) ||
-            (desc.id == GameCatalog.ID_DPSSG3RABBIT && GameCatalog.isDpsSg3RabbitAlias(q)) ||
-            (desc.id == GameCatalog.ID_DPSSG3SHINKON && GameCatalog.isDpsSg3ShinkonAlias(q)) ||
-            (desc.id == GameCatalog.ID_DPSSG3SOTSUGYOU && GameCatalog.isDpsSg3SotsugyouAlias(q)) ||
-            (desc.id == GameCatalog.ID_FUKEI && GameCatalog.isFukeiAlias(q)) ||
-            (desc.id == GameCatalog.ID_BUNKASAI && GameCatalog.isBunkasaiAlias(q)) ||
-            (desc.id == GameCatalog.ID_NINGYO && GameCatalog.isNingyoAlias(q))
-        ) {
-            return true
-        }
-        return entry.items.any {
-            it.name.contains(q, ignoreCase = true) || it.path.name.contains(q, ignoreCase = true)
-        }
     }
 
     override fun getViewTypeCount(): Int = 2
@@ -432,6 +748,8 @@ private class GameSelectAdapter(
     override fun isEnabled(position: Int): Boolean =
         displayItems.getOrNull(position) is AdapterItem.GameRow
 
+    override fun hasStableIds(): Boolean = true
+
     override fun getCount(): Int = displayItems.size
 
     override fun getItem(position: Int): Any = when (val item = displayItems[position]) {
@@ -442,7 +760,110 @@ private class GameSelectAdapter(
     fun getGameEntry(position: Int): GameSelectEntry? =
         (displayItems.getOrNull(position) as? AdapterItem.GameRow)?.row?.entry
 
-    override fun getItemId(position: Int): Long = position.toLong()
+    override fun getItemId(position: Int): Long {
+        // ListView.setSelection(0) can query a stable ID even while the filtered list is empty
+        // (for example the Favorites tab with no favorites). Return the adapter's invalid ID
+        // rather than indexing into an empty list.
+        val item = displayItems.getOrNull(position) ?: return android.widget.AdapterView.INVALID_ROW_ID
+        return when (item) {
+            is AdapterItem.GameRow -> item.row.stableId
+            is AdapterItem.SectionHeader -> if (item.isFavorites) HEADER_ID_FAVORITES else HEADER_ID_ALL_GAMES
+        }
+    }
+
+    private fun bindHeaderViewHolder(holder: HeaderViewHolder, item: AdapterItem.SectionHeader) {
+        if (holder.boundIsFavorites != item.isFavorites) {
+            holder.icon.visibility = if (item.isFavorites) View.VISIBLE else View.GONE
+            val topPad = if (item.isFavorites) headerFavTopPad else headerOtherTopPad
+            holder.container.setPaddingRelative(headerSidePad, topPad, headerSidePad, 0)
+            holder.boundIsFavorites = item.isFavorites
+        }
+        if (holder.boundTitleRes != item.titleRes) {
+            holder.title.setText(item.titleRes)
+            holder.boundTitleRes = item.titleRes
+        }
+        if (holder.boundPrimaryColor != colors.primary) {
+            holder.title.setTextColor(colors.primary)
+            holder.boundPrimaryColor = colors.primary
+        }
+        if (holder.boundCount != item.count) {
+            holder.count.text = item.count.toString()
+            holder.boundCount = item.count
+        }
+    }
+
+    private fun bindGameRowViewHolder(holder: RowViewHolder, row: BoundRow, isFavorite: Boolean) {
+        val entry = row.entry
+        val desc = entry.descriptor
+        val primary = entry.primaryItem
+
+        if (holder.boundGameId != desc.id) {
+            // End the outgoing row's ripple even when the next game has the same accent.
+            if (holder.card.isPressed) holder.card.isPressed = false
+            holder.cardStyle.background.jumpToCurrentState()
+            holder.boundGameId = desc.id
+        }
+        if (holder.boundAccent != desc.accentColor) {
+            holder.cardStyle.setAccent(desc.accentColor)
+            holder.boundAccent = desc.accentColor
+        }
+
+        if (holder.boundIconKey != row.iconKey) {
+            val bound = UiKit.bindGameIcon(
+                frame = holder.iconFrame,
+                iconView = holder.icon,
+                desc = desc,
+                item = primary,
+                radiusDp = 16f,
+                deferAsyncDecode = deferAsyncIconDecode
+            )
+            holder.boundIconKey = if (bound) row.iconKey else null
+            if (!bound && touchScrolling) schedulePausedIcons()
+        }
+
+        if (holder.boundTitle != desc.title) {
+            holder.title.text = desc.title
+            holder.boundTitle = desc.title
+        }
+        if (holder.boundBadgeLabel != row.badgeLabel) {
+            holder.badge.text = row.badgeLabel
+            holder.boundBadgeLabel = row.badgeLabel
+        }
+        if (holder.boundChipTone != row.badgeTone) {
+            UiKit.styleChip(holder.badge, row.badgeTone, dot = true, colors = colors)
+            holder.boundChipTone = row.badgeTone
+        }
+        val showTranslation = row.translationLabel != null && row.translationTone != null
+        if (holder.boundTranslationVisible != showTranslation) {
+            holder.translationBadge.visibility = if (showTranslation) View.VISIBLE else View.GONE
+            holder.boundTranslationVisible = showTranslation
+        }
+        if (showTranslation) {
+            if (holder.boundTranslationLabel != row.translationLabel) {
+                holder.translationBadge.text = row.translationLabel
+                holder.boundTranslationLabel = row.translationLabel
+            }
+            if (holder.boundTranslationTone != row.translationTone) {
+                UiKit.styleChip(holder.translationBadge, row.translationTone!!, dot = false, colors = colors)
+                holder.boundTranslationTone = row.translationTone
+            }
+        }
+        val engineLabel = row.engine.versionBadgeLabel()
+        if (holder.boundEngineLabel != engineLabel) {
+            holder.engineBadge.text = engineLabel
+            holder.boundEngineLabel = engineLabel
+        }
+        val engineTone = row.engine.versionBadgeTone()
+        if (holder.boundEngineTone != engineTone) {
+            UiKit.styleChip(holder.engineBadge, engineTone, dot = false, colors = colors)
+            holder.boundEngineTone = engineTone
+        }
+        if (holder.boundIsFavorite != isFavorite) {
+            holder.favoriteStar.visibility = if (isFavorite) View.VISIBLE else View.GONE
+            holder.favoriteStar.contentDescription = if (isFavorite) favoriteStarDesc else null
+            holder.boundIsFavorite = isFavorite
+        }
+    }
 
     override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
         when (val item = displayItems[position]) {
@@ -462,76 +883,37 @@ private class GameSelectAdapter(
                     )
                     view.tag = holder
                 }
-                holder.icon.visibility = if (item.isFavorites) View.VISIBLE else View.GONE
-                holder.title.setText(item.titleRes)
-                holder.title.setTextColor(UiKit.primaryColor(context))
-                holder.count.text = item.count.toString()
-                val sidePad = UiKit.dpInt(context, 4)
-                val topPad = UiKit.dpInt(context, if (item.isFavorites) 4 else 12)
-                holder.container.setPaddingRelative(sidePad, topPad, sidePad, 0)
+                bindHeaderViewHolder(holder, item)
                 return view
             }
             is AdapterItem.GameRow -> {
                 val row = item.row
-                val entry = row.entry
-                val desc = entry.descriptor
-                val primary = entry.primaryItem
+                val desc = row.entry.descriptor
                 val view: View
                 val holder: RowViewHolder
-                if (convertView != null && convertView.tag is RowViewHolder) {
+                val recycled = convertView?.tag as? RowViewHolder
+                if (convertView != null && recycled != null && recycled.colors === colors && recycled.night == night) {
                     view = convertView
-                    holder = view.tag as RowViewHolder
+                    holder = recycled
                 } else {
                     view = inflater.inflate(R.layout.launcher_item, parent, false)
                     holder = RowViewHolder(
                         card = view.findViewById(R.id.card_container),
+                        colors = colors,
+                        night = night,
+                        boundAccent = desc.accentColor,
+                        boundGameId = desc.id,
                         iconFrame = view.findViewById(R.id.icon_frame),
                         icon = view.findViewById(R.id.icon),
                         title = view.findViewById(R.id.title),
                         badge = view.findViewById(R.id.status_badge),
-                        translationBadge = view.findViewById(R.id.translation_badge)
+                        translationBadge = view.findViewById(R.id.translation_badge),
+                        engineBadge = view.findViewById(R.id.engine_badge),
+                        favoriteStar = view.findViewById(R.id.favorite_star)
                     )
                     view.tag = holder
                 }
-
-                val night = UiKit.isNight(context)
-                if (holder.boundAccent != desc.accentColor || holder.boundNight != night) {
-                    holder.card.background = UiKit.accentCard(
-                        context, desc.accentColor, R.dimen.ui_radius_card, clickable = true
-                    )
-                    holder.boundAccent = desc.accentColor
-                }
-
-                if (holder.boundIconKey != row.iconKey) {
-                    UiKit.bindGameIcon(
-                        frame = holder.iconFrame,
-                        iconView = holder.icon,
-                        desc = desc,
-                        item = primary,
-                        radiusDp = 16f
-                    )
-                    holder.boundIconKey = row.iconKey
-                }
-
-                if (holder.title.text != desc.title) {
-                    holder.title.text = desc.title
-                }
-                if (holder.badge.text != row.badgeLabel) {
-                    holder.badge.text = row.badgeLabel
-                }
-                if (holder.boundChipTone != row.badgeTone || holder.boundNight != night) {
-                    UiKit.styleChip(holder.badge, row.badgeTone, dot = true)
-                    holder.boundChipTone = row.badgeTone
-                }
-                if (holder.translationBadge.text != row.translationLabel) {
-                    holder.translationBadge.text = row.translationLabel
-                }
-                if (holder.boundTranslationTone != row.translationTone || holder.boundNight != night) {
-                    UiKit.styleChip(holder.translationBadge, row.translationTone, dot = false)
-                    holder.boundTranslationTone = row.translationTone
-                }
-                holder.boundNight = night
-
+                bindGameRowViewHolder(holder, row, item.isFavorite)
                 return view
             }
         }
@@ -553,13 +935,15 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
             return existing to snap
         }
 
-        internal fun startVerifiedStorageMigration(activity: Activity, retry: Boolean = false, onComplete: () -> Unit): Boolean {
+        internal fun startVerifiedStorageMigration(
+            activity: Activity, retry: Boolean = false, manualToPublic: Boolean? = null, onComplete: () -> Unit
+        ): Boolean {
             if (SharedStorageMigration.attach(activity, onComplete)) return true
             if (savedGameList?.canRelocateStorage() == false || SaveManagerActivity.hasActiveSaveOperation() ||
                 UncensoredPatchManager.isAnyDownloading() ||
                 GameCatalog.isGameProcessRunning(activity)
             ) return false
-            SharedStorageMigration.start(activity, retry, onFinished = {
+            SharedStorageMigration.start(activity, retry, manualToPublic = manualToPublic, onFinished = {
                 savedGameList?.close()
                 savedGameList = null
                 GameList.clearStartupCache(activity)
@@ -586,14 +970,19 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
             return true
         }
 
+        internal fun canRelocateStorage(): Boolean = savedGameList?.canRelocateStorage() != false
+
         @JvmOverloads
         fun obtainGameList(activity: Activity, refresh: Boolean = false, allowAsyncInit: Boolean = false): GameList {
             val existing = savedGameList
+            val storageChanged = existing != null && existing.publicStorageRoot != AppStorage.publicRoot(activity)
+            val gameRunning = GameCatalog.isGameProcessRunning(activity)
             if (existing == null ||
                 existing.isClosed ||
                 existing.appFilesDir != activity.applicationContext.filesDir ||
-                (refresh && existing.installState is InstallState.Idle && !existing.isRestoringMod) ||
-                (existing.publicStorageRoot != AppStorage.publicRoot(activity) && existing.canRelocateStorage())
+                (refresh && existing.installState is InstallState.Idle && !existing.isRestoringMod &&
+                    (!storageChanged || !gameRunning)) ||
+                (storageChanged && existing.canRelocateStorage() && !gameRunning)
             ) {
                 existing?.close()
                 val created = GameList(activity, initialScanAsync = allowAsyncInit && !refresh)
@@ -611,8 +1000,13 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
     private lateinit var searchInput: EditText
     private lateinit var searchEmptyView: TextView
     private lateinit var filterScrollView: HorizontalScrollView
+    private lateinit var engineChip: TextView
+    private lateinit var engineSubFilterScroll: HorizontalScrollView
+    private val engineFilters = setOf(LauncherHomeFilter.SYSTEM4, LauncherHomeFilter.SYSTEM35, LauncherHomeFilter.SYSTEM13)
+    private var enginesExpanded = false
     private var filterChips: Map<LauncherHomeFilter, TextView> = emptyMap()
-    private var activeFilter: LauncherHomeFilter = LauncherHomeFilter.ALL
+    private var primaryFilter: LauncherHomeFilter = LauncherHomeFilter.ALL
+    private var selectedEngineFilter: LauncherHomeFilter? = null
     private var lastAppliedDefaultHomeFilter: LauncherHomeFilter = LauncherHomeFilter.ALL
     private var progressDialog: Dialog? = null
     private var pendingPostResumeAction: (() -> Unit)? = null
@@ -622,6 +1016,7 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
     private var lastRenderedDataVersion: Long = -1L
     private var lastRenderedSortMode: GameSortMode? = null
     private var lastRenderedLocaleTag: String? = null
+    private var lastRenderedOnlineInstallEnabled: Boolean? = null
     private var lastRenderedRunningRoot: String? = null
     private var lastRenderedFavoriteIds: Set<String> = emptySet()
     private var availableRelease: String? = null
@@ -635,9 +1030,47 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
     private val searchDebounceHandler = Handler(Looper.getMainLooper())
     private var pendingSearchRunnable: Runnable? = null
     private val searchDebounceMs = 100L
+    private var gameProcessExitReceiverRegistered = false
+    private val gameProcessExitReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == GameCatalog.ACTION_GAME_PROCESS_EXITED &&
+                !isFinishing && !isDestroyed && ::adapter.isInitialized && ::gameList.isInitialized
+            ) {
+                val runningRoot = GameCatalog.getRunningGameRoot(this@LauncherActivity)
+                if (runningRoot != lastRenderedRunningRoot) {
+                    adapter.refreshTransientStates(runningRoot)
+                    recordRenderedSnapshot(runningRoot)
+                }
+            }
+        }
+    }
+
+    private fun registerGameProcessExitReceiver() {
+        if (gameProcessExitReceiverRegistered) return
+        try {
+            val filter = IntentFilter(GameCatalog.ACTION_GAME_PROCESS_EXITED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(gameProcessExitReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(gameProcessExitReceiver, filter)
+            }
+            gameProcessExitReceiverRegistered = true
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterGameProcessExitReceiver() {
+        if (!gameProcessExitReceiverRegistered) return
+        gameProcessExitReceiverRegistered = false
+        try {
+            unregisterReceiver(gameProcessExitReceiver)
+        } catch (_: Throwable) {
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        UiKit.ensureTrimMemoryRegistered(this)
         AppSettings.clearLegacyDownloadRoutePref(this)
         AppSettings.applyPlatformNightMode(this)
         setContentView(R.layout.launcher)
@@ -645,15 +1078,35 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
         initialState = savedInstanceState
         availableRelease = savedInstanceState?.getString(STATE_AVAILABLE_RELEASE)
         val defaultHome = AppSettings.getDefaultHomeFilter(this)
-        activeFilter = if (savedInstanceState != null && savedInstanceState.containsKey(STATE_ACTIVE_FILTER)) {
-            LauncherHomeFilter.fromKey(savedInstanceState.getString(STATE_ACTIVE_FILTER))
+        if (savedInstanceState != null && savedInstanceState.containsKey(STATE_ACTIVE_FILTER)) {
+            val restored = LauncherHomeFilter.fromKey(savedInstanceState.getString(STATE_ACTIVE_FILTER))
+            if (restored in engineFilters) {
+                // Saved by the old single-filter UI where an engine was a top-level category.
+                primaryFilter = LauncherHomeFilter.ALL
+                selectedEngineFilter = restored
+            } else {
+                primaryFilter = restored
+                selectedEngineFilter = engineFilterFromKey(savedInstanceState.getString(STATE_ENGINE_FILTER))
+            }
         } else {
-            defaultHome
+            if (defaultHome in engineFilters) {
+                primaryFilter = LauncherHomeFilter.ALL
+                selectedEngineFilter = defaultHome
+            } else {
+                primaryFilter = defaultHome
+                selectedEngineFilter = null
+            }
         }
         lastAppliedDefaultHomeFilter = if (savedInstanceState != null && savedInstanceState.containsKey(STATE_DEFAULT_HOME_FILTER)) {
             LauncherHomeFilter.fromKey(savedInstanceState.getString(STATE_DEFAULT_HOME_FILTER))
         } else {
             defaultHome
+        }
+        enginesExpanded = savedInstanceState?.getBoolean(STATE_ENGINES_EXPANDED) == true
+        if (savedInstanceState == null && defaultHome in engineFilters) {
+            // A legacy engine default is shown as All + that engine refinement. Open the
+            // sub-row so the selected refinement is visible and highlighted on first launch.
+            enginesExpanded = true
         }
         bindFilterChipViews()
         renderFilterChips()
@@ -664,6 +1117,12 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
 
     private fun bindFilterChipViews() {
         filterScrollView = findViewById(R.id.engine_filter_scroll)
+        engineSubFilterScroll = findViewById(R.id.engine_subfilter_scroll)
+        engineChip = findViewById(R.id.filter_chip_engine)
+        engineChip.setOnClickListener {
+            enginesExpanded = !enginesExpanded
+            renderFilterChips()
+        }
         filterChips = linkedMapOf(
             LauncherHomeFilter.ALL to findViewById(R.id.filter_chip_all),
             LauncherHomeFilter.FAVORITES to findViewById(R.id.filter_chip_favorites),
@@ -675,32 +1134,88 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
     }
 
     private fun renderFilterChips() {
-        for ((filter, chip) in filterChips) {
-            UiKit.styleFilterChip(chip, filter == activeFilter)
+        if (::engineSubFilterScroll.isInitialized) {
+            engineSubFilterScroll.visibility = if (enginesExpanded) View.VISIBLE else View.GONE
         }
+        for ((filter, chip) in filterChips) {
+            if (filter in engineFilters) {
+                chip.visibility = if (enginesExpanded) View.VISIBLE else View.GONE
+                UiKit.styleFilterChip(chip, filter == selectedEngineFilter)
+            } else {
+                UiKit.styleFilterChip(chip, filter == primaryFilter)
+            }
+        }
+        // The engine chip is only a disclosure control. The selected engine is
+        // represented by its highlighted sub-chip; the engine button itself
+        // stays neutral whether the refinement is expanded or collapsed.
+        val label = getString(R.string.launcher_filter_engine)
+        engineChip.text = if (enginesExpanded) "$label  ▴" else "$label  ▾"
+        UiKit.styleFilterChip(engineChip, false)
     }
+
+    private fun engineFilterFromKey(key: String?): LauncherHomeFilter? =
+        key?.let { LauncherHomeFilter.fromKey(it) }?.takeIf { it in engineFilters }
 
     private fun scrollSelectedFilterChipIntoView() {
         if (!::filterScrollView.isInitialized) return
-        val chip = filterChips[activeFilter] ?: return
+        val primaryChip = filterChips.getValue(primaryFilter)
         filterScrollView.post {
-            val targetX = (chip.left - (filterScrollView.width - chip.width) / 2).coerceAtLeast(0)
+            val targetX = (primaryChip.left - (filterScrollView.width - primaryChip.width) / 2).coerceAtLeast(0)
             filterScrollView.smoothScrollTo(targetX, 0)
+        }
+        val selectedEngineChip = selectedEngineFilter?.takeIf { enginesExpanded }?.let(filterChips::getValue) ?: return
+        if (::engineSubFilterScroll.isInitialized) {
+            engineSubFilterScroll.post {
+                val targetX = (selectedEngineChip.left - (engineSubFilterScroll.width - selectedEngineChip.width) / 2).coerceAtLeast(0)
+                engineSubFilterScroll.smoothScrollTo(targetX, 0)
+            }
         }
     }
 
-    private fun selectCategoryFilter(filter: LauncherHomeFilter, scrollChip: Boolean = false) {
-        activeFilter = filter
+    private fun applyFilters(scrollChip: Boolean = false) {
         renderFilterChips()
         if (::adapter.isInitialized) {
-            adapter.setCategoryFilter(filter)
-            if (::listView.isInitialized) {
-                listView.setSelection(0)
-            }
+            adapter.setFilters(primaryFilter, selectedEngineFilter)
+            scrollListToTopIfNotEmpty()
             updateSearchEmptyState()
         }
         if (scrollChip) {
             scrollSelectedFilterChipIntoView()
+        }
+    }
+
+    private fun selectCategoryFilter(filter: LauncherHomeFilter, scrollChip: Boolean = false) {
+        if (filter in engineFilters) return
+        primaryFilter = filter
+        // The engine refinement and its expanded state are independent of the
+        // primary category; switch only the primary filter.
+        applyFilters(scrollChip)
+    }
+
+    private fun selectEngineFilter(filter: LauncherHomeFilter) {
+        if (filter !in engineFilters) return
+        // Tapping the active engine again removes the optional refinement.
+        selectedEngineFilter = if (selectedEngineFilter == filter) null else filter
+        applyFilters()
+    }
+
+    private fun applyDefaultHomeFilter(filter: LauncherHomeFilter, scrollChip: Boolean = false) {
+        if (filter in engineFilters) {
+            primaryFilter = LauncherHomeFilter.ALL
+            selectedEngineFilter = filter
+            enginesExpanded = true
+        } else {
+            primaryFilter = filter
+            selectedEngineFilter = null
+            enginesExpanded = false
+        }
+        applyFilters(scrollChip)
+    }
+
+    /** ListView.setSelection(0) is not safe when the current filtered adapter has no rows. */
+    private fun scrollListToTopIfNotEmpty() {
+        if (::listView.isInitialized && ::adapter.isInitialized && adapter.count > 0) {
+            listView.setSelection(0)
         }
     }
 
@@ -731,6 +1246,7 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
         searchInput = findViewById(R.id.search_input)
         searchEmptyView = findViewById(R.id.search_empty_view)
         listView = findViewById(R.id.list)
+        HighRefreshRate.preferSmoothScrolling(listView)
         UiKit.bindEmptyState(searchEmptyView, R.drawable.ic_search, getString(R.string.search_empty))
 
         searchInput.addTextChangedListener(object : TextWatcher {
@@ -778,13 +1294,30 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
         }
 
         listView.adapter = adapter
+        adapter.attachListView(listView)
+        listView.setOnScrollListener(object : AbsListView.OnScrollListener {
+            override fun onScrollStateChanged(view: AbsListView?, scrollState: Int) {
+                if (resumed) adapter.onScrollStateChanged(scrollState)
+            }
+
+            override fun onScroll(
+                view: AbsListView?,
+                firstVisibleItem: Int,
+                visibleItemCount: Int,
+                totalItemCount: Int
+            ) {
+                if (resumed) adapter.onScroll(listView, launcherScope)
+            }
+        })
         for ((filter, chip) in filterChips) {
-            chip.setOnClickListener { selectCategoryFilter(filter) }
+            chip.setOnClickListener {
+                if (filter in engineFilters) selectEngineFilter(filter) else selectCategoryFilter(filter)
+            }
         }
-        adapter.setCategoryFilter(activeFilter)
+        adapter.setFilters(primaryFilter, selectedEngineFilter)
         renderFilterChips()
         updateSearchEmptyState()
-        if (activeFilter != LauncherHomeFilter.ALL) {
+        if (primaryFilter != LauncherHomeFilter.ALL || (enginesExpanded && selectedEngineFilter != null)) {
             scrollSelectedFilterChipIntoView()
         }
         listView.setOnItemClickListener { _, _, pos, _ ->
@@ -844,8 +1377,10 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
         initialState?.let { outState.putAll(it) }
         outState.putBoolean(STATE_ONBOARDING_LAUNCHED, onboardingLaunched)
         outState.putString(STATE_AVAILABLE_RELEASE, availableRelease)
-        outState.putString(STATE_ACTIVE_FILTER, activeFilter.key)
+        outState.putString(STATE_ACTIVE_FILTER, primaryFilter.key)
+        outState.putString(STATE_ENGINE_FILTER, selectedEngineFilter?.key)
         outState.putString(STATE_DEFAULT_HOME_FILTER, lastAppliedDefaultHomeFilter.key)
+        outState.putBoolean(STATE_ENGINES_EXPANDED, enginesExpanded)
         outState.putBoolean(STATE_PENDING_LINK_PERMISSION, pendingLinkAfterStoragePermission)
         if (::searchBarContainer.isInitialized) {
             outState.putBoolean(STATE_SEARCH_VISIBLE, searchBarContainer.visibility == View.VISIBLE)
@@ -888,6 +1423,7 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
         lastRenderedDataVersion = gameList.dataVersion
         lastRenderedSortMode = AppSettings.getGameSortMode(this)
         lastRenderedLocaleTag = AppSettings.resolveLocale(this).toLanguageTag()
+        lastRenderedOnlineInstallEnabled = AppSettings.isOnlineInstallEnabled(this)
         lastRenderedRunningRoot = runningRoot
         lastRenderedInstallingGameId = gameList.activeTargetGameId
         lastRenderedFavoriteIds = AppSettings.getFavoriteGameIds(this)
@@ -900,14 +1436,17 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
     }
 
     private fun updateSearchEmptyState() {
-        val showEmpty = adapter.count == 0 && (adapter.hasQuery() || activeFilter != LauncherHomeFilter.ALL)
+        val showEmpty = adapter.count == 0 &&
+            (adapter.hasQuery() || primaryFilter != LauncherHomeFilter.ALL || selectedEngineFilter != null)
         if (showEmpty) {
             when {
                 adapter.hasQuery() ->
                     UiKit.bindEmptyState(searchEmptyView, R.drawable.ic_search, getString(R.string.search_empty))
-                activeFilter == LauncherHomeFilter.FAVORITES ->
+                selectedEngineFilter != null ->
+                    UiKit.bindEmptyState(searchEmptyView, R.drawable.ic_extension, getString(R.string.launcher_empty_engine))
+                primaryFilter == LauncherHomeFilter.FAVORITES ->
                     UiKit.bindEmptyState(searchEmptyView, R.drawable.ic_star_outline, getString(R.string.launcher_empty_favorites))
-                activeFilter == LauncherHomeFilter.INSTALLED ->
+                primaryFilter == LauncherHomeFilter.INSTALLED ->
                     UiKit.bindEmptyState(searchEmptyView, R.drawable.ic_folder_open, getString(R.string.launcher_empty_installed))
                 else ->
                     UiKit.bindEmptyState(searchEmptyView, R.drawable.ic_extension, getString(R.string.launcher_empty_engine))
@@ -1085,6 +1624,11 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        registerGameProcessExitReceiver()
+    }
+
     override fun onResume() {
         super.onResume()
         resumed = true
@@ -1184,14 +1728,21 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
             val curVersion = gameList.dataVersion
             val curSort = AppSettings.getGameSortMode(this)
             val curLocale = AppSettings.resolveLocale(this).toLanguageTag()
+            val curOnlineEnabled = AppSettings.isOnlineInstallEnabled(this)
             val curInstalling = gameList.activeTargetGameId
             val curFavIds = AppSettings.getFavoriteGameIds(this)
             val curDefaultHome = AppSettings.getDefaultHomeFilter(this)
             when {
                 curVersion != lastRenderedDataVersion ||
                     curSort != lastRenderedSortMode ||
-                    curLocale != lastRenderedLocaleTag -> {
+                    curLocale != lastRenderedLocaleTag ||
+                    curOnlineEnabled != lastRenderedOnlineInstallEnabled -> {
+                    val sortChanged = curSort != lastRenderedSortMode
                     reloadEntries(runningRoot)
+                    if (sortChanged) {
+                        scrollListToTopIfNotEmpty()
+                        invalidateOptionsMenu()
+                    }
                 }
                 runningRoot != lastRenderedRunningRoot ||
                     curInstalling != lastRenderedInstallingGameId -> {
@@ -1206,7 +1757,7 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
             }
             if (curDefaultHome != lastAppliedDefaultHomeFilter) {
                 lastAppliedDefaultHomeFilter = curDefaultHome
-                selectCategoryFilter(curDefaultHome, scrollChip = true)
+                applyDefaultHomeFilter(curDefaultHome, scrollChip = true)
             } else {
                 renderFilterChips()
             }
@@ -1217,6 +1768,7 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
                 reloadEntries()
             }
         }
+        adapter.onScrollStateChanged(AbsListView.OnScrollListener.SCROLL_STATE_IDLE)
         val postAction = pendingPostResumeAction
         pendingPostResumeAction = null
         postAction?.invoke()
@@ -1226,6 +1778,10 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
 
     override fun onPause() {
         resumed = false
+        if (::adapter.isInitialized) {
+            adapter.cancelPausedIcons()
+            adapter.cancelPrefetch()
+        }
         storageCheckJob?.cancel()
         if (::gameList.isInitialized && gameList.observer === this) {
             gameList.observer = null
@@ -1234,22 +1790,91 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
         super.onPause()
     }
 
+    override fun onStop() {
+        unregisterGameProcessExitReceiver()
+        super.onStop()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::adapter.isInitialized) adapter.cancelPrefetch()
+        UiKit.trimMemory(level)
+        GameList.trimMemory(level)
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (::adapter.isInitialized) adapter.cancelPrefetch()
+        UiKit.clearIconCaches()
+        GameList.clearIconCaches()
+    }
+
     override fun onDestroy() {
         cancelPendingSearchDebounce()
         storageCheckJob?.cancel()
         launcherScope.cancel()
         SharedStorageMigration.detach(this)
         syncSearchBackCallback(false)
+        if (::adapter.isInitialized) {
+            adapter.attachListView(null)
+        }
         if (::gameList.isInitialized && gameList.observer === this) {
             gameList.observer = null
         }
         dismissProgressDialog()
+        unregisterGameProcessExitReceiver()
         super.onDestroy()
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.launcher_menu, menu)
         return true
+    }
+
+    private fun sortMenuItemId(mode: GameSortMode): Int = when (mode) {
+        GameSortMode.CATALOG -> R.id.action_sort_catalog
+        GameSortMode.NAME -> R.id.action_sort_name
+        GameSortMode.RATING -> R.id.action_sort_rating
+        GameSortMode.RELEASE_DATE -> R.id.action_sort_release_date
+    }
+
+    private fun sortModeShortLabelRes(mode: GameSortMode): Int = when (mode) {
+        GameSortMode.CATALOG -> R.string.game_sort_catalog_short
+        GameSortMode.NAME -> R.string.game_sort_name_short
+        GameSortMode.RATING -> R.string.game_sort_rating_short
+        GameSortMode.RELEASE_DATE -> R.string.game_sort_release_date_short
+    }
+
+    override fun onPrepareOptionsMenu(menu: Menu): Boolean {
+        val mode = AppSettings.getGameSortMode(this)
+        val sortItem = menu.findItem(R.id.action_sort)
+        if (sortItem != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                sortItem.contentDescription =
+                    "${getString(R.string.settings_game_sort)}, ${getString(sortModeShortLabelRes(mode))}"
+            }
+            val sortMenu = sortItem.subMenu
+            if (sortMenu != null) {
+                sortMenu.clearHeader()
+                for (candidate in GameSortMode.values()) {
+                    sortMenu.findItem(sortMenuItemId(candidate))?.isCheckable = true
+                }
+                // Radio-style group: checking the selected item also clears the previous one.
+                // Avoid also setting false on siblings, which can clear the group's checked state.
+                sortMenu.findItem(sortMenuItemId(mode))?.isChecked = true
+            }
+        }
+        return super.onPrepareOptionsMenu(menu)
+    }
+
+    private fun applyGameSortMode(mode: GameSortMode) {
+        if (AppSettings.getGameSortMode(this) == mode) return
+        AppSettings.setGameSortMode(this, mode)
+        if (::gameList.isInitialized) {
+            reloadEntries()
+            scrollListToTopIfNotEmpty()
+        }
+        invalidateOptionsMenu()
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
@@ -1259,6 +1884,10 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
                 setSearchVisible(searchBarContainer.visibility != View.VISIBLE)
                 true
             }
+            R.id.action_sort_catalog -> { applyGameSortMode(GameSortMode.CATALOG); true }
+            R.id.action_sort_name -> { applyGameSortMode(GameSortMode.NAME); true }
+            R.id.action_sort_rating -> { applyGameSortMode(GameSortMode.RATING); true }
+            R.id.action_sort_release_date -> { applyGameSortMode(GameSortMode.RELEASE_DATE); true }
             R.id.action_settings -> {
                 startActivity(Intent(this, SettingsActivity::class.java))
                 true
@@ -1391,6 +2020,7 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
                     .setMessage(state.msgId)
                     .setPositiveButton(R.string.ok, null)
                     .show()
+                    .also { HighRefreshRate.apply(it) }
             }
         }
     }
@@ -1427,6 +2057,7 @@ class LauncherActivity : ThemedActivity(), GameListObserver {
                 findViewById<Button>(R.id.btn_cancel_install)?.setOnClickListener {
                     gameList.cancelInstall()
                 }
+                HighRefreshRate.apply(this)
                 show()
             }
         }

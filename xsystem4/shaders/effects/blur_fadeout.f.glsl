@@ -50,21 +50,45 @@ void main() {
 
         vec2 tex_offset = vec2(0.25, 0.75);
 
+#ifdef ALICEHUB_VITA
+        for (int step = 0; step < 50; step++) {
+                float fi = 1.0 + float(step);
+                if (fi > blur_half)
+                        break;
+                avg += get_pixel((p - fi * tex_offset) / resolution) * gauss.x;
+                avg += get_pixel((p + fi * tex_offset) / resolution) * gauss.x;
+                coefficient_sum += 2.0 * gauss.x;
+                gauss.xy *= gauss.yz;
+        }
+#else
         for (float i = 1.0; i <= blur_half; i += 1.0) {
                 avg += get_pixel((p - i * tex_offset) / resolution) * gauss.x;
                 avg += get_pixel((p + i * tex_offset) / resolution) * gauss.x;
                 coefficient_sum += 2.0 * gauss.x;
                 gauss.xy *= gauss.yz;
         }
+#endif
 
         tex_offset = vec2(0.75, 0.25);
 
+#ifdef ALICEHUB_VITA
+        for (int step = 0; step < 50; step++) {
+                float fi = 1.0 + float(step);
+                if (fi > blur_half)
+                        break;
+                avg += get_pixel((p - fi * tex_offset) / resolution) * gauss.x;
+                avg += get_pixel((p + fi * tex_offset) / resolution) * gauss.x;
+                coefficient_sum += 2.0 * gauss.x;
+                gauss.xy *= gauss.yz;
+        }
+#else
         for (float i = 1.0; i <= blur_half; i += 1.0) {
                 avg += get_pixel((p - i * tex_offset) / resolution) * gauss.x;
                 avg += get_pixel((p + i * tex_offset) / resolution) * gauss.x;
                 coefficient_sum += 2.0 * gauss.x;
                 gauss.xy *= gauss.yz;
         }
+#endif
 
         vec3 old_px = avg / coefficient_sum;
         vec3 new_px = texture(tex, tex_coord).rgb;

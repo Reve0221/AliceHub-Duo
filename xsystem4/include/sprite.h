@@ -18,15 +18,19 @@
 #define SYSTEM4_SPRITE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <SDL.h>
 #include "queue.h"
 #include "gfx/gfx.h"
 #include "scene.h"
 
+struct cg;
+struct cg_metrics;
 struct string;
 struct page;
 union vm_value;
 struct text_style;
+struct sprite_text_op;
 
 struct sact_sprite {
 	struct sprite sp;
@@ -52,14 +56,30 @@ struct sact_sprite {
 		struct texture texture;
 		Point home;
 		Point pos;
+		// Exact horizontal pen position for incremental rendering. `pos` is the
+		// public, pixel-rounded cursor; accumulating its rounded steps would drift
+		// from the float advances used when a coalesced whole run is replayed.
+		float render_pos_x;
 		int char_space;
 		int line_space;
 		int current_line_height;
+		struct sprite_text_op *ops;
+		int nr_ops;
+		int cap_ops;
+		int applied_pct;
+		int active_fit_pct;
+		int cur_orig_line_h;
+		int cur_eff_line_h;
+		bool has_multiple_blocks;
 	} text;
 	// The sprite handle
 	int no;
 	// The CG number attached to the sprite.
 	int cg_no;
+	// Whether cg_no was loaded via 2x upscale (SP_SetCG2X).
+	bool cg_is_2x;
+	// File path if loaded via SP_SetCGFromFile (for GL context loss reload).
+	char *cg_file_path;
 	// The sprite is suspended. The exact meaning of this is unknown.
 	bool suspended;
 	// (optional) Draw plugin bound to this sprite.
@@ -96,7 +116,17 @@ static inline void sprite_dirty(struct sact_sprite *sp)
 }
 
 void sprite_free(struct sact_sprite *sp);
+void sprite_cg_cache_configure(int cg_cache_size);
+void sprite_cg_cache_configure_switch_budget(bool applet_mode);
+void sprite_cg_cache_set_budget(size_t max_bytes, int max_count);
+void sprite_cg_cache_clear(void);
+void sprite_cg_cache_reset(void);
+const struct cg *sprite_cg_cache_load_by_id(int cg_no, bool *owned_out);
+const struct cg *sprite_cg_cache_load_by_name(const char *name, int *id_out, bool *owned_out);
+bool sprite_cg_cache_get_metrics_by_id(int cg_no, struct cg_metrics *metrics_out);
+bool sprite_cg_cache_get_metrics_by_name(const char *name, struct cg_metrics *metrics_out);
 struct texture *sprite_get_texture(struct sact_sprite *sp);
+bool sprite_reload_cg(struct sact_sprite *sp);
 void sprite_set_cg(struct sact_sprite *sp, struct cg *cg);
 void sprite_set_cg_2x(struct sact_sprite *sp, struct cg *cg);
 int sprite_set_cg_from_asset(struct sact_sprite *sp, int cg_no);
@@ -138,6 +168,7 @@ void sprite_text_clear(struct sact_sprite *sp);
 void sprite_text_home(struct sact_sprite *sp, int size);
 void sprite_text_new_line(struct sact_sprite *sp, int size);
 void sprite_text_copy(struct sact_sprite *dsp, struct sact_sprite *ssp);
+void sprite_text_refresh_font_scale(struct sact_sprite *sp);
 static inline int sprite_get_text_home_x(struct sact_sprite *sp) { return sp->text.home.x; }
 static inline int sprite_get_text_home_y(struct sact_sprite *sp) { return sp->text.home.y; }
 static inline int sprite_get_text_char_space(struct sact_sprite *sp) { return sp->text.char_space; }

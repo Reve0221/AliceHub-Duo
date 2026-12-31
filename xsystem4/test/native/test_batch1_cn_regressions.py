@@ -10,7 +10,10 @@ from test_vm_reign_regressions import extract_function
 
 class Batch1CnNativeTests(unittest.TestCase):
     def test_ain_messages_look_gbk(self):
-        function = extract_function("src/hacks.c", "ain_messages_look_gbk")
+        function = "\n".join([
+            extract_function("subprojects/libsys4/src/utfsjis.c", "sys4_bytes_look_utf8"),
+            extract_function("src/hacks.c", "ain_messages_look_gbk"),
+        ])
         harness = r'''
 #include <assert.h>
 #include <stdbool.h>

@@ -31,7 +31,7 @@
 #include "sprite.h"
 #include "../hll/iarray.h"
 
-#define CURRENT_SAVE_VERSION 38
+#define CURRENT_SAVE_VERSION 43
 #define MIN_SINGLE_PART_SAVE_VERSION 32
 
 static struct parts_context *back_scene;
@@ -97,38 +97,91 @@ static void save_parts_text(struct iarray_writer *w, struct parts_text *text)
 {
 	iarray_write(w, text->line_space);
 	iarray_write_text_style(w, &text->ts);
+	iarray_write_float(w, text->x_offset);
+	iarray_write(w, text->use_float_coordinates ? 1 : 0);
+	iarray_write(w, text->ts.no_advance_edges ? 1 : 0);
 	iarray_write(w, text->nr_lines);
 	for (unsigned i = 0; i < text->nr_lines; i++) {
 		struct string *s = parts_text_line_get(&text->lines[i]);
 		iarray_write_string(w, s);
 		free_string(s);
 	}
+	iarray_write(w, text->text_pos);
+	iarray_write(w, text->enable_tag ? 1 : 0);
+	iarray_write(w, text->show_time);
+	iarray_write(w, text->count_return ? 1 : 0);
+	iarray_write(w, text->en_wrap_width);
+	iarray_write_string_or_null(w, text->raw_text);
 }
 
 static void load_parts_text(struct iarray_reader *r, struct parts *parts,
-		struct parts_text *text)
+		struct parts_text *text, int version)
 {
 	// FIXME: this won't accurately restore the text state if the text style
 	//        varies per-character
 	text->line_space = iarray_read(r);
 	iarray_read_text_style(r, &text->ts);
+	if (version >= 40) {
+		text->x_offset = iarray_read_float(r);
+		text->use_float_coordinates = !!iarray_read(r);
+		text->ts.no_advance_edges = !!iarray_read(r);
+	} else {
+		text->x_offset = 0.0f;
+		text->use_float_coordinates = false;
+		text->ts.no_advance_edges = false;
+	}
 
 	text->nr_lines = 0;
 	text->lines = NULL;
+	text->raw_text = NULL;
 	text->cursor.x = 0;
 	text->cursor.y = 0;
 
 	int nr_lines = iarray_read(r);
-	for (int i = 0; i < nr_lines; i++) {
-		struct string *line = iarray_read_string(r);
-		if (i > 0) {
-			struct string *nl = make_string("\n", 1);
-			parts_text_append(parts, text, nl);
-			free_string(nl);
-		}
-		parts_text_append(parts, text, line);
-		free_string(line);
+	if (r->error || nr_lines < 0 || (unsigned)nr_lines > r->size - r->pos) {
+		r->error = 1;
+		return;
 	}
+	struct string **saved_lines = nr_lines > 0 ? xcalloc((size_t)nr_lines, sizeof(*saved_lines)) : NULL;
+	for (int i = 0; i < nr_lines && !r->error; i++) {
+		saved_lines[i] = iarray_read_string(r);
+	}
+	struct string *raw_text = NULL;
+	if (version >= 41) {
+		text->text_pos = iarray_read(r);
+		text->enable_tag = !!iarray_read(r);
+		text->show_time = iarray_read(r);
+		text->count_return = !!iarray_read(r);
+		text->en_wrap_width = iarray_read(r);
+		raw_text = iarray_read_string_or_null(r);
+	} else {
+		text->text_pos = 0;
+		text->enable_tag = false;
+		text->show_time = 0;
+		text->count_return = false;
+		text->en_wrap_width = 0;
+	}
+	if (!r->error) {
+		if (raw_text) {
+			parts_text_append_translated(parts, text, raw_text);
+		} else {
+			for (int i = 0; i < nr_lines; i++) {
+				if (i > 0) {
+					struct string *nl = make_string("\n", 1);
+					parts_text_append_translated(parts, text, nl);
+					free_string(nl);
+				}
+				parts_text_append_translated(parts, text, saved_lines[i]);
+			}
+		}
+	}
+	if (raw_text)
+		free_string(raw_text);
+	for (int i = 0; i < nr_lines; i++) {
+		if (saved_lines[i])
+			free_string(saved_lines[i]);
+	}
+	free(saved_lines);
 }
 
 static void save_parts_animation(struct iarray_writer *w, struct parts_animation *anim)
@@ -360,6 +413,8 @@ static void save_parts_cp_op(struct iarray_writer *w, struct parts_cp_op *op)
 		iarray_write(w, op->text.y);
 		iarray_write(w, op->text.line_space);
 		iarray_write_text_style(w, &op->text.style);
+		iarray_write_float(w, op->text.x_offset);
+		iarray_write(w, op->text.style.no_advance_edges ? 1 : 0);
 		break;
 	case PARTS_CP_GRAY_FILTER:
 		iarray_write(w, op->filter.x);
@@ -516,6 +571,13 @@ static struct parts_cp_op *load_parts_cp_op(struct iarray_reader *r, int version
 		op->text.y = iarray_read(r);
 		op->text.line_space = iarray_read(r);
 		iarray_read_text_style(r, &op->text.style);
+		if (version >= 40) {
+			op->text.x_offset = iarray_read_float(r);
+			op->text.style.no_advance_edges = !!iarray_read(r);
+		} else {
+			op->text.x_offset = 0.0f;
+			op->text.style.no_advance_edges = false;
+		}
 		break;
 	case PARTS_CP_GRAY_FILTER:
 		op->filter.x = iarray_read(r);
@@ -872,8 +934,12 @@ static void save_flat_layer_state(struct iarray_writer *w, struct flat_layer_sta
 }
 
 static struct flat_layer_state *load_flat_layer_state(struct iarray_reader *r,
-		struct flat *fl, struct flat_timeline *timelines, size_t nr_timelines)
+		struct flat *fl, struct flat_timeline *timelines, size_t nr_timelines, int depth)
 {
+	if (depth > 64) {
+		r->error = 1;
+		return NULL;
+	}
 	if (!iarray_read(r))
 		return NULL;
 	int current_frame = iarray_read(r);
@@ -881,7 +947,11 @@ static struct flat_layer_state *load_flat_layer_state(struct iarray_reader *r,
 	bool suppress_advance = !!iarray_read(r);
 	int jump_target = iarray_read(r);
 	int last_rendered_frame = iarray_read(r);
-	int saved_nr_timelines = max(0, iarray_read(r));
+	int saved_nr_timelines = iarray_read(r);
+	if (r->error || saved_nr_timelines < 0 || (unsigned)saved_nr_timelines > r->size - r->pos) {
+		r->error = 1;
+		return NULL;
+	}
 	size_t alloc_tl = fl ? nr_timelines : (size_t)saved_nr_timelines;
 	struct flat_layer_state *s = parts_flat_layer_state_new(alloc_tl);
 	s->current_frame = current_frame;
@@ -892,25 +962,37 @@ static struct flat_layer_state *load_flat_layer_state(struct iarray_reader *r,
 	for (int i = 0; i < saved_nr_timelines; i++) {
 		int lsk = iarray_read(r);
 		bool dis = !!iarray_read(r);
+		if (r->error)
+			return s;
 		if ((size_t)i < s->nr_timelines) {
 			s->last_script_keys[i] = lsk;
 			s->disabled_timelines[i] = dis;
 		}
 	}
-	int birth_count = max(0, iarray_read(r));
-	for (int i = 0; i < birth_count; i++) {
+	int birth_count = iarray_read(r);
+	if (r->error || birth_count < 0 || (unsigned)birth_count > r->size - r->pos) {
+		r->error = 1;
+		return s;
+	}
+	for (int i = 0; i < birth_count && !r->error; i++) {
 		int tl_idx = iarray_read(r);
 		int frame = iarray_read(r);
 		unsigned inst = (unsigned)iarray_read(r);
 		bool has_pos = !!iarray_read(r);
 		vec3 pos = { iarray_read_float(r), iarray_read_float(r), iarray_read_float(r) };
 		bool has_anc = !!iarray_read(r);
-		int ac = max(0, iarray_read(r));
+		int ac = iarray_read(r);
+		if (r->error || ac < 0 || (unsigned)ac > r->size - r->pos) {
+			r->error = 1;
+			return s;
+		}
 		struct flat_key_data_graphic anc[FLAT_MAX_ANCESTOR_DEPTH];
-		for (int d = 0; d < ac; d++) {
+		for (int d = 0; d < ac && !r->error; d++) {
 			struct flat_key_data_graphic tmp;
 			load_flat_key_graphic(r, d < FLAT_MAX_ANCESTOR_DEPTH ? &anc[d] : &tmp);
 		}
+		if (r->error)
+			return s;
 		if (timelines && tl_idx >= 0 && (size_t)tl_idx < nr_timelines) {
 			struct flat_emitter_birth *b = parts_flat_get_emitter_birth(
 					s, &timelines[tl_idx], tl_idx, frame, inst, true);
@@ -922,7 +1004,7 @@ static struct flat_layer_state *load_flat_layer_state(struct iarray_reader *r,
 				b->ancestor_keys[d] = anc[d];
 		}
 	}
-	for (int i = 0; i < saved_nr_timelines; i++) {
+	for (int i = 0; i < saved_nr_timelines && !r->error; i++) {
 		struct flat_timeline *child_tls = NULL;
 		size_t child_nr = 0;
 		if (fl && timelines && (size_t)i < nr_timelines
@@ -933,13 +1015,42 @@ static struct flat_layer_state *load_flat_layer_state(struct iarray_reader *r,
 				child_nr = fl->libraries[lib_idx].timeline.nr_timelines;
 			}
 		}
-		struct flat_layer_state *child = load_flat_layer_state(r, fl, child_tls, child_nr);
+		struct flat_layer_state *child = load_flat_layer_state(r, fl, child_tls, child_nr, depth + 1);
 		if ((size_t)i < s->nr_timelines)
 			s->children[i] = child;
 		else
 			parts_flat_layer_state_free(child);
 	}
 	return s;
+}
+
+static void apply_flat_disabled_layers(struct flat *fl, struct flat_layer_state *s,
+		struct flat_timeline *timelines, size_t nr_timelines,
+		struct string *const *disabled, size_t nr_disabled, int depth)
+{
+	if (!fl || !s || !timelines || !disabled || !nr_disabled || depth > FLAT_MAX_ANCESTOR_DEPTH)
+		return;
+	size_t n = min(s->nr_timelines, nr_timelines);
+	for (size_t i = 0; i < n; i++) {
+		if (timelines[i].name) {
+			for (size_t d = 0; d < nr_disabled; d++) {
+				if (disabled[d] && !strcmp(timelines[i].name->text, disabled[d]->text)) {
+					s->disabled_timelines[i] = true;
+					break;
+				}
+			}
+		}
+		if (timelines[i].type == FLAT_TIMELINE_GRAPHIC && s->children && s->children[i]
+				&& timelines[i].library_name) {
+			int lib_idx = parts_flat_find_library(fl, timelines[i].library_name->text);
+			if (lib_idx >= 0 && fl->libraries[lib_idx].type == FLAT_LIB_TIMELINE) {
+				apply_flat_disabled_layers(fl, s->children[i],
+						fl->libraries[lib_idx].timeline.timelines,
+						fl->libraries[lib_idx].timeline.nr_timelines,
+						disabled, nr_disabled, depth + 1);
+			}
+		}
+	}
 }
 
 static void save_parts_flat(struct iarray_writer *w, struct parts_flat *flat)
@@ -952,6 +1063,9 @@ static void save_parts_flat(struct iarray_writer *w, struct parts_flat *flat)
 	iarray_write(w, flat->begin_seek_frame);
 	iarray_write(w, flat->pending_seek_delta);
 	save_flat_layer_state(w, flat->root_state);
+	iarray_write(w, (int)flat->nr_disabled_layers);
+	for (size_t i = 0; i < flat->nr_disabled_layers; i++)
+		iarray_write_string_or_null(w, flat->disabled_layers[i]);
 }
 
 static void load_parts_flat(struct iarray_reader *r, struct parts *parts,
@@ -972,12 +1086,54 @@ static void load_parts_flat(struct iarray_reader *r, struct parts *parts,
 		struct flat_layer_state *loaded = load_flat_layer_state(
 				r, flat->flat,
 				flat->flat ? flat->flat->timelines : NULL,
-				flat->flat ? flat->flat->nr_timelines : 0);
+				flat->flat ? flat->flat->nr_timelines : 0, 0);
 		if (flat->flat && loaded) {
 			parts_flat_layer_state_free(flat->root_state);
 			flat->root_state = loaded;
 		} else {
 			parts_flat_layer_state_free(loaded);
+		}
+	}
+	if (version >= 43) {
+		int nr_disabled = iarray_read(r);
+		if (r->error || nr_disabled < 0 || nr_disabled > 4096) {
+			r->error = 1;
+			return;
+		}
+		if (nr_disabled > 0) {
+			struct string **list = xcalloc((size_t)nr_disabled, sizeof(*list));
+			size_t count = 0;
+			for (int i = 0; i < nr_disabled && !r->error; i++) {
+				struct string *layer = iarray_read_string_or_null(r);
+				if (!layer)
+					continue;
+				if (flat->flat) {
+					bool dup = false;
+					for (size_t j = 0; j < count; j++) {
+						if (!strcmp(list[j]->text, layer->text)) {
+							dup = true;
+							break;
+						}
+					}
+					if (!dup)
+						list[count++] = layer;
+					else
+						free_string(layer);
+				} else {
+					free_string(layer);
+				}
+			}
+			if (!r->error && flat->flat && count > 0) {
+				flat->disabled_layers = list;
+				flat->nr_disabled_layers = count;
+				apply_flat_disabled_layers(flat->flat, flat->root_state,
+						flat->flat->timelines, flat->flat->nr_timelines,
+						flat->disabled_layers, flat->nr_disabled_layers, 0);
+			} else {
+				for (size_t i = 0; i < count; i++)
+					free_string(list[i]);
+				free(list);
+			}
 		}
 	}
 }
@@ -1142,7 +1298,7 @@ static void load_parts_state(struct iarray_reader *r, struct parts *parts,
 		load_parts_cg(r, parts, &state->cg);
 		break;
 	case PARTS_TEXT:
-		load_parts_text(r, parts, &state->text);
+		load_parts_text(r, parts, &state->text, version);
 		break;
 	case PARTS_ANIMATION:
 		load_parts_animation(r, parts, &state->anim);
@@ -1308,6 +1464,8 @@ static void save_message_window(struct iarray_writer *w, struct parts *parts, st
 	iarray_write_text_style(w, &m->label.text.ruby_ts);
 	iarray_write(w, m->label.text.ruby_char_space);
 	iarray_write(w, m->ruby_line_space);
+	iarray_write(w, m->enable_word_wrap ? 1 : 0);
+	iarray_write(w, m->wrap_explicitly_set ? 1 : 0);
 	save_parts_state(w, parts, &m->key_wait);
 }
 
@@ -1353,6 +1511,8 @@ static void load_message_window(struct iarray_reader *r, struct parts *parts, in
 		m->label.text.ruby_char_space = iarray_read(r);
 		m->ruby_line_space = iarray_read(r);
 	}
+	m->enable_word_wrap = version >= 41 ? !!iarray_read(r) : true;
+	m->wrap_explicitly_set = version >= 42 ? !!iarray_read(r) : !m->enable_word_wrap;
 	parts_message_window_rebuild_text(parts);
 	load_parts_state(r, parts, &m->key_wait, version, fonts);
 	// Sys43 resumes a loaded message fully visible, without its wait marker.
@@ -1543,7 +1703,11 @@ static void load_parts(struct iarray_reader *r, int version, int target_no,
 		free_string(parts->user_component_name);
 		parts->user_component_name = iarray_read_string(r);
 		int count = iarray_read(r);
-		for (int i = 0; i < count; i++) {
+		if (r->error || count < 0 || (unsigned)count > r->size - r->pos) {
+			r->error = 1;
+			return;
+		}
+		for (int i = 0; i < count && !r->error; i++) {
 			struct parts_user_value *v = xcalloc(1, sizeof(*v));
 			v->key = iarray_read_string(r);
 			v->value = iarray_read_string(r);
@@ -1604,7 +1768,14 @@ static void load_parts(struct iarray_reader *r, int version, int target_no,
 	if (version >= 25) {
 		parts->checkbox_show_link = iarray_read(r);
 		free(parts->radio_children);
-		parts->nr_radio_children = iarray_read(r);
+		int nr_radio = iarray_read(r);
+		if (r->error || nr_radio < 0 || (unsigned)nr_radio > r->size - r->pos) {
+			parts->nr_radio_children = 0;
+			parts->radio_children = NULL;
+			r->error = 1;
+			return;
+		}
+		parts->nr_radio_children = nr_radio;
 		parts->radio_children = parts->nr_radio_children > 0
 			? xmalloc(parts->nr_radio_children * sizeof(int)) : NULL;
 		for (int i = 0; i < parts->nr_radio_children; i++)
@@ -1632,7 +1803,11 @@ static void load_parts(struct iarray_reader *r, int version, int target_no,
 	parts->text_box_max_length = version >= 33 ? iarray_read(r) : 0;
 	parts->message_window_effect_link = version >= 36 ? !!iarray_read(r) : false;
 	int motion_count = iarray_read(r);
-	for (int i = 0; i < motion_count; i++) {
+	if (r->error || motion_count < 0 || (unsigned)motion_count > r->size - r->pos) {
+		r->error = 1;
+		return;
+	}
+	for (int i = 0; i < motion_count && !r->error; i++) {
 		struct parts_motion *motion = load_parts_motion(r, version);
 		parts_add_motion(parts, motion);
 	}
@@ -1823,14 +1998,23 @@ static void save_numeral_fonts(struct iarray_writer *w)
 
 static void load_numeral_fonts(struct iarray_reader *r, int version)
 {
-	parts_nr_numeral_fonts = iarray_read(r);
-	if (parts_nr_numeral_fonts <= 0) {
+	int count = iarray_read(r);
+	if (r->error || count <= 0) {
 		parts_nr_numeral_fonts = 0;
 		parts_numeral_fonts = NULL;
 		return;
 	}
-	parts_numeral_fonts = xcalloc(parts_nr_numeral_fonts, sizeof(struct parts_numeral_font));
-	for (int i = 0; i < parts_nr_numeral_fonts; i++) {
+	unsigned min_per_font = version >= 35 ? 15u : 14u;
+	if ((unsigned)count > (r->size - r->pos) / min_per_font) {
+		WARNING("invalid numeral font count %d in parts save", count);
+		parts_nr_numeral_fonts = 0;
+		parts_numeral_fonts = NULL;
+		r->error = 1;
+		return;
+	}
+	parts_nr_numeral_fonts = count;
+	parts_numeral_fonts = xcalloc(count, sizeof(struct parts_numeral_font));
+	for (int i = 0; i < count; i++) {
 		struct parts_numeral_font *font = &parts_numeral_fonts[i];
 		font->type = iarray_read(r);
 		font->cg_no = iarray_read(r);
@@ -1838,6 +2022,8 @@ static void load_numeral_fonts(struct iarray_reader *r, int version)
 			font->width[j] = iarray_read(r);
 		}
 		font->cg_name = version >= 35 ? iarray_read_string_or_null(r) : NULL;
+		if (r->error)
+			break;
 		parts_numeral_font_init(font);
 	}
 }
@@ -1888,6 +2074,7 @@ static bool parts_engine_save(struct page **buffer, bool save_hidden, bool backs
 	iarray_write(&w, 0); // size of parts list
 
 	unsigned count = 0;
+	parts_list_ensure_sorted(parts_current);
 	struct parts *parts;
 	PARTS_LIST_FOREACH(parts) {
 		if (!save_hidden && !parts->global.show)
@@ -1972,7 +2159,7 @@ bool PE_SaveBackScene(struct page **buffer)
 
 bool PE_Load(struct page **buffer)
 {
-	if (!(*buffer)) {
+	if (!buffer || !(*buffer) || (*buffer)->type != ARRAY_PAGE) {
 		WARNING("savedata array is empty");
 		return false;
 	}
@@ -1985,7 +2172,7 @@ bool PE_Load(struct page **buffer)
 		return false;
 	}
 	int version = iarray_read(&r);
-	if (version > CURRENT_SAVE_VERSION) {
+	if (r.error || version < 0 || version > CURRENT_SAVE_VERSION) {
 		WARNING("unrecognized savedata version");
 		return false;
 	}
@@ -1994,14 +2181,26 @@ bool PE_Load(struct page **buffer)
 		PE_ReleaseMessage();
 	parts_release_all();
 
-	if (version > 1)
+	if (version > 1) {
 		load_numeral_fonts(&r, version);
+		if (r.error && parts_current->background)
+			return false;
+	}
 
 	if (version > 3 || (version == 3 && parts_multi_controller)) {
 		ctrl_stack.active = iarray_read(&r);
-		ctrl_stack.nr_controllers = iarray_read(&r);
-		if (ctrl_stack.nr_controllers < 0 || ctrl_stack.nr_controllers > PARTS_CONTROLLER_STACK_MAX)
-			VM_ERROR("Invalid controller count in parts save");
+		int nr_controllers = iarray_read(&r);
+		if (r.error || nr_controllers < 0 || nr_controllers > PARTS_CONTROLLER_STACK_MAX) {
+			WARNING("Invalid controller count %d in parts save", nr_controllers);
+			ctrl_stack.nr_controllers = 0;
+			return false;
+		}
+		if (version >= 10 && (r.size - r.pos < 1 || (unsigned)nr_controllers > r.size - r.pos - 1)) {
+			WARNING("Truncated controller stack (%d) in parts save", nr_controllers);
+			ctrl_stack.nr_controllers = 0;
+			return false;
+		}
+		ctrl_stack.nr_controllers = nr_controllers;
 		if (version >= 10) {
 			ctrl_stack.overlay_id = iarray_read(&r);
 			for (int i = 0; i < ctrl_stack.nr_controllers; i++) ctrl_stack.ids[i] = iarray_read(&r);
@@ -2015,13 +2214,17 @@ bool PE_Load(struct page **buffer)
 		free_string(click_miss_sound);
 	}
 	int nr_parts = iarray_read(&r);
-	if (nr_parts < 0) {
+	if (r.error || nr_parts < 0 || (unsigned)nr_parts > r.size - r.pos) {
 		WARNING("invalid parts count");
 		return false;
 	}
 
-	for (int i = 0; i < nr_parts; i++) {
+	for (int i = 0; i < nr_parts && !r.error; i++) {
 		load_parts(&r, version, -1, NULL);
+	}
+	if (r.error && parts_current->background) {
+		WARNING("Truncated or corrupt BackScene save data");
+		return false;
 	}
 	if (parts_v2) {
 		// Resolve the complete hierarchy before recursive updates can remove
@@ -2030,13 +2233,21 @@ bool PE_Load(struct page **buffer)
 		PARTS_LIST_FOREACH(parts) {
 			struct parts *parent = parts->pending_parent >= 0
 				? parts_try_get(parts->pending_parent) : NULL;
-			for (struct parts *p = parent; p; p = p->parent)
-				if (p == parts) VM_ERROR("Cyclic parts parent relationship in save");
+			for (struct parts *p = parent; p; p = p->parent) {
+				if (p == parts) {
+					WARNING("Ignoring cyclic parent %d for parts %d in save",
+							parts->pending_parent, parts->no);
+					parent = NULL;
+					break;
+				}
+			}
 			parts->parent = parent;
 			if (parent) TAILQ_INSERT_TAIL(&parent->children, parts, child_list_entry);
 			parts->pending_parent = -1;
 		}
+		parts_current->full_tree_dirty = true;
 		parts_render_gen++;
+		parts_text_layout_dirty();
 		PARTS_LIST_FOREACH(parts) {
 			parts_world_matrix(parts, parts->committed_matrix);
 		}
@@ -2045,7 +2256,7 @@ bool PE_Load(struct page **buffer)
 	if (!parts_current->background) {
 		if (version >= 27) {
 			if (iarray_read(&r)) {
-				parts_activities_load(&r);
+				parts_activities_load(&r, version);
 				parts_input_load_state(&r, version);
 				if (version >= 38) {
 					bool is_motion = iarray_read(&r) != 0;
@@ -2090,6 +2301,10 @@ bool PE_Load(struct page **buffer)
 		}
 	}
 
+	if (r.error && parts_current->background) {
+		WARNING("Truncated or corrupt BackScene save data");
+		return false;
+	}
 	parts_engine_clean();
 	return true;
 }

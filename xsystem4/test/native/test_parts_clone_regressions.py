@@ -163,9 +163,19 @@ void parts_release(int n) {
     free(p->radio_children); free(p); objects[n]=NULL;
 }
 void parts_release_keep_activity(int n) { parts_release(n); }
-void PE_UpdateComponent(int t) { (void)t; updates++; }
+void PE_UpdateComponent(int t) {
+    (void)t; updates++;
+    // load_parts() leaves the part dirty, so the real function places it under its parent again.
+    for (int i = 0; i < 8; i++) {
+        struct parts *p = objects[i];
+        if (!p) continue;
+        SDL_FPoint base = p->parent ? p->parent->global.pos : root_pos;
+        p->global.pos = (SDL_FPoint){ base.x + p->local.pos.x, base.y + p->local.pos.y };
+    }
+}
 void parts_cg_async_flush_part(int parts_no) { (void)parts_no; }
 void parts_widget_rebuild(struct parts *p) { assert(p->component_type==0); rebuilds++; }
+struct parts_state *parts_display_state(struct parts *p) { return &p->states[p->state]; }
 void parts_state_reset(struct parts_state *s,enum parts_type t) { memset(s,0,sizeof(*s)); s->type=t; }
 void parts_panel_rebuild(struct parts *p) { (void)p; }
 void parts_scrollbar_rebuild(struct parts *p) { (void)p; }
@@ -221,7 +231,7 @@ static void load_message_window(struct iarray_reader *r,struct parts *p,int v,
     }
 }
 static void save_parts_motion(struct iarray_writer *w,struct parts_motion *m) { (void)w; (void)m; abort(); }
-static struct parts_motion *load_parts_motion(struct iarray_reader *r) { (void)r; abort(); }
+static struct parts_motion *load_parts_motion(struct iarray_reader *r, int version) { (void)r; (void)version; abort(); }
 '''
 
 TEST = r'''

@@ -16,6 +16,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "system4/ex.h"
@@ -23,6 +24,7 @@
 #include "system4/string.h"
 
 #include "xsystem4.h"
+#include "mainex_v12.h"
 #include "hll.h"
 
 #include "system4/utfsjis.h"
@@ -35,10 +37,16 @@
 static struct ex *ex;
 static struct ex_value **handles = NULL;
 static unsigned nr_handles = 0;
+static uint64_t main_ex_gen = 0;
 
 const struct ex *main_ex_get_file(void)
 {
-	return ex;
+	return ex ? ex : mainex_v12_get_file();
+}
+
+uint64_t main_ex_get_generation(void)
+{
+	return main_ex_gen + mainex_v12_get_generation();
 }
 
 static int set_indices(struct ex_value *val, int id)
@@ -131,12 +139,14 @@ static void MainEXFile_ModuleInit(void)
 		WARNING("No .ex file found; initializing empty MainEXFile");
 		ex = xcalloc(1, sizeof(struct ex));
 		rebuild_handles();
+		main_ex_gen++;
 		return;
 	}
 	if (!(ex = ex_read_file(config.ex_path)))
 		ERROR("Failed to load .ex file: %s", display_utf0(config.ex_path));
 
 	rebuild_handles();
+	main_ex_gen++;
 }
 
 static bool MainEXFile_AddEXText(struct string *file_path)
@@ -151,6 +161,7 @@ static bool MainEXFile_AddEXText(struct string *file_path)
 	ex_append(ex, add_ex);
 	ex_free(add_ex);
 	rebuild_handles();
+	main_ex_gen++;
 	return true;
 }
 
@@ -161,6 +172,7 @@ static void MainEXFile_ModuleFini(void)
 	free(handles);
 	handles = NULL;
 	nr_handles = 0;
+	main_ex_gen++;
 }
 
 HLL_WARN_UNIMPLEMENTED(false, bool, MainEXFile, ReloadDebugEXFile, void);

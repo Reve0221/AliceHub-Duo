@@ -33,13 +33,14 @@ def extract_function(rel_path: str, signature_prefix: str) -> str:
     return source[start:end]
 
 
-def compile_and_run_c(code: str) -> str:
+def compile_and_run_c(code: str, sources=()) -> str:
     with tempfile.TemporaryDirectory() as tmp:
         c_path = Path(tmp) / "test.c"
         exe_path = Path(tmp) / "test"
         c_path.write_text(code, encoding="utf-8")
         subprocess.run(
-            [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(exe_path)],
+            [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'include'}", str(c_path),
+             *map(str, sources), "-lm", "-o", str(exe_path)],
             check=True,
         )
         res = subprocess.run([str(exe_path)], check=True, capture_output=True, text=True)
@@ -317,6 +318,16 @@ int main(void) {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cJSON.h"
+
+static int settings_calls; // settings are applied at once instead of being queued
+static void modifier_api_set_ui_scale(int font, int scrollbar) { (void)font; (void)scrollbar; settings_calls++; }
+static int modifier_api_get_scrollbar_scale(void) { return 100; }
+static void modifier_api_set_letter_spacing(int pct) { (void)pct; settings_calls++; }
+static void modifier_api_set_line_spacing(int pct) { (void)pct; settings_calls++; }
+static void modifier_api_set_overflow_guard(bool on) { (void)on; settings_calls++; }
+static void alicehub_xsystem4_set_ai_enabled(bool on, bool prefetch) { (void)on; (void)prefetch; settings_calls++; }
+static void alicehub_xsystem4_set_text_capture_enabled(bool on) { (void)on; settings_calls++; }
 
 static pthread_mutex_t g_mod_mutex = PTHREAD_MUTEX_INITIALIZER;
 #define MOD_PENDING_ACTION_CAP 16
@@ -359,12 +370,16 @@ int main(void) {
     modifier_clear_actions_locked();
     assert(g_pending_action_count == 0);
 
+    // Text settings take effect at once; the VM has nothing to do for them.
+    modifier_api_apply_live_action("{\"fontAdjustments\":{\"letterSpacingPct\":120}}");
+    assert(settings_calls == 1 && g_pending_action_count == 0);
+
     puts("OK");
     return 0;
 }
 '''
         )
-        self.assertEqual(compile_and_run_c(harness), "OK")
+        self.assertEqual(compile_and_run_c(harness, [ROOT / "src/cJSON.c"]), "OK")
 
 
 if __name__ == "__main__":

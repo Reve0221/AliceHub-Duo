@@ -15,6 +15,7 @@
  */
 
 #include <assert.h>
+#include <math.h>
 
 #include "system4.h"
 #include "system4/cg.h"
@@ -37,6 +38,9 @@ struct gpx_surface {
 	int h;
 	bool has_pixel;
 	bool has_alpha;
+	bool amap_initialized;
+	bool has_amap_text;
+	int amap_text_max_x;
 	int no;
 };
 
@@ -81,14 +85,54 @@ static void free_surface(struct gpx_surface *sf)
 	free(sf);
 }
 
+static struct gpx_surface *get_surface(int sf_no)
+{
+	if (sf_no < 0 || sf_no >= nr_surfaces)
+		return NULL;
+	return surfaces[sf_no];
+}
+
 static struct texture *get_texture(int sf_no)
 {
-	if (sf_no < 0 || sf_no >= nr_surfaces || !surfaces[sf_no])
+	struct gpx_surface *sf = get_surface(sf_no);
+	if (!sf)
 		return NULL;
-	struct gpx_surface *sf = surfaces[sf_no];
 	if (!sf->texture.handle)
 		gfx_init_texture_rgba(&sf->texture, sf->w, sf->h, (SDL_Color){0, 0, 0, 255});
 	return &sf->texture;
+}
+
+static void clear_amap_text_extent(struct gpx_surface *sf)
+{
+	if (!sf)
+		return;
+	sf->has_amap_text = false;
+	sf->amap_text_max_x = 0;
+}
+
+static int measure_amap_text_width(const char *text)
+{
+	if (!text || !text[0])
+		return 0;
+	int base_size = gfx_get_font_size();
+	if (base_size <= 0)
+		return 0;
+	int pct = gfx_get_modifier_font_scale();
+	float eff_size = gfx_scale_modifier_font_size_pct((float)base_size, pct);
+	int ls_pct = gfx_get_letter_spacing_pct();
+	float ls_scale = (ls_pct > 0 && ls_pct != 100) ? (float)ls_pct / 100.0f : 1.0f;
+	float cfg_sx = config.text_x_scale > 0.0f ? config.text_x_scale : 1.0f;
+	int space = gfx_get_font_space();
+	float half_w = eff_size / 2.0f;
+	float full_w = eff_size;
+	float w = 0.0f;
+	for (const char *p = text; *p; ) {
+		bool two_byte = SJIS_2BYTE(*p) && p[1] != '\0';
+		float cw = two_byte ? full_w : half_w;
+		w += cw * cfg_sx * ls_scale + (float)space;
+		p += two_byte ? 2 : 1;
+	}
+	return w > 0.0f ? (int)ceilf(w) : 0;
 }
 
 static void Gpx2Plus_Init(possibly_unused void *imainsystem, possibly_unused struct string *link_file_name)
@@ -109,6 +153,7 @@ static void Gpx2Plus_Init(possibly_unused void *imainsystem, possibly_unused str
 	Texture *t = gfx_main_surface();
 	struct gpx_surface *sf = create_surface(t->w, t->h);
 	assert(sf && sf->no == 0);
+	sf->amap_initialized = true;
 
 	msgbuf.cap = 1024;
 	msgbuf.len = 0;
@@ -191,6 +236,7 @@ static int Gpx2Plus_LoadCG(int cg_num)
 	sf->h = cg->metrics.h;
 	sf->has_pixel = cg->metrics.has_pixel;
 	sf->has_alpha = cg->metrics.has_alpha;
+	sf->amap_initialized = true;
 	cg_free(cg);
 	return sf->no;
 }
@@ -234,10 +280,13 @@ static void Gpx2Plus_CopyBright(int destSurface, int dx, int dy, int srcSurface,
 
 static void Gpx2Plus_CopyAMap(int destSurface, int dx, int dy, int srcSurface, int sx, int sy, int width, int height)
 {
+	struct gpx_surface *dst_sf = get_surface(destSurface);
 	struct texture *dst = get_texture(destSurface);
 	struct texture *src = get_texture(srcSurface);
 	if (!dst || !src)
 		return;
+	clear_amap_text_extent(dst_sf);
+	dst_sf->amap_initialized = true;
 	gfx_copy_amap(dst, dx, dy, src, sx, sy, width, height);
 }
 
@@ -310,9 +359,12 @@ static void Gpx2Plus_FillAlphaColor(int surface, int x, int y, int width, int he
 
 static void Gpx2Plus_FillAMap(int surface, int x, int y, int width, int height, int alpha)
 {
+	struct gpx_surface *dst_sf = get_surface(surface);
 	struct texture *dst = get_texture(surface);
 	if (!dst)
 		return;
+	clear_amap_text_extent(dst_sf);
+	dst_sf->amap_initialized = true;
 	gfx_fill_amap(dst, x, y, width, height, alpha);
 }
 
@@ -360,13 +412,39 @@ static void Gpx2Plus_CopyStretchReduce(int destSurface, int dx, int dy, int dWid
 
 static void Gpx2Plus_CopyStretchReduceAMap(int destSurface, int dx, int dy, int dWidth, int dHeight, int srcSurface, int sx, int sy, int sWidth, int sHeight)
 {
-	if (game_daibanchou_en)
-		sWidth /= 2;
+	struct gpx_surface *dst_sf = get_surface(destSurface);
+	struct gpx_surface *src_sf = get_surface(srcSurface);
+	if (!dst_sf || !src_sf)
+		return;
+	int copy_dw = dWidth;
+	if (game_daibanchou_en && src_sf->has_amap_text && sx >= 0 && sWidth > 0 && dWidth > 0) {
+		// Daibanchou EN's StructRegionalSelect::DrawMenuItem passes 2x the
+		// rendered ASCII width (full-width cell estimate), whereas building
+		// icon headers pass the true 1x width. Clamp trailing blank width
+		// past the rendered text extent, copy only the painted text at 1:1
+		// (or reduced to dWidth), and clear any remaining destination tail
+		// to alpha=0 so unpainted alpha=255 pixels never become a black bar.
+		int actual_w = src_sf->amap_text_max_x - sx;
+		if (actual_w > 0 && sWidth > actual_w) {
+			sWidth = actual_w;
+			int target_w = (sHeight > 0 && dHeight > 0)
+				? (int)lroundf((float)actual_w * (float)dHeight / (float)sHeight)
+				: actual_w;
+			if (target_w < 1)
+				target_w = 1;
+			if (target_w < dWidth)
+				copy_dw = target_w;
+		}
+	}
 	struct texture *dst = get_texture(destSurface);
 	struct texture *src = get_texture(srcSurface);
 	if (!dst || !src)
 		return;
-	gfx_copy_stretch_amap(dst, dx, dy, dWidth, dHeight, src, sx, sy, sWidth, sHeight);
+	clear_amap_text_extent(dst_sf);
+	dst_sf->amap_initialized = true;
+	gfx_copy_stretch_amap(dst, dx, dy, copy_dw, dHeight, src, sx, sy, sWidth, sHeight);
+	if (copy_dw < dWidth && dHeight > 0)
+		gfx_fill_amap(dst, dx + copy_dw, dy, dWidth - copy_dw, dHeight, 0);
 }
 
 static void Gpx2Plus_CopyReverseLR(int destSurface, int dx, int dy, int srcSurface, int sx, int sy, int width, int height)
@@ -389,10 +467,13 @@ static void Gpx2Plus_CopyReverseUD(int destSurface, int dx, int dy, int srcSurfa
 
 static void Gpx2Plus_CopyReverseAMapLR(int destSurface, int dx, int dy, int srcSurface, int sx, int sy, int width, int height)
 {
+	struct gpx_surface *dst_sf = get_surface(destSurface);
 	struct texture *dst = get_texture(destSurface);
 	struct texture *src = get_texture(srcSurface);
 	if (!dst || !src)
 		return;
+	clear_amap_text_extent(dst_sf);
+	dst_sf->amap_initialized = true;
 	gfx_copy_reverse_amap_LR(dst, dx, dy, src, sx, sy, width, height);
 }
 
@@ -422,10 +503,30 @@ static void Gpx2Plus_DrawText(int surface, int x, int y, struct string *text)
 
 static void Gpx2Plus_DrawTextToAMap(int surface, int x, int y, struct string *text)
 {
+	struct gpx_surface *dst_sf = get_surface(surface);
 	struct texture *dst = get_texture(surface);
-	if (!dst)
+	if (!dst || !dst_sf || !text)
 		return;
+	if (game_daibanchou_en && !dst_sf->amap_initialized) {
+		// Gpx2Plus lazily initializes new surfaces to alpha=255. When Daibanchou EN
+		// draws half-width ASCII into a full-width-sized surface without calling
+		// FillAMap(0) first, clear the uninitialized AMap so unpainted trailing
+		// pixels stay transparent instead of rendering as a solid black bar.
+		gfx_fill_amap(dst, 0, 0, dst->w, dst->h, 0);
+	}
+	dst_sf->amap_initialized = true;
 	gfx_draw_text_to_amap(dst, x, y, text->text);
+	int tw = measure_amap_text_width(text->text);
+	if (tw > 0) {
+		int end_x = x + tw;
+		if (end_x > dst_sf->w)
+			end_x = dst_sf->w;
+		if (end_x > 0) {
+			if (!dst_sf->has_amap_text || end_x > dst_sf->amap_text_max_x)
+				dst_sf->amap_text_max_x = end_x;
+			dst_sf->has_amap_text = true;
+		}
+	}
 }
 
 static void Gpx2Plus_SetFontSize(int size)
@@ -498,36 +599,54 @@ static void Gpx2Plus_MsgClearText(void)
 	msgbuf.text[0] = '\0';
 }
 
-static int calculate_line_height(int current_size, const char *s)
+static int calculate_line_height_pct(int current_size, int old_size, const char *s, int pct)
 {
 	int max_size = 0, len;
+	int cur = current_size;
+	int prev = old_size;
 	while (*s) {
 		if (*s != '<') {
-			max_size = max(max_size, current_size);
+			int scaled = (int)ceilf(gfx_scale_modifier_font_size_pct((float)cur, pct));
+			max_size = max(max_size, scaled);
 			s = strchr(s, '<');
 			if (!s)
 				break;
 		}
 		if (!strncmp(s, "<R>", 3))
 			break;
-		if (sscanf(s, "<S%d>%n", &current_size, &len) == 1)
+		int new_size = 0;
+		if (sscanf(s, "<S%d>%n", &new_size, &len) == 1 && len > 0) {
+			prev = cur;
+			cur = new_size;
 			s += len;
-		else {
+		} else if (!strncmp(s, "</S>", 4)) {
+			cur = prev;
+			s += 4;
+		} else {
 			s = strchr(s, '>');
 			if (!s)
 				break;
 			s++;
 		}
 	}
-	return max_size ? max_size : current_size;
+	return max_size ? max_size : (int)ceilf(gfx_scale_modifier_font_size_pct((float)current_size, pct));
 }
 
-static void Gpx2Plus_MsgDraw(int surface, int x, int y)
+static int gpx2_decode_codepoint(const char *ch)
 {
-	struct texture *dst = get_texture(surface);
-	if (!dst)
-		return;
+	if (!ch || !*ch)
+		return 0;
+	if ((unsigned char)ch[0] < 0x80)
+		return (unsigned char)ch[0];
+	int code = 0;
+	if (mai_sjis_char2unicode(ch, &code) && code > 0)
+		return code;
+	return 0;
+}
 
+static void gpx2_msg_run(struct texture *dst, int x, int y, char *msg, int pct,
+		bool render, int *out_max_w, int *out_h)
+{
 	struct text_style ts = {
 		.face = FONT_GOTHIC,
 		.size = 16.0f,
@@ -545,12 +664,16 @@ static void Gpx2Plus_MsgDraw(int surface, int x, int y)
 		.font_size = NULL
 	};
 	int line_space = 0;
+	int base_size = 16;
 	int old_size = 16;
 	enum font_face old_face = FONT_GOTHIC;
 
 	Point pos = POINT(x, y);
-	char *s = msgbuf.text;
-	int line_height = calculate_line_height(ts.size, s);
+	char *s = msg;
+	int line_height = calculate_line_height_pct(base_size, old_size, s, pct);
+	int max_right = x;
+	int max_bottom = y;
+
 	while (*s) {
 		int skiplen = 0, a1, a2, a3;
 		if (*s != '<') {
@@ -561,23 +684,82 @@ static void Gpx2Plus_MsgDraw(int surface, int x, int y)
 			} else {
 				skiplen = strlen(s);
 			}
-			pos.y += line_height - ts.size;  // bottom align
-			pos.x += gfx_render_text(dst, pos.x, pos.y, s, &ts, true);
-			pos.y -= line_height - ts.size;
+			ts.size = (float)base_size;
+			ts.font_size = NULL;
+			struct text_style eff_ts = gfx_effective_text_style_pct(&ts, pct);
+			int eff_size = (int)ceilf(eff_ts.size);
+			int right_limit = (dst->w > x) ? (dst->w - 4) : 0;
+			bool can_wrap = (gfx_overflow_guard_enabled() && (pct > 100 || gfx_get_letter_spacing_pct() > 100)) && right_limit > x + eff_size
+				&& dst->h > y && (dst->h - y) >= line_height * 2;
+
+			if (!can_wrap) {
+				int draw_y = pos.y + max(0, line_height - eff_size);
+				int adv = render
+					? gfx_render_text(dst, pos.x, draw_y, s, &eff_ts, true)
+					: lroundf(gfx_size_text(&eff_ts, s));
+				pos.x += adv;
+				if (pos.x > max_right)
+					max_right = pos.x;
+				if (pos.y + max(line_height, (int)ceilf(text_style_height(&eff_ts))) > max_bottom)
+					max_bottom = pos.y + max(line_height, (int)ceilf(text_style_height(&eff_ts)));
+			} else {
+				char *p = s;
+				while (*p) {
+					char *seg_start = p;
+					int seg_x = pos.x;
+					while (*p) {
+						char ch[3] = { 0, 0, 0 };
+						char *next = sjis_skip_char(p);
+						size_t clen = (size_t)(next - p);
+						if (clen > 2)
+							clen = 2;
+						memcpy(ch, p, clen);
+						int ch_w = lroundf(gfx_size_char(&eff_ts, ch) + eff_ts.font_spacing);
+						int code = gpx2_decode_codepoint(ch);
+						if (seg_x > x && seg_x + ch_w > right_limit
+								&& !gfx_is_closing_punct(code)) {
+							break;
+						}
+						seg_x += ch_w;
+						p = next;
+					}
+					if (p == seg_start)
+						p = sjis_skip_char(p);
+					char saved = *p;
+					*p = '\0';
+					int draw_y = pos.y + max(0, line_height - eff_size);
+					int adv = render
+						? gfx_render_text(dst, pos.x, draw_y, seg_start, &eff_ts, true)
+						: lroundf(gfx_size_text(&eff_ts, seg_start));
+					*p = saved;
+					pos.x += adv;
+					if (pos.x > max_right)
+						max_right = pos.x;
+					int eff_line_h = max(line_height, (int)ceilf(text_style_height(&eff_ts)));
+					if (pos.y + eff_line_h > max_bottom)
+						max_bottom = pos.y + eff_line_h;
+					if (*p) {
+						pos.x = x;
+						pos.y += eff_line_h + max(0, line_space);
+					}
+				}
+			}
 			if (lb)
 				*lb = '<';
 		} else if (sscanf(s, "<F%d>%n", &a1, &skiplen) == 1) {
 			old_face = ts.face;
 			ts.face = a1;
+			ts.font_size = NULL;
 		} else if (!strncmp(s, "</F>", 4)) {
 			skiplen = 4;
 			ts.face = old_face;
+			ts.font_size = NULL;
 		} else if (sscanf(s, "<S%d>%n", &a1, &skiplen) == 1) {
-			old_size = ts.size;
-			ts.size = a1;
+			old_size = base_size;
+			base_size = a1;
 		} else if (!strncmp(s, "</S>", 4)) {
 			skiplen = 4;
-			ts.size = old_size;
+			base_size = old_size;
 		} else if (sscanf(s, "<C%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3) {
 			ts.color = (SDL_Color) { .r = a1, .g = a2, .b = a3, .a = 255 };
 		} else if (sscanf(s, "<KC%d,%d,%d>%n", &a1, &a2, &a3, &skiplen) == 3) {
@@ -592,7 +774,7 @@ static void Gpx2Plus_MsgDraw(int surface, int x, int y)
 			skiplen = 3;
 			pos.x = x;
 			pos.y += line_height + line_space;
-			line_height = calculate_line_height(ts.size, s + skiplen);
+			line_height = calculate_line_height_pct(base_size, old_size, s + skiplen, pct);
 		} else if (sscanf(s, "<SPW%d>%n", &a1, &skiplen) == 1) {
 			ts.font_spacing = a1;
 		} else if (sscanf(s, "<SPH%d>%n", &a1, &skiplen) == 1) {
@@ -600,15 +782,58 @@ static void Gpx2Plus_MsgDraw(int surface, int x, int y)
 		} else {
 			char *rb = strchr(s, '>');
 			if (rb) {
-				WARNING("Unknown command %.*s", ++rb - s, s);
+				if (render)
+					WARNING("Unknown command %.*s", (int)(++rb - s), s);
+				else
+					rb++;
 				skiplen = rb - s;
 			} else {
-				WARNING("Unfinished command in message '%s'", msgbuf.text);
+				if (render)
+					WARNING("Unfinished command in message '%s'", msg);
 				break;
 			}
 		}
+		if (skiplen <= 0)
+			break;
 		s += skiplen;
 	}
+
+	if (out_max_w)
+		*out_max_w = max(0, max_right - x);
+	if (out_h)
+		*out_h = max(0, max_bottom - y);
+}
+
+static void Gpx2Plus_MsgDraw(int surface, int x, int y)
+{
+	struct texture *dst = get_texture(surface);
+	if (!dst)
+		return;
+
+	int pct = gfx_get_modifier_font_scale();
+	int fit_pct = pct;
+	if ((gfx_overflow_guard_enabled() && (pct > 100 || gfx_get_letter_spacing_pct() > 100)) && dst->w > x && dst->h > y) {
+		int avail_w = dst->w - x;
+		int avail_h = dst->h - y;
+		int meas_w = 0, meas_h = 0;
+		gpx2_msg_run(dst, x, y, msgbuf.text, pct, false, &meas_w, &meas_h);
+		if (meas_h > avail_h || meas_w > avail_w) {
+			int lo_bound = pct < 100 ? pct : 100;
+			int lo = lo_bound, hi = pct - 1, best = lo_bound;
+			while (lo <= hi) {
+				int mid = (lo + hi) / 2;
+				gpx2_msg_run(dst, x, y, msgbuf.text, mid, false, &meas_w, &meas_h);
+				if (meas_h <= avail_h && meas_w <= avail_w) {
+					best = mid;
+					lo = mid + 1;
+				} else {
+					hi = mid - 1;
+				}
+			}
+			fit_pct = best;
+		}
+	}
+	gpx2_msg_run(dst, x, y, msgbuf.text, fit_pct, true, NULL, NULL);
 }
 
 struct gpx_effect_params {
@@ -703,7 +928,12 @@ static int fullscreen_effect(int effect, int dst_surf, int src_surf, int ms)
 			Gpx2Plus_Update(0, 0, config.view_width, config.view_height);
 			uint32_t t2 = (uint32_t)vm_time() - start;
 			if (t2 < t + 16) {
+#ifdef __EMSCRIPTEN__
+				if (vm_get_game_speed_percent() < 100)
+					vm_sleep((int)(t + 16 - t2));
+#else
 				vm_sleep((int)(t + 16 - t2));
+#endif
 				t = (uint32_t)vm_time() - start;
 			} else {
 				t = t2;
@@ -760,7 +990,12 @@ static int Gpx2Plus_EffectCopy(int effect, int wx, int wy,
 			Gpx2Plus_Update(wx, wy, width, height);
 			uint32_t t2 = (uint32_t)vm_time() - start;
 			if (t2 < t + 16) {
+#ifdef __EMSCRIPTEN__
+				if (vm_get_game_speed_percent() < 100)
+					vm_sleep((int)(t + 16 - t2));
+#else
 				vm_sleep((int)(t + 16 - t2));
+#endif
 				t = (uint32_t)vm_time() - start;
 			} else {
 				t = t2;

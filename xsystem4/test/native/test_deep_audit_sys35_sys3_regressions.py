@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from native_harness import LINK_STUBS
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 XSYS35_ROOT = REPO_ROOT / "xsystem35"
 XSYS35_SRC = XSYS35_ROOT / "src"
@@ -96,7 +98,7 @@ def _compile_and_run_c(
             cmd.append(f"-I{inc}")
         cmd += (extra_cflags or [])
         cmd += [str(harness)] + [str(s) for s in sources]
-        cmd += ["-o", str(binary)] + (extra_ldflags or []) + ["-lm"]
+        cmd += [*LINK_STUBS, "-o", str(binary)] + (extra_ldflags or []) + ["-lm"]
         comp = subprocess.run(cmd, capture_output=True, text=True)
         if comp.returncode != 0:
             raise AssertionError(f"C compile failed:\nCMD: {' '.join(cmd)}\nSTDERR:\n{comp.stderr}")
@@ -497,7 +499,19 @@ static Uint32 g_mouse_mask = 0;
 static std::deque<SDL_Event> g_events;
 static std::vector<SDL_Finger> g_live_fingers;
 
+static int mock_SDL_PeepEvents(SDL_Event* out, int capacity, SDL_eventaction action, Uint32 low, Uint32 high) {
+    assert(action == SDL_PEEKEVENT);
+    int n = 0;
+    for (const auto& e : g_events)
+        if (n < capacity && low <= e.type && e.type <= high)
+            out[n++] = e;
+    return n;
+}
+
 #define SDL_GetTicks() (g_ticks)
+#define SDL_PumpEvents() ((void)0)
+#define SDL_FlushEvent(type) ((void)0)
+#define SDL_PeepEvents mock_SDL_PeepEvents
 #define SDL_PollEvent(ev) ([&](SDL_Event* out) -> int { \
     if (g_events.empty()) return 0; \
     *out = g_events.front(); g_events.pop_front(); return 1; \
@@ -616,6 +630,24 @@ int main() {
     g_live_fingers.clear();
     g_events.push_back(make_finger(SDL_FINGERUP, 0.4f, 0.5f, 10));
     assert(nact.get_key() == 0);
+
+    // Missing UPs must suppress the same clicks as explicit releases, including on motion.
+    for (int count : {2, 3}) {
+        for (int id = 1; id <= count; ++id) {
+            g_live_fingers.push_back({id, 0.2f * id, 0.5f, 1.0f});
+            g_events.push_back(make_finger(SDL_FINGERDOWN, 0.2f * id, 0.5f, id));
+        }
+        assert(nact.get_key() == (count == 2 ? 0x20 : 0));
+        while (!g_live_fingers.empty()) {
+            g_live_fingers.pop_back();
+            assert(nact.get_key() == 0);
+            assert(!system3_last_key_from_pointer());
+            if (!g_live_fingers.empty()) {
+                g_events.push_back(make_finger(SDL_FINGERMOTION, 0.22f, 0.5f, 1));
+                assert(nact.get_key() == 0);
+            }
+        }
+    }
 
     // 3. Subsequent quick single-finger tap -> 0x10 AND system3_last_key_from_pointer() == true
     g_ticks += 10;
@@ -877,6 +909,7 @@ int main() {
         """Verify all remaining Legacy system3 patches in generated sources."""
         sys3_build, _ = self._require_sys3_build()
         gk = (sys3_build / "nact_gakuenking.cpp").read_text(encoding="utf-8")
+        self.assertIn("D04 = cell & 0x1f;", gk)
         self.assertIn("system3_last_key_from_pointer()", gk)
         self.assertIn("map_out_of_bounds_tile = data[SAVE_OFF_OOB_TILE];", gk)
         self.assertIn("path.clear();", gk)
@@ -953,6 +986,7 @@ bool gfx_isFullscreen(void) { return false; }
 void gfx_setWindowSize(int w, int h) { (void)w; (void)h; }
 void gfx_toggle_fullscreen(void) {}
 void gfx_convertEventCoordinates(SDL_Event *e) { (void)e; }
+void gfx_servicePendingScreenshot(void) {}
 void gfx_handleRenderReset(void) {}
 void gfx_requestRedraw(void) {}
 void menu_open(void) {}
@@ -1798,17 +1832,25 @@ cgdata *vsp_extract(uint8_t *data) {
     return cg;
 }
 bool pms256_checkfmt(uint8_t *d) { (void)d; return false; }
+bool pms256_checkfmt_sized(uint8_t *d, size_t s) { (void)s; return pms256_checkfmt(d); }
 bool pms64k_checkfmt(uint8_t *d) { (void)d; return false; }
+bool pms64k_checkfmt_sized(uint8_t *d, size_t s) { (void)s; return pms64k_checkfmt(d); }
 bool bmp256_checkfmt(uint8_t *d) { (void)d; return false; }
 bool bmp16m_checkfmt(uint8_t *d) { (void)d; return false; }
 bool qnt_checkfmt(uint8_t *d) { (void)d; return false; }
+bool qnt_checkfmt_sized(uint8_t *d, size_t s) { (void)s; return qnt_checkfmt(d); }
+bool vsp_checkfmt_sized(uint8_t *d, size_t s) { (void)s; return vsp_checkfmt(d); }
 bool jpeg_checkfmt(uint8_t *d) { (void)d; return false; }
 bool webp_checkfmt(uint8_t *d) { (void)d; return false; }
 cgdata *pms256_extract(uint8_t *d) { (void)d; return NULL; }
+cgdata *pms256_extract_sized(uint8_t *d, size_t s) { (void)s; return pms256_extract(d); }
 cgdata *pms64k_extract(uint8_t *d) { (void)d; return NULL; }
+cgdata *pms64k_extract_sized(uint8_t *d, size_t s) { (void)s; return pms64k_extract(d); }
 cgdata *bmp256_extract(uint8_t *d) { (void)d; return NULL; }
 cgdata *bmp16m_extract(uint8_t *d) { (void)d; return NULL; }
 cgdata *qnt_extract(uint8_t *d) { (void)d; return NULL; }
+cgdata *qnt_extract_sized(uint8_t *d, size_t s) { (void)s; return qnt_extract(d); }
+cgdata *vsp_extract_sized(uint8_t *d, size_t s) { (void)s; return vsp_extract(d); }
 cgdata *jpeg_extract(uint8_t *d) { (void)d; return NULL; }
 cgdata *webp_extract(uint8_t *d) { (void)d; return NULL; }
 void ags_drawCg(cgdata *cg, int x, int y, int br, int sc, bool ab) { (void)cg;(void)x;(void)y;(void)br;(void)sc;(void)ab; }

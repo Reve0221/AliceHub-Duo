@@ -32,7 +32,17 @@ enum {
 	ARCHIVE_MMAP = 1
 };
 
+enum archive_type {
+	ARCHIVE_UNKNOWN,
+	ARCHIVE_AAR,
+	ARCHIVE_AFA,
+	ARCHIVE_ALD,
+	ARCHIVE_ALK,
+	ARCHIVE_DLF,
+};
+
 struct archive {
+	enum archive_type type;
 	bool mmapped;
 	struct archive_ops *ops;
 	struct string *(*conv)(const char*,size_t);

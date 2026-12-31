@@ -47,8 +47,14 @@ struct model {
 	struct hash_table *mot_cache;  // name -> struct mot *
 	struct collider *collider;
 	vec3 aabb[2];  // axis-aligned bounding box
+	vec3 unweighted_aabb[2];  // bind-space AABB for unweighted / partial-invalid-bone vertices
+	bool has_unweighted_vertices;
+	float max_outline_thickness;
 	bool has_transparent_mesh;
 	uint8_t sphere_color[4];
+	float scale;
+	vec3 offset;
+	float shadow_bone_radius;
 };
 
 struct mesh {
@@ -58,6 +64,7 @@ struct mesh {
 	bool hidden;
 	bool has_light_map;
 	bool has_vertex_colors;
+	bool vertex_alpha_opaque;
 	bool has_normal_map;
 	bool has_bones;
 	bool has_blend;
@@ -67,6 +74,7 @@ struct mesh {
 	int nr_vertices;
 	int nr_indices;
 	int material;
+	vec3 aabb[2];
 	vec3 outline_color;
 	float outline_thickness;
 	vec2 uv_scroll;
@@ -77,6 +85,8 @@ struct mesh {
 struct material {
 	uint32_t flags;
 	bool is_transparent;
+	bool color_maps_opaque;
+	bool blend_texture_opaque;
 	vec2 uv_tiling;
 	vec2 blend_uv_tiling;
 	int nr_color_maps;
@@ -98,6 +108,7 @@ struct bone {
 	int index;   // index on model->bones
 	int parent;  // index on model->bones, or -1
 	mat4 inverse_bind_matrix;
+	float bound_radius;  // max distance from bone origin in bind space (< 0 if unused)
 };
 
 struct motion {
@@ -148,23 +159,43 @@ struct outline_renderer {
 	GLint outline_thickness;
 };
 
-struct RE_renderer {
-	enum RE_plugin_version version;
-	int viewport_width;
-	int viewport_height;
-	GLuint program;
-	GLuint fbo;
-	GLuint fbo_color_tex;
-	GLuint fbo_depth_rbo;
-	int fbo_w;
-	int fbo_h;
-	GLuint depth_buffer;
-	struct shadow_renderer shadow;
-	struct outline_renderer outline;
-	struct RE_instance **sorted_instances;
-	int sorted_instances_cap;
+#define PARTICLE_BATCH_VBO_QUADS 4096
+#define PARTICLE_BATCH_MAX_QUADS 1024
 
-	// Uniform variable locations
+struct particle_batch_vertex {
+	GLfloat pos[3];
+	GLfloat normal[3];
+	GLfloat uv[2];
+	GLfloat color[4];
+};
+
+struct particle_batch_key {
+	GLuint texture;
+	int blend_type;
+	bool cull_face;
+	bool nolighting;
+	float instance_ambient[3];
+	float grayscale_rate;
+};
+
+struct particle_batch {
+	struct particle_batch_vertex *vertices;  // PARTICLE_BATCH_MAX_QUADS * 4 elements
+	int nr_quads;
+	int vbo_quad_offset;
+	bool vbo_needs_orphan;
+	struct particle_batch_key key;
+};
+
+enum reign_program_variant {
+	REIGN_PROG_DISCARD = 0,
+	REIGN_PROG_NO_DISCARD = 1,
+	NR_REIGN_PROGRAMS = 2,
+};
+
+#define RE_NR_TEXTURE_UNITS 8
+
+struct reign_program {
+	GLuint program;
 	GLint view_transform;
 	GLint texture;
 	GLint local_transform;
@@ -211,6 +242,7 @@ struct RE_renderer {
 	GLint hemi_ground_color;
 	GLint tonemap_param;
 	GLint tonemap_param2;
+	GLint tonemap_inv_white;
 	GLint nolighting;
 	GLint grayscale_rate;
 	GLint alpha_mode;
@@ -221,12 +253,130 @@ struct RE_renderer {
 	GLint use_blend_texture;
 	GLint use_vertex_color;
 
+	// Persistent cross-frame tonemap cache (reset on GL reset / shader reload)
+	bool tonemap_cached;
+	float cached_tonemap_param[4];
+	float cached_tonemap_param2[4];
+	float cached_tonemap_inv_white;
+};
+
+struct re_frame_uniforms {
+	float view_transform[16];
+	float proj_transform[16];
+	float shadow_transform[16];
+	float shadow_bias;
+	bool shadow_map_valid;
+	int fog_mode;
+	int fog_type;
+	float fog_near;
+	float fog_far;
+	float fog_color[3];
+	float ls_params[4];
+	float ls_light_dir[3];
+	float ls_light_color[3];
+	float ls_sun_color[3];
+	float camera_pos[3];
+	float global_ambient[3];
+	struct {
+		float dir[3];
+		float diffuse[3];
+		float globe_diffuse[3];
+	} dir_lights[NR_DIR_LIGHTS];
+	float specular_light_dir[3];
+	bool has_specular_light_dir;
+	bool has_hemi_light;
+	float hemi_light_dir[3];
+	float hemi_sky_color[3];
+	float hemi_mid_color[3];
+	float hemi_ground_color[3];
+	bool has_tonemap;
+	float tonemap_param[4];
+	float tonemap_param2[4];
+	float tonemap_inv_white;
+};
+
+struct re_program_uniform_cache {
+	uint32_t valid_mask;
+	int has_bones;
+	int use_vertex_color;
+	float alpha_mod;
+	float instance_ambient[3];
+	float diffuse_mod[3];
+	int fog_type;
+	int nolighting;
+	float grayscale_rate;
+	float specular_color[3];
+	float specular_shininess;
+	int use_specular_map;
+	float rim_exponent;
+	float rim_color[3];
+	float shadow_darkness;
+	int diffuse_type;
+	int use_normal_map;
+	int alpha_mode;
+	int use_blend_texture;
+	float uv_scroll[2];
+	float uv_tiling[4];
+};
+
+struct re_gl_state {
+	int active_program;  // -1 = unknown/none, or enum reign_program_variant
+	bool frame_uniforms_uploaded[NR_REIGN_PROGRAMS];
+	struct re_program_uniform_cache prog_uniforms[NR_REIGN_PROGRAMS];
+	bool vao_valid;
+	GLuint bound_vao;
+	bool blend_enabled_valid;
+	bool blend_enabled;
+	bool blend_additive_valid;
+	bool blend_additive;
+	bool depth_mask_valid;
+	bool depth_mask;
+	bool depth_func_valid;
+	GLenum depth_func;
+	bool cull_face_valid;
+	bool cull_face;
+	bool active_tex_unit_valid;
+	int active_tex_unit;
+	bool tex_valid[RE_NR_TEXTURE_UNITS];
+	GLuint bound_tex[RE_NR_TEXTURE_UNITS];
+};
+
+struct RE_renderer {
+	enum RE_plugin_version version;
+	int viewport_width;
+	int viewport_height;
+	// Aliases for programs[REIGN_PROG_DISCARD] (used by GL integration tests).
+	GLuint program;
+	GLint use_vertex_color;
+	struct reign_program programs[NR_REIGN_PROGRAMS];
+	GLuint fbo;
+	GLuint fbo_color_tex;
+	GLuint fbo_depth_rbo;
+	int fbo_w;
+	int fbo_h;
+	GLuint depth_buffer;
+	struct shadow_renderer shadow;
+	struct outline_renderer outline;
+	struct RE_instance **sorted_instances;
+	int sorted_instances_cap;
+
+	struct re_frame_uniforms frame_uniforms;
+	struct re_gl_state gl_state;
+
+	GLuint particle_bone_texture;
 	GLuint billboard_particle_vao;
 	GLuint billboard_particle_attr_buffer;
+	GLuint billboard_particle_ebo;
 	GLuint billboard_instance_vao;
 	GLuint billboard_instance_attr_buffer;
 	struct hash_table *billboard_textures_by_no;  // cg_no -> struct billboard_texture*
 	struct hash_table *billboard_textures_by_path;  // path -> struct billboard_texture*
+
+	// Unaligned plain floats: RE_renderer is allocated via xcalloc (no 16-byte SIMD alignment).
+	float cam_frustum[6][4];
+	bool cam_frustum_valid;
+
+	struct particle_batch particle_batch;
 
 	uint32_t last_frame_timestamp;
 };
@@ -251,6 +401,7 @@ void model_free(struct model *model);
 struct model *model_create_sphere(int r, int g, int b, int a);
 GLuint RE_load_aar_texture(struct archive *aar, const char *dir, const char *name, const char **exts, int nr_exts, bool *has_alpha_out);
 
+struct mot *model_get_motion(struct model *model, struct archive *aar, enum RE_plugin_version version, const char *name);
 struct motion *motion_load(const char *name, struct RE_instance *instance, struct archive *aar);
 void motion_free(struct motion *motion);
 
@@ -437,9 +588,17 @@ void pae_free(struct pae *pae);
 void pae_calc_frame_range(struct pae *pae, struct motion *motion);
 float pae_object_calc_alpha(struct pae_object *po, struct particle_instance *pi, float frame);
 
+struct particle_billboard_camera {
+	vec3 front;
+	mat3 yup_rot;
+};
+
 struct particle_effect *particle_effect_create(struct pae *pae);
 void particle_effect_free(struct particle_effect *effect);
 void particle_effect_update(struct RE_instance *inst);
+void particle_billboard_camera_init(struct RE_camera *camera, struct particle_billboard_camera *out);
+void particle_object_calc_local_transform_cached(struct RE_instance *inst, struct particle_object *po,
+		struct particle_instance *pi, float frame, const struct particle_billboard_camera *cam_cache, mat4 dest);
 void particle_object_calc_local_transform(struct RE_instance *inst, struct particle_object *po, struct particle_instance *pi, float frame, mat4 dest);
 
 // s3de.c
@@ -451,6 +610,8 @@ enum s3de_object_type {
 	S3DE_OBJ_BILLBOARD,
 	S3DE_OBJ_POLYGON,
 	S3DE_OBJ_CAMERA,
+	S3DE_OBJ_SUB_EMITTER,
+	S3DE_OBJ_FOLDER,
 };
 
 enum s3de_move_type {
@@ -462,6 +623,7 @@ enum s3de_spawn_position_type {
 	S3DE_SPAWN_NORMAL,
 	S3DE_SPAWN_SPHERE,
 	S3DE_SPAWN_HORIZONTAL,
+	S3DE_SPAWN_BOX,
 };
 
 enum s3de_blend_type {
@@ -488,11 +650,15 @@ enum s3de_direction_type {
 };
 
 enum s3de_posture_type {
-	S3DE_POSE_NONE,
-	S3DE_POSE_CAMERA,
-	S3DE_POSE_MOVE_DIR,
-	S3DE_POSE_MOVE_AND_FLY,
-	S3DE_POSE_FLY_AND_EMITTER_MOVE,
+	S3DE_POSE_NONE = 0,
+	S3DE_POSE_CAMERA = 1,
+	S3DE_POSE_MOVE_DIR = 2,
+	S3DE_POSE_MOVE_AND_FLY = 3,
+	S3DE_POSE_FLY_AND_EMITTER_MOVE = 4,
+	S3DE_POSE_SPAWN_DIR = 5,
+	S3DE_POSE_EMITTER_ROT = 6,
+	S3DE_POSE_VELOCITY_CAMERA = 7,
+	S3DE_POSE_MAX = S3DE_POSE_VELOCITY_CAMERA,
 };
 
 enum s3de_interp_type {
@@ -528,18 +694,34 @@ struct s3de_position_entry {
 
 struct s3de_object {
 	char *name;
+	int uid;
+	int parent_folder_uid;
+	bool self_hidden;
+	bool hidden;
 	enum s3de_object_type type;
 	enum s3de_move_type movement_type;
 	enum s3de_spawn_position_type spawn_position_type;
 	float spawn_distance;
+	vec3 spawn_range;
+	uint32_t random_seed;
 	int particle_count;
+	int loop_copy_count;
 
 	char *texture;
 
 	enum s3de_blend_type blend_type;
 	char *polygon_name;
+	char *motion_name;
+	struct motion motion;  // clip template, MOT owned by the polygon model
+	char *ref_emitter_name;
+	int ref_emitter_idx;
 	enum s3de_emitter_link_type emitter_link_type;
 	bool soft_fog_edge;
+
+	int goal_type;
+	char *goal_emitter_name;
+	float goal_influence;
+	int goal_emitter_idx;
 
 	enum s3de_posture_type posture_type;
 	enum s3de_direction_type direction_type;
@@ -549,6 +731,8 @@ struct s3de_object {
 	struct s3de_range start_size, end_size;
 	struct s3de_range start_x_size, end_x_size;
 	struct s3de_range start_y_size, end_y_size;
+	struct s3de_range start_z_size, end_z_size;
+	bool size_interp, x_size_interp, y_size_interp, z_size_interp;
 	struct s3de_range offset_x, offset_y, offset_z;
 	struct s3de_range speed, acceleration;
 	struct s3de_range movement_distance, movement_curve;
@@ -559,6 +743,7 @@ struct s3de_object {
 	struct s3de_range start_x_rotation, end_x_rotation;
 	struct s3de_range start_y_rotation, end_y_rotation;
 	struct s3de_range start_z_rotation, end_z_rotation;
+	bool x_rot_interp, y_rot_interp, z_rot_interp;
 
 	float x_revolution_angle[2], y_revolution_angle[2], z_revolution_angle[2];
 	float x_revolution_distance[2], y_revolution_distance[2], z_revolution_distance[2];
@@ -580,6 +765,8 @@ struct s3de_object {
 	int nr_x_size_entries;
 	struct s3de_scalar_entry *y_size_list;
 	int nr_y_size_entries;
+	struct s3de_scalar_entry *z_size_list;
+	int nr_z_size_entries;
 	struct s3de_scalar_entry *alpha_list;
 	int nr_alpha_entries;
 	struct s3de_vec3_entry *rotation_list;
@@ -588,6 +775,10 @@ struct s3de_object {
 	int nr_multiply_color_entries;
 	struct s3de_vec3_entry *additive_color_list;
 	int nr_additive_color_entries;
+	struct s3de_vec3_entry *particle_multiply_color_list;
+	int nr_particle_multiply_color_entries;
+	struct s3de_vec3_entry *particle_additive_color_list;
+	int nr_particle_additive_color_entries;
 
 	struct model *model;
 };
@@ -616,7 +807,8 @@ struct s3de_particle {
 	float start_size_scale, end_size_scale;
 	float start_x_scale, end_x_scale;
 	float start_y_scale, end_y_scale;
-	float offset_x, offset_y;  // per-particle 2D quad pivot shift
+	float start_z_scale, end_z_scale;
+	float offset_x, offset_y, offset_z;  // per-particle quad/mesh pivot shift
 	vec3 start_rotation_deg, end_rotation_deg;
 	float fade_in_frames, fade_out_frames;
 };
@@ -625,7 +817,7 @@ struct s3de_particle {
 // then read (and combined with per-particle values) during rendering.
 struct s3de_object_state {
 	vec3 emitter_pos;
-	float emitter_size, emitter_x_size, emitter_y_size;
+	float emitter_size, emitter_x_size, emitter_y_size, emitter_z_size;
 	float emitter_alpha;
 	vec3 emitter_rotation_deg;
 	vec3 multiply_color;
@@ -644,9 +836,12 @@ struct s3de_effect {
 struct s3de_effect *s3de_effect_create(struct s3de *s, struct archive *aar);
 void s3de_effect_free(struct s3de_effect *eff);
 void s3de_effect_update(struct RE_instance *inst);
+void s3de_eval_object_state(const struct s3de_object *obj, struct s3de_object_state *st, float frame);
 void s3de_calc_frame_range(struct s3de *s, struct motion *motion);
 bool s3de_particle_alpha(struct s3de_object_state *st, struct s3de_particle *p,
 	float frame, float *alpha_out);
+void s3de_particle_colors(const struct s3de_object *obj, const struct s3de_object_state *st,
+	const struct s3de_particle *p, float frame, vec3 mul_out, vec3 add_out);
 bool s3de_billboard_world_transform(struct RE_instance *inst,
 	struct s3de_object *obj, struct s3de_object_state *st,
 	struct s3de_particle *p, float frame, mat3 camera_rot,
@@ -666,6 +861,9 @@ struct pol {
 	struct pol_mesh **meshes;
 	uint32_t nr_bones;
 	struct pol_bone *bones;
+	float scale;
+	vec3 offset;
+	float shadow_bone_radius;
 };
 
 enum pol_texture_type {

@@ -101,7 +101,7 @@ void msgskip_init(const char *msgskip_file) {
 	}
 
 #ifdef __EMSCRIPTEN__
-	EM_ASM({ setInterval(() => _msgskip_syncFile(), 5000); });
+	EM_ASM({ (globalThis.__alicehubTimers = globalThis.__alicehubTimers || []).push(setInterval(() => { if (typeof Asyncify === 'undefined' || Asyncify.state === 0) _msgskip_syncFile(); }, 30000)); });
 #endif
 }
 
@@ -109,7 +109,7 @@ bool msgskip_isSkipping(void) {
 	return msgskip.enabled & msgskip.activated;
 }
 
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 void msgskip_fini(void) {
 	msgskip_syncFile();
 	if (msgskip.map)
@@ -188,7 +188,7 @@ void msgskip_syncFile(void) {
 		return;
 	sync_mapped_file(msgskip.map);
 #ifdef __EMSCRIPTEN__
-	EM_ASM( xsystem35.shell.syncfs(); );
+	EM_ASM(if (globalThis.xsystem35?.shell?.syncfs) globalThis.xsystem35.shell.syncfs(););
 #endif
 	msgskip.dirty = false;
 }

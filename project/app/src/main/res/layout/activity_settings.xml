@@ -47,6 +47,7 @@
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"
@@ -102,6 +103,7 @@
                     android:background="@drawable/bg_row_action"
                     android:clickable="true"
                     android:focusable="true"
+                    android:baselineAligned="false"
                     android:gravity="center_vertical"
                     android:minHeight="56dp"
                     android:orientation="horizontal"
@@ -168,6 +170,7 @@
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"
@@ -216,6 +219,7 @@
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"
@@ -271,6 +275,7 @@
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"
@@ -318,6 +323,59 @@
                     android:src="@drawable/ic_chevron_right"
                     android:tint="@color/ui_text_tertiary" />
             </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/row_settings_privacy"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_row_action"
+                android:clickable="true"
+                android:focusable="true"
+                android:baselineAligned="false"
+                android:gravity="center_vertical"
+                android:minHeight="58dp"
+                android:orientation="horizontal"
+                android:paddingStart="14dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="12dp"
+                android:paddingBottom="8dp">
+
+                <ImageView
+                    android:id="@+id/icon_settings_privacy"
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
+                    android:importantForAccessibility="no" />
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="14dp"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
+                    android:importantForAccessibility="no"
+                    android:maxLines="1"
+                    android:text="@string/settings_privacy"
+                    android:textColor="@color/ui_text_primary"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:id="@+id/value_settings_privacy"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:textColor="@color/ui_text_secondary"
+                    android:textSize="13.5sp" />
+
+                <ImageView
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_chevron_right"
+                    android:tint="@color/ui_text_tertiary" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- Section 2: Downloads & Storage -->
@@ -353,6 +411,7 @@
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"
@@ -392,6 +451,7 @@
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"
@@ -431,6 +491,7 @@
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"
@@ -478,6 +539,7 @@
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"
@@ -528,6 +590,7 @@
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"
@@ -593,6 +656,7 @@
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"
@@ -640,6 +704,7 @@
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"
@@ -687,6 +752,7 @@
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"
@@ -729,7 +795,7 @@
             </LinearLayout>
         </LinearLayout>
 
-        <!-- Section 3: Controls -->
+        <!-- Section 3: Gameplay -->
         <TextView
             android:id="@+id/header_settings_controls"
             android:layout_width="match_parent"
@@ -756,12 +822,13 @@
             android:showDividers="middle">
 
             <LinearLayout
-                android:id="@+id/row_settings_touch_guide"
+                android:id="@+id/row_settings_target_fps"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"
@@ -771,7 +838,7 @@
                 android:paddingBottom="8dp">
 
                 <ImageView
-                    android:id="@+id/icon_settings_touch_guide"
+                    android:id="@+id/icon_settings_target_fps"
                     android:layout_width="38dp"
                     android:layout_height="38dp"
                     android:importantForAccessibility="no" />
@@ -782,17 +849,65 @@
                     android:layout_marginStart="14dp"
                     android:layout_weight="1"
                     android:fontFamily="sans-serif-medium"
-                    android:text="@string/settings_touch_guide"
+                    android:text="@string/target_fps_title"
                     android:textColor="@color/ui_text_primary"
                     android:textSize="15sp" />
 
+                <TextView
+                    android:id="@+id/value_settings_target_fps"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:textColor="@color/ui_text_secondary"
+                    android:textSize="13.5sp" />
+
                 <ImageView
-                    android:id="@+id/chevron_settings_touch_guide"
+                    android:id="@+id/chevron_settings_target_fps"
                     android:layout_width="20dp"
                     android:layout_height="20dp"
                     android:importantForAccessibility="no"
                     android:src="@drawable/ic_chevron_right"
                     android:tint="@color/ui_text_tertiary" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/row_settings_keep_screen_on"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_row_action"
+                android:clickable="true"
+                android:focusable="true"
+                android:baselineAligned="false"
+                android:gravity="center_vertical"
+                android:minHeight="58dp"
+                android:orientation="horizontal"
+                android:paddingStart="14dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="8dp">
+
+                <ImageView
+                    android:id="@+id/icon_settings_keep_screen_on"
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
+                    android:importantForAccessibility="no" />
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="14dp"
+                    android:layout_weight="1"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="@string/settings_keep_screen_on_title"
+                    android:textColor="@color/ui_text_primary"
+                    android:textSize="15sp" />
+
+                <Switch
+                    android:id="@+id/switch_settings_keep_screen_on"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:clickable="false"
+                    android:focusable="false" />
             </LinearLayout>
 
             <LinearLayout
@@ -802,6 +917,7 @@
                 android:background="@drawable/bg_row_action"
                 android:clickable="true"
                 android:focusable="true"
+                android:baselineAligned="false"
                 android:gravity="center_vertical"
                 android:minHeight="58dp"
                 android:orientation="horizontal"

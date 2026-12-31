@@ -19,6 +19,8 @@ import subprocess
 import tempfile
 import unittest
 
+from native_harness import DEV_ROOT
+
 ROOT = Path(__file__).resolve().parents[2]
 LIBSYS4_HACKS_SRCS = [
     ROOT / "src/hacks.c",
@@ -622,7 +624,7 @@ int main(void) {{
         compile_and_run_with_sources(c_code, LIBSYS4_HACKS_SRCS, ["-lz", "-lm"])
 
     def test_evenicle_reverse_erase_loop_bytecode_patch(self) -> None:
-        ev1_ain_path = Path("/root/Rance10_CN/Evenicle/イブニクル/Evenicle.ain")
+        ev1_ain_path = DEV_ROOT / "Evenicle/イブニクル/Evenicle.ain"
         ev1_arg = [str(ev1_ain_path)] if ev1_ain_path.is_file() else []
         c_code = r"""
 #include <assert.h>

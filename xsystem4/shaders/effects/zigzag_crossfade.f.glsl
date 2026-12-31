@@ -18,6 +18,7 @@ uniform sampler2D tex;   // the new scene
 uniform sampler2D old;   // the old scene
 uniform vec2 resolution; // the screen resolution
 uniform float progress;  // effect progress (0..1)
+uniform float param;     // 0: moves columns, 1: moves rows
 
 in vec2 tex_coord;
 out vec4 frag_color;
@@ -37,6 +38,9 @@ void main() {
         vec2 p = tex_coord * resolution;
         float scale = triangle(progress) * 100.0; // (0..0.5..1) -> (0..100..0);
         float wobble = progress * 24.0;
-        float offset = sin((p.x / 10.0) - wobble) * scale;
-        frag_color = vec4(get_pixel(vec2(p.x, p.y + offset) / resolution), 1.0);
+        if (param > 0.5)
+                p.x += sin((p.y / 10.0) - wobble) * scale;
+        else
+                p.y += sin((p.x / 10.0) - wobble) * scale;
+        frag_color = vec4(get_pixel(p / resolution), 1.0);
 }

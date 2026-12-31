@@ -9,6 +9,7 @@
 #include "system4.h"
 #include "system4/ain.h"
 #include "system4/archive.h"
+#include "system4/buffer.h"
 #include "system4/ex.h"
 #include "system4/file.h"
 #include "system4/hashtable.h"
@@ -33,6 +34,7 @@ struct sound_row_entry {
 };
 
 static struct id_pool sounds, sound_names, sound_file_names, effects;
+static bool kiwi_v12_active = false;
 static struct sound_meta *sound_metas;
 static size_t nr_sound_metas;
 static struct sound_row_entry *sound_row_entries;
@@ -85,56 +87,234 @@ static void set_default_mixers(const char *const *names, const int *volumes, uns
 	}
 }
 
+enum ex_internal_vol_kind {
+	EX_INTERNAL_VOL_NONE = 0,
+	EX_INTERNAL_VOL_BGM,
+	EX_INTERNAL_VOL_SE,
+	EX_INTERNAL_VOL_VOICE,
+};
+
+static bool bytes_contain(const char *hay, size_t hay_len, const char *needle, size_t needle_len)
+{
+	if (!needle_len || hay_len < needle_len)
+		return false;
+	for (size_t i = 0; i + needle_len <= hay_len; i++) {
+		if (!memcmp(hay + i, needle, needle_len))
+			return true;
+	}
+	return false;
+}
+
+static bool bytes_starts_with(const char *s, size_t len, const char *prefix, size_t prefix_len)
+{
+	return len >= prefix_len && !memcmp(s, prefix, prefix_len);
+}
+
+static bool bytes_ends_with(const char *s, size_t len, const char *suffix, size_t suffix_len)
+{
+	return len >= suffix_len && !memcmp(s + (len - suffix_len), suffix, suffix_len);
+}
+
+static bool bytes_ends_with_ascii_icase(const char *s, size_t len, const char *suffix)
+{
+	size_t suffix_len = strlen(suffix);
+	if (len < suffix_len)
+		return false;
+	const char *p = s + (len - suffix_len);
+	for (size_t i = 0; i < suffix_len; i++) {
+		unsigned char a = (unsigned char)p[i];
+		unsigned char b = (unsigned char)suffix[i];
+		if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+		if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+		if (a != b)
+			return false;
+	}
+	return true;
+}
+
+static bool is_ex_sound_group_table_name(const char *name, size_t len)
+{
+	static const struct { const char *bytes; size_t len; } table_names[] = {
+		// SJIS: Ｅ＿サウンドグループ設定
+		{ "\x82\x64\x81\x51\x83\x54\x83\x45\x83\x93\x83\x68\x83\x4f\x83\x8b\x81\x5b\x83\x76\x90\xdd\x92\xe8", 24 },
+		// GBK: Ｅ＿サウンドグループ設定
+		{ "\xa3\xc5\xa3\xdf\xa5\xb5\xa5\xa6\xa5\xf3\xa5\xc9\xa5\xb0\xa5\xeb\xa9\x60\xa5\xd7\xd4\x4f\xb6\xa8", 24 },
+		// UTF-8: Ｅ＿サウンドグループ設定
+		{ "\xef\xbc\xa5\xef\xbc\xbf\xe3\x82\xb5\xe3\x82\xa6\xe3\x83\xb3\xe3\x83\x89\xe3\x82\xb0\xe3\x83\xab\xe3\x83\xbc\xe3\x83\x97\xe8\xa8\xad\xe5\xae\x9a", 36 },
+		// GBK CN (Dohna Dohna): Ｅ＿声音群组設定
+		{ "\xa3\xc5\xa3\xdf\xc9\xf9\xd2\xf4\xc8\xba\xd7\xe9\xd4\x4f\xb6\xa8", 16 },
+		// GBK CN: Ｅ＿声音群组设定
+		{ "\xa3\xc5\xa3\xdf\xc9\xf9\xd2\xf4\xc8\xba\xd7\xe9\xc9\xe8\xb6\xa8", 16 },
+		// GBK CN (Rance 10): Ｅ＿声音分组设定
+		{ "\xa3\xc5\xa3\xdf\xc9\xf9\xd2\xf4\xb7\xd6\xd7\xe9\xc9\xe8\xb6\xa8", 16 },
+		// GBK CN: Ｅ＿声音分组設定
+		{ "\xa3\xc5\xa3\xdf\xc9\xf9\xd2\xf4\xb7\xd6\xd7\xe9\xd4\x4f\xb6\xa8", 16 },
+	};
+	for (size_t i = 0; i < sizeof(table_names) / sizeof(*table_names); i++) {
+		if (len == table_names[i].len && !memcmp(name, table_names[i].bytes, len))
+			return true;
+	}
+	return false;
+}
+
+static bool has_internal_volume_suffix(const char *name, size_t len, const char *suffix, size_t suffix_len)
+{
+	if (!bytes_ends_with(name, len, suffix, suffix_len))
+		return false;
+	size_t sep_end = len - suffix_len;
+	// Require full-width '＿' (SJIS/GBK/UTF-8) or ASCII '_' immediately before the category suffix.
+	return (sep_end >= 2 && !memcmp(name + sep_end - 2, "\x81\x51", 2))
+		|| (sep_end >= 2 && !memcmp(name + sep_end - 2, "\xa3\xdf", 2))
+		|| (sep_end >= 3 && !memcmp(name + sep_end - 3, "\xef\xbc\xbf", 3))
+		|| (sep_end >= 1 && name[sep_end - 1] == '_');
+}
+
+static bool has_internal_volume_ascii_suffix(const char *name, size_t len, const char *suffix)
+{
+	size_t suffix_len = strlen(suffix);
+	if (!bytes_ends_with_ascii_icase(name, len, suffix))
+		return false;
+	size_t sep_end = len - suffix_len;
+	return (sep_end >= 2 && !memcmp(name + sep_end - 2, "\x81\x51", 2))
+		|| (sep_end >= 2 && !memcmp(name + sep_end - 2, "\xa3\xdf", 2))
+		|| (sep_end >= 3 && !memcmp(name + sep_end - 3, "\xef\xbc\xbf", 3))
+		|| (sep_end >= 1 && name[sep_end - 1] == '_');
+}
+
+static enum ex_internal_vol_kind classify_ex_internal_volume_name(const char *name, size_t len)
+{
+	// Match EX float blocks shaped like Ｅ＿サウンド＿内部ボリューム＿{ＢＧＭ|効果音|音声}
+	// across SJIS, GBK, UTF-8, and Chinese localized variants (e.g. Dohna Dohna CN / Rance 10 CN).
+	bool has_e_prefix = bytes_starts_with(name, len, "\x82\x64\x81\x51", 4)
+		|| bytes_starts_with(name, len, "\xa3\xc5\xa3\xdf", 4)
+		|| bytes_starts_with(name, len, "\xef\xbc\xa5\xef\xbc\xbf", 6);
+	if (!has_e_prefix)
+		return EX_INTERNAL_VOL_NONE;
+	bool has_internal = bytes_contain(name, len, "\x93\xe0\x95\x94", 4)
+		|| bytes_contain(name, len, "\xc4\xda\xb2\xbf", 4)
+		|| bytes_contain(name, len, "\xe5\x86\x85\xe9\x83\xa8", 6);
+	if (!has_internal)
+		return EX_INTERNAL_VOL_NONE;
+
+	if (has_internal_volume_suffix(name, len, "\x82\x61\x82\x66\x82\x6c", 6)          // SJIS ＢＧＭ
+			|| has_internal_volume_suffix(name, len, "\xa3\xc2\xa3\xc7\xa3\xcd", 6)   // GBK ＢＧＭ
+			|| has_internal_volume_suffix(name, len, "\xef\xbc\xa2\xef\xbc\xa7\xef\xbc\xad", 9) // UTF-8 ＢＧＭ
+			|| has_internal_volume_ascii_suffix(name, len, "BGM"))
+		return EX_INTERNAL_VOL_BGM;
+
+	if (has_internal_volume_suffix(name, len, "\x8c\xf8\x89\xca\x89\xb9", 6)          // SJIS 効果音
+			|| has_internal_volume_suffix(name, len, "\x84\xbf\xb9\xfb\xd2\xf4", 6)   // GBK 効果音
+			|| has_internal_volume_suffix(name, len, "\xd0\xa7\xb9\xfb\xd2\xf4", 6)   // GBK 效果音
+			|| has_internal_volume_suffix(name, len, "\xd2\xf4\xd0\xa7", 4)           // GBK 音效
+			|| has_internal_volume_suffix(name, len, "\xe5\x8a\xb9\xe6\x9e\x9c\xe9\x9f\xb3", 9) // UTF-8 効果音
+			|| has_internal_volume_suffix(name, len, "\xe6\x95\x88\xe6\x9e\x9c\xe9\x9f\xb3", 9) // UTF-8 效果音
+			|| has_internal_volume_suffix(name, len, "\xe9\x9f\xb3\xe6\x95\x88", 6)   // UTF-8 音效
+			|| has_internal_volume_suffix(name, len, "\x82\x72\x82\x64", 4)           // SJIS ＳＥ
+			|| has_internal_volume_suffix(name, len, "\xa3\xd3\xa3\xc5", 4)           // GBK ＳＥ
+			|| has_internal_volume_ascii_suffix(name, len, "SE"))
+		return EX_INTERNAL_VOL_SE;
+
+	if (has_internal_volume_suffix(name, len, "\x89\xb9\x90\xba", 4)                  // SJIS 音声
+			|| has_internal_volume_suffix(name, len, "\xd2\xf4\xc9\xf9", 4)           // GBK 音声
+			|| has_internal_volume_suffix(name, len, "\xd3\xef\xd2\xf4", 4)           // GBK 语音
+			|| has_internal_volume_suffix(name, len, "\xd5\x5a\xd2\xf4", 4)           // GBK 語音
+			|| has_internal_volume_suffix(name, len, "\xe9\x9f\xb3\xe5\xa3\xb0", 6)   // UTF-8 音声
+			|| has_internal_volume_suffix(name, len, "\xe8\xaf\xad\xe9\x9f\xb3", 6)   // UTF-8 语音
+			|| has_internal_volume_ascii_suffix(name, len, "Voice"))
+		return EX_INTERNAL_VOL_VOICE;
+
+	return EX_INTERNAL_VOL_NONE;
+}
+
+static bool match_ex_sound_config_block(const char *name, size_t name_len,
+		enum ex_value_type type, void *user)
+{
+	(void)user;
+	if (type == EX_TABLE)
+		return is_ex_sound_group_table_name(name, name_len);
+	if (type == EX_FLOAT)
+		return classify_ex_internal_volume_name(name, name_len) != EX_INTERNAL_VOL_NONE;
+	return false;
+}
+
 static void add_ex_mixers(void)
 {
-	if (!config.ex_path)
-		return;
-	// Ｅ＿サウンドグループ設定
-	static const char sound_group_block[] =
-		"\x82\x64\x81\x51\x83\x54\x83\x45\x83\x93\x83\x68\x83\x4f\x83\x8b\x81\x5b\x83\x76\x90\xdd\x92\xe8";
-	struct ex *ex = ex_read_block_file(config.ex_path, sound_group_block);
-	if (!ex)
-		return;
-	struct ex_table *table = ex_get_table(ex, sound_group_block);
-	if (!table || table->nr_columns < 3) {
-		ex_free(ex);
-		return;
+	// Match AliceSoft's CGroupTree::GetInternalVolume defaults (BGM=0.5, SE=0.5, Voice=1.0).
+	config.mixer_has_internal_volumes = false;
+	config.mixer_bgm_internal_volume = 0.5f;
+	config.mixer_se_internal_volume = 0.5f;
+	config.mixer_voice_internal_volume = 1.0f;
+
+	if (config.ex_path) {
+		struct ex *ex = ex_read_blocks_file(config.ex_path, match_ex_sound_config_block, NULL);
+		if (ex) {
+			struct ex_table *table = NULL;
+			for (unsigned b = 0; b < ex->nr_blocks; b++) {
+				struct ex_block *blk = &ex->blocks[b];
+				if (!blk->name || blk->name->size <= 0)
+					continue;
+				if (blk->val.type == EX_TABLE && !table
+						&& is_ex_sound_group_table_name(blk->name->text, (size_t)blk->name->size)) {
+					table = blk->val.t;
+				} else if (blk->val.type == EX_FLOAT && isfinite(blk->val.f)) {
+					float clamped = fmaxf(0.0f, fminf(4.0f, blk->val.f));
+					switch (classify_ex_internal_volume_name(blk->name->text, (size_t)blk->name->size)) {
+					case EX_INTERNAL_VOL_BGM:
+						config.mixer_bgm_internal_volume = clamped;
+						break;
+					case EX_INTERNAL_VOL_SE:
+						config.mixer_se_internal_volume = clamped;
+						break;
+					case EX_INTERNAL_VOL_VOICE:
+						config.mixer_voice_internal_volume = clamped;
+						break;
+					default:
+						break;
+					}
+				}
+			}
+			if (table && table->nr_columns >= 3) {
+				unsigned old_count = config.mixer_nr_channels;
+				unsigned count = old_count;
+				unsigned capacity = mixer_get_stream_capacity();
+				for (unsigned r = 0; r < table->nr_rows; r++) {
+					struct ex_value *row = table->rows[r];
+					if (row[0].type != EX_INT || row[0].i < 0) {
+						WARNING("Invalid EX sound group at row %u", r);
+						continue;
+					}
+					if ((unsigned)row[0].i >= capacity) {
+						WARNING("EX sound group %d exceeds maximum %u; skipping", row[0].i, capacity - 1);
+						continue;
+					}
+					count = max(count, (unsigned)row[0].i + 1);
+				}
+				if (count > old_count) {
+					config.mixer_channels = xrealloc_array(config.mixer_channels, old_count, count, sizeof(char *));
+					config.mixer_volumes = xrealloc_array(config.mixer_volumes, old_count, count, sizeof(int));
+					for (unsigned i = old_count; i < count; i++) {
+						static const char *const names[] = { "Master", "BGM", "SE", "Voice", "Ambient", "BackVoice" };
+						char name[32];
+						snprintf(name, sizeof(name), "Group%u", i);
+						config.mixer_channels[i] = strdup(i < 6 ? names[i] : name);
+						config.mixer_volumes[i] = config.default_volume;
+					}
+					for (unsigned r = 0; r < table->nr_rows; r++) {
+						struct ex_value *row = table->rows[r];
+						if (row[0].type != EX_INT || row[0].i < (int)old_count || (unsigned)row[0].i >= count)
+							continue;
+						if (row[2].type == EX_FLOAT && isfinite(row[2].f))
+							config.mixer_volumes[row[0].i] = lroundf(fminf(1.0f, fmaxf(0.0f, row[2].f)) * 100);
+					}
+					config.mixer_nr_channels = count;
+				}
+			}
+			ex_free(ex);
+		}
 	}
-	unsigned old_count = config.mixer_nr_channels;
-	unsigned count = old_count;
-	unsigned capacity = mixer_get_stream_capacity();
-	for (unsigned r = 0; r < table->nr_rows; r++) {
-		struct ex_value *row = table->rows[r];
-		if (row[0].type != EX_INT || row[0].i < 0) {
-			WARNING("Invalid EX sound group at row %u", r);
-			continue;
-		}
-		if ((unsigned)row[0].i >= capacity) {
-			WARNING("EX sound group %d exceeds maximum %u; skipping", row[0].i, capacity - 1);
-			continue;
-		}
-		count = max(count, (unsigned)row[0].i + 1);
-	}
-	if (count > old_count) {
-		config.mixer_channels = xrealloc_array(config.mixer_channels, old_count, count, sizeof(char *));
-		config.mixer_volumes = xrealloc_array(config.mixer_volumes, old_count, count, sizeof(int));
-		for (unsigned i = old_count; i < count; i++) {
-			static const char *const names[] = { "Master", "BGM", "SE", "Voice", "Ambient", "BackVoice" };
-			char name[32];
-			snprintf(name, sizeof(name), "Group%u", i);
-			config.mixer_channels[i] = strdup(i < 6 ? names[i] : name);
-			config.mixer_volumes[i] = config.default_volume;
-		}
-		for (unsigned r = 0; r < table->nr_rows; r++) {
-			struct ex_value *row = table->rows[r];
-			if (row[0].type != EX_INT || row[0].i < (int)old_count || (unsigned)row[0].i >= count)
-				continue;
-			if (row[2].type == EX_FLOAT && isfinite(row[2].f))
-				config.mixer_volumes[row[0].i] = lroundf(fminf(1.0f, fmaxf(0.0f, row[2].f)) * 100);
-		}
-		config.mixer_nr_channels = count;
-	}
-	ex_free(ex);
+
+	if (config.mixer_nr_channels > 0)
+		config.mixer_has_internal_volumes = true;
 }
 
 static void set_game_default_mixers(void)
@@ -146,7 +326,10 @@ static void set_game_default_mixers(void)
 		static const int vols[] = { 100, 100, 100, 100, 100, 100 };
 		set_default_mixers(names, vols, 6);
 	} else if (game_dohnadohna) {
-		static const char *const names[] = { "Master", "BGM", "SE", "Voice", "SubVoice", "Ambient", "System", "Movie", "Extra" };
+		static const char *const names[] = {
+			"Master", "BGM", "SE", "Voice", "Ambient", "BackVoice",
+			"VoiceMale", "VoiceFemale", "VoiceOther"
+		};
 		static const int vols[] = { 80, 80, 80, 100, 80, 80, 80, 80, 80 };
 		set_default_mixers(names, vols, 9);
 	} else if (game_evenicle2) {
@@ -387,6 +570,7 @@ static void kiwi_init(void)
 	id_pool_init(&sound_names, 0);
 	id_pool_init(&sound_file_names, 0);
 	id_pool_init(&effects, 0);
+	kiwi_v12_active = true;
 	sound_file_names_loaded = false;
 	kiwi_clear_timemaps();
 	SDL_InitSubSystem(SDL_INIT_AUDIO);
@@ -420,6 +604,7 @@ static void stop_effect(struct effect *effect)
 static void kiwi_fini(void)
 {
 	stop_effect(&system_effect);
+	system_effect = (struct effect){ .multi = true };
 	for (int i = id_pool_get_first(&sounds); i >= 0; i = id_pool_get_next(&sounds, i))
 		channel_close(id_pool_get(&sounds, i));
 	for (int i = id_pool_get_first(&sound_names); i >= 0; i = id_pool_get_next(&sound_names, i))
@@ -435,6 +620,7 @@ static void kiwi_fini(void)
 	id_pool_delete(&sound_names);
 	id_pool_delete(&sound_file_names);
 	id_pool_delete(&effects);
+	kiwi_v12_active = false;
 	sound_file_names_loaded = false;
 	kiwi_clear_timemaps();
 }
@@ -483,10 +669,12 @@ static struct channel *open_sound(struct string *name)
 {
 	if (!name) return NULL;
 	struct channel *channel = NULL;
+	enum asset_type found_type = ASSET_SOUND;
 	const enum asset_type types[] = { ASSET_SOUND, ASSET_BGM, ASSET_VOICE };
 	for (unsigned i = 0; i < sizeof(types) / sizeof(*types); i++) {
 		struct archive_data *data = asset_get_by_name(types[i], name->text, NULL);
 		if (!data) continue;
+		found_type = types[i];
 		channel = channel_open_archive_data(data, types[i], AUDIO_NO_METADATA);
 		break;
 	}
@@ -508,7 +696,11 @@ static struct channel *open_sound(struct string *name)
 				row[2].i >= 0 && row[3].i > row[2].i &&
 				row[3].i <= channel_get_sample_length(channel)) {
 			channel_set_loop_start_pos(channel, row[2].i);
-			channel_set_loop_end_pos(channel, row[3].i);
+			// XXX: Evenicle EN consistently underreports LoopEndSample in voice timemap
+			if (game_evenicle_mg && found_type == ASSET_VOICE)
+				channel_set_loop_end_pos(channel, channel_get_sample_length(channel));
+			else
+				channel_set_loop_end_pos(channel, row[3].i);
 		}
 	}
 	return channel;
@@ -588,17 +780,57 @@ static bool kiwi_unprepare(int id)
 	}
 CHANNEL_CALL(kiwi_play, bool, channel_play)
 CHANNEL_CALL(kiwi_stop, bool, channel_stop)
-CHANNEL_CALL(kiwi_playing, bool, channel_is_playing)
 CHANNEL_CALL(kiwi_get_loop, int, channel_get_loop_count)
 CHANNEL_CALL(kiwi_pause, bool, channel_pause)
 CHANNEL_CALL(kiwi_restart, bool, channel_restart)
 CHANNEL_CALL(kiwi_paused, bool, channel_is_paused)
 CHANNEL_CALL(kiwi_stop_fade, bool, channel_stop_fade)
-CHANNEL_CALL(kiwi_fading, bool, channel_is_fading)
-CHANNEL_CALL(kiwi_position, int, channel_get_pos)
 CHANNEL_CALL(kiwi_length, int, channel_get_length)
 CHANNEL_CALL(kiwi_group, int, channel_get_group)
 #undef CHANNEL_CALL
+
+static bool kiwi_playing(int id)
+{
+	struct channel *channel = id_pool_get(&sounds, id);
+	if (!channel || !channel_is_playing(channel))
+		return false;
+#if defined(__EMSCRIPTEN__) || defined(ALICEHUB_TEST_EMSCRIPTEN_AUDIO_YIELD)
+	if (mixer_yield_on_audio_poll()) {
+		channel = id_pool_get(&sounds, id);
+		return channel && channel_is_playing(channel);
+	}
+#endif
+	return true;
+}
+
+static bool kiwi_fading(int id)
+{
+	struct channel *channel = id_pool_get(&sounds, id);
+	if (!channel || !channel_is_fading(channel))
+		return false;
+#if defined(__EMSCRIPTEN__) || defined(ALICEHUB_TEST_EMSCRIPTEN_AUDIO_YIELD)
+	if (mixer_yield_on_audio_poll()) {
+		channel = id_pool_get(&sounds, id);
+		return channel && channel_is_fading(channel);
+	}
+#endif
+	return true;
+}
+
+static int kiwi_position(int id)
+{
+	struct channel *channel = id_pool_get(&sounds, id);
+	if (!channel)
+		return 0;
+#if defined(__EMSCRIPTEN__) || defined(ALICEHUB_TEST_EMSCRIPTEN_AUDIO_YIELD)
+	if (channel_is_playing(channel) && mixer_yield_on_audio_poll()) {
+		channel = id_pool_get(&sounds, id);
+		if (!channel)
+			return 0;
+	}
+#endif
+	return channel_get_pos(channel);
+}
 
 static bool kiwi_loop(int id, int count)
 {
@@ -748,9 +980,25 @@ static bool kiwi_playing_se(int id)
 {
 	struct effect *effect = id_pool_get(&effects, id);
 	if (!effect) return false;
-	for (struct effect_voice *v = effect->voices; v; v = v->next)
-		if (channel_is_playing(v->channel)) return true;
-	return false;
+	bool playing = false;
+	for (struct effect_voice *v = effect->voices; v; v = v->next) {
+		if (channel_is_playing(v->channel)) {
+			playing = true;
+			break;
+		}
+	}
+#if defined(__EMSCRIPTEN__) || defined(ALICEHUB_TEST_EMSCRIPTEN_AUDIO_YIELD)
+	if (playing && mixer_yield_on_audio_poll()) {
+		effect = id_pool_get(&effects, id);
+		if (!effect) return false;
+		for (struct effect_voice *v = effect->voices; v; v = v->next) {
+			if (channel_is_playing(v->channel))
+				return true;
+		}
+		return false;
+	}
+#endif
+	return playing;
 }
 
 static bool kiwi_file_exists(struct string *name)
@@ -799,6 +1047,138 @@ static bool kiwi_mixer_default(int index, int *volume)
 {
 	if (!volume || index < 0 || (unsigned)index >= config.mixer_nr_channels) return false;
 	*volume = config.mixer_volumes[index];
+	return true;
+}
+
+uint8_t *kiwi_v12_quicksave_sounds(size_t *len_out)
+{
+	if (!len_out)
+		return NULL;
+	*len_out = 0;
+	if (!kiwi_v12_active)
+		return NULL;
+
+	struct buffer w;
+	buffer_init(&w, NULL, 0);
+	buffer_write_int32(&w, 1); // version
+	size_t count_pos = w.index;
+	buffer_write_int32(&w, 0);
+
+	int count = 0;
+	for (int id = id_pool_get_first(&sounds); id >= 0; id = id_pool_get_next(&sounds, id)) {
+		struct channel *ch = id_pool_get(&sounds, id);
+		struct string *name = id_pool_get(&sound_names, id);
+		if (!ch || !name || name->size <= 0)
+			continue;
+		buffer_write_int32(&w, id);
+		buffer_write_int32(&w, (uint32_t)name->size);
+		buffer_write_bytes(&w, (const uint8_t *)name->text, (size_t)name->size);
+		buffer_write_int32(&w, channel_get_group(ch));
+		buffer_write_int32(&w, channel_is_playing(ch) ? 1 : 0);
+		buffer_write_int32(&w, channel_is_paused(ch) ? 1 : 0);
+		buffer_write_int32(&w, channel_get_volume(ch));
+		buffer_write_int32(&w, channel_get_loop_count(ch));
+		buffer_write_int32(&w, channel_get_loop_start_pos(ch));
+		buffer_write_int32(&w, channel_get_loop_end_pos(ch));
+		buffer_write_int32(&w, channel_get_sample_pos(ch));
+		count++;
+	}
+	if (count == 0) {
+		free(w.buf);
+		return NULL;
+	}
+	buffer_write_int32_at(&w, count_pos, (uint32_t)count);
+	*len_out = w.index;
+	return w.buf;
+}
+
+bool kiwi_v12_quickload_sounds(const uint8_t *data, size_t len)
+{
+	if (!kiwi_v12_active)
+		return true;
+
+	// Validate before mutating live sound channels
+	if (data && len > 0) {
+		struct buffer vr;
+		buffer_init(&vr, (uint8_t *)data, len);
+		if (buffer_remaining(&vr) < 8)
+			return false;
+		int32_t ver = buffer_read_int32(&vr);
+		int32_t count = buffer_read_int32(&vr);
+		if (ver != 1 || count < 0 || count > 4096)
+			return false;
+		for (int i = 0; i < count; i++) {
+			if (buffer_remaining(&vr) < 8)
+				return false;
+			(void)buffer_read_int32(&vr);
+			int32_t nlen = buffer_read_int32(&vr);
+			if (nlen <= 0 || nlen > 4096 || buffer_remaining(&vr) < (size_t)nlen + 32)
+				return false;
+			buffer_skip(&vr, (size_t)nlen + 32);
+		}
+		if (buffer_remaining(&vr) != 0)
+			return false;
+	}
+
+	// Stop all active SE effects and clear existing prepared sounds
+	stop_effect(&system_effect);
+	for (int i = id_pool_get_first(&effects); i >= 0; i = id_pool_get_next(&effects, i)) {
+		struct effect *effect = id_pool_get(&effects, i);
+		if (effect)
+			stop_effect(effect);
+	}
+	for (int id = id_pool_get_first(&sounds); id >= 0; id = id_pool_get_next(&sounds, id)) {
+		struct channel *ch = id_pool_release(&sounds, id);
+		if (ch)
+			channel_close(ch);
+		struct string *old_name = id_pool_release(&sound_names, id);
+		if (old_name)
+			free_string(old_name);
+	}
+
+	if (!data || len == 0)
+		return true;
+
+	struct buffer r;
+	buffer_init(&r, (uint8_t *)data, len);
+	(void)buffer_read_int32(&r);
+	int32_t count = buffer_read_int32(&r);
+	for (int i = 0; i < count; i++) {
+		int32_t id = buffer_read_int32(&r);
+		int32_t nlen = buffer_read_int32(&r);
+		struct string *name = make_string((const char *)buffer_data(&r), (size_t)nlen);
+		buffer_skip(&r, (size_t)nlen);
+		int32_t group = buffer_read_int32(&r);
+		int32_t playing = buffer_read_int32(&r);
+		int32_t paused = buffer_read_int32(&r);
+		int32_t volume = buffer_read_int32(&r);
+		int32_t loop_count = buffer_read_int32(&r);
+		int32_t loop_start = buffer_read_int32(&r);
+		int32_t loop_end = buffer_read_int32(&r);
+		int32_t sample_pos = buffer_read_int32(&r);
+
+		if (id >= 0 && kiwi_prepare(id, name, NULL, true)) {
+			struct channel *ch = id_pool_get(&sounds, id);
+			if (ch) {
+				if (group >= 0)
+					channel_set_group(ch, group);
+				channel_set_loop_count(ch, loop_count);
+				if (loop_end > loop_start) {
+					channel_set_loop_start_pos(ch, loop_start);
+					channel_set_loop_end_pos(ch, loop_end);
+				}
+				channel_fade(ch, 0, volume, false);
+				if (sample_pos > 0)
+					channel_seek_sample(ch, sample_pos);
+				if (playing) {
+					channel_play(ch);
+					if (paused)
+						channel_pause(ch);
+				}
+			}
+		}
+		free_string(name);
+	}
 	return true;
 }
 

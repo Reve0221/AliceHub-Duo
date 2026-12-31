@@ -37,11 +37,15 @@ int event_get_joy(void);
 int event_get_input_info(void);
 void event_reset_input_state(void);
 bool event_is_touch_button_active(void);
+bool event_has_pending_touch_timers(void);
 void event_drain_stale_input_after_wait(void);
 void event_post_debugger_command(void *data);
 #ifdef _WIN32
 void event_post_win_menu_command(uintptr_t wparam);
 #endif
 void event_handle_event(SDL_Event *e);
+#ifdef ALICEHUB_VITA
+bool event_get_vita_cursor(int *x, int *y, bool *clicking);
+#endif
 
 #endif // __EVENT_H__

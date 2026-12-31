@@ -52,4 +52,6 @@ void PE_SetMessageWindowRubyCharSpace(int no, int space);
 int PE_GetMessageWindowRubyCharSpace(int no);
 void PE_SetMessageWindowRubyLineSpace(int no, int space);
 int PE_GetMessageWindowRubyLineSpace(int no);
+void PE_SetEnableMessageWindowTextWrapping(int no, bool enable);
+bool PE_IsEnableMessageWindowTextWrapping(int no);
 #endif

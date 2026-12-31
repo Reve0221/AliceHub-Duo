@@ -24,7 +24,7 @@
 
 ## 从源码构建（Android APK）
 
-需要 JDK 17、Android SDK（API 34）、NDK、CMake 3.22+ 与 Ninja：
+需要 JDK 17、Android SDK（API 34+）、NDK、CMake 3.22+ 与 Ninja：
 
 ```bash
 export ANDROID_SDK_ROOT=/path/to/android-sdk

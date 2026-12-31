@@ -15,6 +15,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build Android APK
@@ -35,11 +38,16 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-          cache: 'gradle'
-          cache-dependency-path: |
-            project/build.gradle
-            project/app/build.gradle
-            project/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Cache Gradle
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: android-gradle-v1-${{ runner.os }}-${{ hashFiles('project/gradle/**', 'project/**/*.gradle*', 'project/gradle.properties') }}
+          restore-keys: |
+            android-gradle-v1-${{ runner.os }}-
 
       - name: Install Dependencies
         run: |
@@ -57,13 +65,55 @@ jobs:
             command -v "$bin" >/dev/null 2>&1 || MISSING="$MISSING $pkg"
           done
           if [ -n "$MISSING" ]; then
+            sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu.sources' -delete 2>/dev/null || true
             if [ -f /etc/apt/apt-mirrors.txt ]; then
               sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
             fi
             sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
-            sudo apt-get update
-            sudo apt-get install -y $MISSING
+            for attempt in 1 2 3; do
+              sudo apt-get update && sudo apt-get install -y $MISSING && break
+              if [ "$attempt" -eq 3 ]; then exit 1; fi
+              sleep $((attempt * 5))
+            done
           fi
+
+      - name: Identify Android native toolchain
+        id: toolchain
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "NDK: ${NDK}"
+          cmake --version
+          ninja --version
+          ID=$({ echo "${NDK}"; cmake --version; ninja --version; command -v ninja; } | sha256sum | cut -d ' ' -f 1)
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Android native dependencies and downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            build/arm64-v8a/*
+            build/arm64-v8a/.ninja_log
+            build/arm64-v8a/.ninja_deps
+            !build/arm64-v8a/archive_jni-prefix
+            !build/arm64-v8a/sync_jni-prefix
+            !build/arm64-v8a/xsystem4-prefix
+            !build/arm64-v8a/xsystem35-prefix
+            !build/arm64-v8a/system3-prefix
+          key: android-native-v2-${{ runner.os }}-${{ env.ABI_NAMES }}-api${{ env.ANDROID_API_LEVEL }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'build-shared-libs.sh', 'cmake/patch-libsndfile-opus.cmake', 'cmake/sync/**') }}
+          restore-keys: |
+            android-native-v2-${{ runner.os }}-${{ env.ABI_NAMES }}-api${{ env.ANDROID_API_LEVEL }}-${{ steps.toolchain.outputs.id }}-
+
+      - name: Cache Android FetchContent downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            build/arm64-v8a/xsystem4-prefix/src/xsystem4-build/_deps/*-subbuild/*-populate-prefix/src/*
+            !build/arm64-v8a/xsystem4-prefix/src/xsystem4-build/_deps/*-subbuild/*-populate-prefix/src/*-stamp
+            build/arm64-v8a/system3-prefix/src/system3-build/_deps/*-subbuild/*-populate-prefix/src/*
+            !build/arm64-v8a/system3-prefix/src/system3-build/_deps/*-subbuild/*-populate-prefix/src/*-stamp
+          key: android-fetchcontent-v1-${{ hashFiles('xsystem4/CMakeLists.txt', 'cmake/system3/CMakeLists.txt') }}
+          restore-keys: |
+            android-fetchcontent-v1-
 
       - name: Build Native Libraries
         run: |
@@ -153,11 +203,12 @@ jobs:
           fi
 
           "${APKSIGNER}" verify AliceHub-Duo-arm64-v8a.apk
-          VERIFY_OUT=$("${APKSIGNER}" verify --verbose --print-certs --min-sdk-version 23 AliceHub-Duo-arm64-v8a.apk)
+          # minSdkVersion is 26 (>= 24), so release APKs use V2 + V3 signing without obsolete JAR V1.
+          VERIFY_OUT=$("${APKSIGNER}" verify --verbose --print-certs AliceHub-Duo-arm64-v8a.apk)
           echo "${VERIFY_OUT}"
 
           for expected_line in \
-            "Verified using v1 scheme (JAR signing): true" \
+            "Verified using v1 scheme (JAR signing): false" \
             "Verified using v2 scheme (APK Signature Scheme v2): true" \
             "Verified using v3 scheme (APK Signature Scheme v3): true" \
             "Number of signers: 1"; do
@@ -181,7 +232,7 @@ jobs:
             echo "::error::APK signer SHA-256 (${APK_SHA256}) does not match release keystore (${EXPECTED_SHA256})"
             exit 1
           fi
-          echo "Verified V1 + V2 + V3 APK signature matches release keystore (SHA-256: ${APK_SHA256})"
+          echo "Verified V2 + V3 APK signature matches release keystore (SHA-256: ${APK_SHA256})"
         env:
           APK_SIGNED: ${{ steps.build_apk.outputs.signed }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -192,7 +243,7 @@ jobs:
         run: rm -f project/keystore.jks
 
       - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.build_apk.outputs.signed == 'true' && 'AliceHub-Duo-arm64-v8a' || 'AliceHub-Duo-arm64-v8a-debug-signed' }}
           path: ${{ steps.build_apk.outputs.signed == 'true' && 'AliceHub-Duo-arm64-v8a.apk' || 'AliceHub-Duo-arm64-v8a-debug-signed.apk' }}

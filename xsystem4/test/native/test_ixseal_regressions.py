@@ -10,6 +10,8 @@ import unittest
 import zlib
 from pathlib import Path
 
+from native_harness import link_stubs
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -158,6 +160,7 @@ def compile_and_run(
             str(src_path),
             *[str(p) for p in extra_sources],
             *(extra_flags or []),
+            *link_stubs(extra_flags),
             "-o",
             str(bin_path),
         ]
@@ -260,6 +263,8 @@ int main(void) {{
     // Custom GameName still detects GBK for CN Ixseal
     free(config.game_name);
     config.game_name = strdup("Ixseal Custom");
+    for (int i = 0; i < 10; i++) // the script text is then the only evidence
+        ain_add_message(cn_ain, "\\xb4\\xf3\\xb5\\xdb\\xb9\\xfa\\xb4\\xf3\\xb7\\xac\\xb3\\xa4\\xd0\\xa3\\xc4\\xda");
     sys4_set_text_gbk(false);
     apply_game_specific_hacks(cn_ain);
     assert(game_ixseal == true);
@@ -841,6 +846,10 @@ struct vm_pointer *heap = NULL;
 size_t heap_size = 0;
 struct parts_context *parts_current = NULL;
 bool parts_v2 = true;
+bool game_evenicle = false;
+bool game_evenicle_rance = false;
+bool game_evenicle_gaiden = false;
+struct config config;
 bool page_index_valid(int i) { (void)i; return false; }
 bool string_index_valid(int i) { (void)i; return false; }
 const char *parts_utf8_to_cjk_literal_enc(const char *literal, bool gbk) {
@@ -989,6 +998,7 @@ void PE_SetMessageWindowTextArea(int a, int b, int c, int d, int e) {}
 void PE_SetMessageWindowTextFont(int a, int b, int c, int d, int e, int f, float g, int h, int i, int j, float k) {}
 void PE_SetMessageWindowTextOriginPosMode(int a, int b) {}
 void PE_SetMessageWindowTextSpace(int a, int b, int c) {}
+void PE_SetEnableMessageWindowTextWrapping(int a, bool b) {}
 void PE_SetMessageWindowTextSpeed(int a, int b) {}
 void PE_SetMultiplyColor(int a, int b, int c, int d) {}
 bool PE_SetNumeralCG(int a, struct string *b, int c) { return true; }
@@ -1233,6 +1243,11 @@ struct parts *parts_get(int no)
     return &part;
 }
 
+struct parts *parts_try_get(int no)
+{
+    return &part;
+}
+
 struct parts_flat *parts_get_flat(struct parts *parts, int state)
 {
     return &parts->states[state].flat;
@@ -1248,6 +1263,7 @@ int main(void)
         .script = { .keys = &key, .count = 1 },
     };
     struct flat asset = { .hdr = { .fps = 25 }, .nr_timelines = 1, .timelines = &timeline };
+    part.states[0].type = PARTS_FLAT;
     struct parts_flat *flat = &part.states[0].flat;
     flat->flat = &asset;
     flat->end_frame = 120;

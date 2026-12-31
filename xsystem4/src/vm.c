@@ -40,17 +40,27 @@
 #include "input.h"
 #include "message_layout.h"
 #include "modifier.h"
+#include "modifier_api.h"
+#include "quicksave.h"
 #include "savedata.h"
 #include "vm.h"
 #include "vm/heap.h"
 #include "vm/page.h"
 #include "vm/v12.h"
 #include "xsystem4.h"
-#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__) || defined(__vita__)
 #include "hub/runtime_menu.h"
 #include "hub/runtime_menu_engines.h"
 #endif
 #include "ain_stack_analysis.inc"
+
+#ifndef likely
+#if defined(__GNUC__) || defined(__clang__)
+#define likely(x) __builtin_expect(!!(x), 1)
+#else
+#define likely(x) (x)
+#endif
+#endif
 
 static inline int32_t lint_clamp(int64_t n)
 {
@@ -423,6 +433,21 @@ static union vm_value *stack_pop_var(void)
 	return &heap[heap_index].page->values[page_index];
 }
 
+static inline union vm_value *vm_resolve_var_fast(int32_t heap_index, int32_t page_index)
+{
+	last_var_heap = heap_index;
+	last_var_page = page_index;
+	if (likely(heap_index >= 0 && (size_t)heap_index < heap_size)) {
+		struct vm_pointer *hp = &heap[heap_index];
+		if (likely(hp->ref > 0 && hp->type == VM_PAGE && hp->page &&
+		           (uint32_t)page_index < (uint32_t)hp->page->nr_vars)) {
+			last_dummy_type = NULL;
+			return &hp->page->values[page_index];
+		}
+	}
+	return NULL;
+}
+
 union vm_value *stack_peek_var(void)
 {
 	static union vm_value dummy_var[4];
@@ -607,6 +632,16 @@ static void unref_call_frame(struct function_call *frame)
 	heap_unref(frame->page_slot);
 }
 
+// Since Sys43VM, S_GETPART with a negative end position copies through the end of
+// the string. Earlier versions return an empty string. The .ini file names the
+// VM of older games, and only the .ain version tells the others apart.
+static bool getpart_accepts_negative_length(void)
+{
+	if (config.vm_name && !strncmp(config.vm_name, "Sys4", 4))
+		return config.vm_name[4] >= '3';
+	return AIN_VERSION_GTE(ain, 6, 1);
+}
+
 static void scenario_jump(int address)
 {
 	// flush call stack
@@ -614,6 +649,9 @@ static void scenario_jump(int address)
 		unref_call_frame(&call_stack[i]);
 	}
 	call_stack_ptr = 0;
+	// No frame remains to read the values that the abandoned frames pushed.
+	// Keeping them grew the stack, and every suspend save, with each jump.
+	stack_ptr = 0;
 	instr_ptr = address;
 	dg_callbegin_pending = false;
 	vm_delegate_reset_call_stack();
@@ -635,6 +673,7 @@ static void scenario_call(int slot)
 		.has_struct_page = true,
 	};
 	call_stack_ptr = 1;
+	stack_ptr = 0;
 	instr_ptr = ain->functions[fno].address;
 	dg_callbegin_pending = false;
 	vm_delegate_reset_call_stack();
@@ -732,17 +771,19 @@ int vm_capture_environment(int fno)
  */
 static int _function_call(int fno, int return_address, int environment)
 {
-	if (fno < 0 || fno >= ain->nr_functions)
+	if (unlikely(fno < 0 || fno >= ain->nr_functions))
 		VM_ERROR("Invalid function index: %d", fno);
-	if (call_stack_ptr >= 4096)
+	if (unlikely(call_stack_ptr >= 4096))
 		VM_ERROR("Function call stack overflow");
 	struct ain_function *f = &ain->functions[fno];
 	int slot = heap_alloc_slot(VM_PAGE);
-	heap_set_page(slot, alloc_page(LOCAL_PAGE, fno, f->nr_vars));
-	heap[slot].page->local.struct_ptr = -1;
+	struct page *page = alloc_page(LOCAL_PAGE, fno, f->nr_vars);
+	heap_set_page(slot, page);
+	page->local.struct_ptr = -1;
 	// A callback's object is its `this` binding, separate from lexical locals.
-	heap[slot].page->local.parent_page = environment;
-	heap_ref(environment);
+	page->local.parent_page = environment;
+	if (unlikely(environment >= 0))
+		heap_ref(environment);
 
 	call_stack[call_stack_ptr++] = (struct function_call) {
 		.fno = fno,
@@ -752,14 +793,17 @@ static int _function_call(int fno, int return_address, int environment)
 		.struct_page = -1,
 		.has_struct_page = false,
 	};
-	// initialize local variables
-	for (int i = f->nr_args; i < f->nr_vars; i++) {
-		if (ain->version <= 1 && f->vars[i].type.data == AIN_STRUCT) {
-			create_struct(f->vars[i].type.struc, &heap[slot].page->values[i]);
-			continue;
+	// initialize local variables (scalar-only locals are already zeroed by alloc_page)
+	uint8_t fn_flags = page_get_fn_local_flags(fno);
+	if (fn_flags & PAGE_FN_NEEDS_LOCAL_INIT) {
+		for (int i = f->nr_args; i < f->nr_vars; i++) {
+			if (ain->version <= 1 && f->vars[i].type.data == AIN_STRUCT) {
+				create_struct(f->vars[i].type.struc, &heap[slot].page->values[i]);
+				continue;
+			}
+			int w = variable_init_typed(&heap[slot].page->values[i], &f->vars[i].type, false, false);
+			i += w - 1;
 		}
-		int w = variable_init_typed(&heap[slot].page->values[i], &f->vars[i].type, false, false);
-		i += w - 1;
 	}
 	// jump to function start
 	instr_ptr = ain->functions[fno].address;
@@ -769,10 +813,19 @@ static int _function_call(int fno, int return_address, int environment)
 
 static void function_call(int fno, int return_address)
 {
-	int slot = _function_call(fno, return_address, vm_capture_environment(fno));
+	int env = (ain->version >= 11 && fno >= 0 && fno < ain->nr_functions && ain->functions[fno].is_lambda)
+		? vm_capture_environment(fno) : -1;
+	int slot = _function_call(fno, return_address, env);
 
 	// pop arguments, store in local page
 	struct ain_function *f = &ain->functions[fno];
+	if (f->nr_args <= 0)
+		return;
+	if (!(page_get_fn_local_flags(fno) & PAGE_FN_ARGS_NEED_REF)) {
+		stack_ptr -= f->nr_args;
+		memcpy(heap[slot].page->values, &stack[stack_ptr], (size_t)f->nr_args * sizeof(union vm_value));
+		return;
+	}
 	for (int i = f->nr_args - 1; i >= 0; i--) {
 		heap[slot].page->values[i] = stack_pop();
 		switch (f->vars[i].type.data) {
@@ -804,6 +857,36 @@ static void method_call(int fno, int return_address)
 {
 	function_call(fno, return_address);
 	int struct_page = stack_pop().i;
+	if (unlikely(struct_page <= 0 || !page_index_valid(struct_page) ||
+	             heap[struct_page].type != VM_PAGE || !heap[struct_page].page ||
+	             heap[struct_page].page->type != STRUCT_PAGE)) {
+		const struct ain_function *f = (ain && fno >= 0 && fno < ain->nr_functions)
+			? &ain->functions[fno] : NULL;
+		if (invalid_var_warn_count++ < INVALID_VAR_WARN_LIMIT)
+			WARNING("Skipping CALLMETHOD %s on invalid struct_page %d",
+				f && f->name ? f->name : "?", struct_page);
+		unref_call_frame(&call_stack[call_stack_ptr - 1]);
+		call_stack_ptr--;
+		if (f) {
+			enum ain_data_type dt = f->return_type.data;
+			int w = ain_return_type_width(&f->return_type);
+			if (dt == AIN_STRING) {
+				stack_push(heap_alloc_string(string_ref(&EMPTY_STRING)));
+			} else if (dt == AIN_OPTION) {
+				stack_push(-1);
+				for (int i = 1; i < w - 1; i++)
+					stack_push(0);
+				if (w >= 2)
+					stack_push(1);
+			} else if (w > 0) {
+				int32_t fill = ain_type_is_null_handle(dt) ? -1 : 0;
+				for (int i = 0; i < w; i++)
+					stack_push(fill);
+			}
+		}
+		instr_ptr = return_address;
+		return;
+	}
 	set_struct_page(struct_page);
 	heap[call_stack[call_stack_ptr-1].page_slot].page->local.struct_ptr = struct_page;
 	if (game_rance01 || game_rance02 || game_rance03 || game_rance8 || game_rance9)
@@ -1414,13 +1497,14 @@ void vm_call_method_1(int fno, int struct_page, int value)
 
 static void function_return(void)
 {
-	if (game_rance01 || game_rance02 || game_rance03 || game_rance8 || game_rance9)
+	if (game_rance01 || game_rance02 || game_rance03 || game_rance8 || game_rance9 || game_daiteikoku)
 		modifier_after_method_return();
 	unref_call_frame(&call_stack[call_stack_ptr-1]);
 	instr_ptr = call_stack[call_stack_ptr-1].return_address;
 	call_stack_ptr--;
 }
 
+#if !defined(__SWITCH__) && !defined(__vita__)
 static const SDL_MessageBoxButtonData ok_cancel_buttons[] = {
 	{ SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "OK" },
 	{ SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Cancel" },
@@ -1430,6 +1514,7 @@ static const SDL_MessageBoxButtonData stop_continue_buttons[] = {
 	{ SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Stop" },
 	{ 0, 0, "Continue" },
 };
+#endif
 
 static struct string *get_func_stack_name(int index)
 {
@@ -1483,7 +1568,7 @@ void vm_system_call(int code)
 	case SYS_MSGBOX: {
 		struct string *str = stack_peek_string(0);
 		char *utf = cjk_dialog_text_to_utf8(str->text, str->size);
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 		if (switch_menu4_info_dialog("xsystem4", utf, "OK")) {
 			input_reset_after_runtime_menu();
 			if (!switch_menu_lifecycle_pending())
@@ -1513,7 +1598,7 @@ void vm_system_call(int code)
 		int result = 0;
 		struct string *str = stack_peek_string(0);
 		char *utf = cjk_dialog_text_to_utf8(str->text, str->size);
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 		bool confirmed = false;
 		if (switch_menu4_confirm_dialog("xsystem4", utf, "OK", "Cancel", &confirmed)) {
 			result = confirmed ? 1 : 0;
@@ -1628,6 +1713,18 @@ void vm_system_call(int code)
 		struct string *str = stack_peek_string(0);
 		char *utf = cjk_dialog_text_to_utf8(str->text, str->size);
 		sys_warning("*GAME ERROR*: %s\n", utf);
+#if defined(__SWITCH__) || defined(__vita__)
+		bool stop = false;
+		if (switch_menu4_confirm_dialog("Game Error - xsystem4", utf, "Stop", "Continue", &stop)) {
+			result = stop ? 1 : 0;
+			input_reset_after_runtime_menu();
+			if (!switch_menu_lifecycle_pending())
+				gfx_swap();
+		} else {
+			WARNING("Error displaying game error overlay: %s", utf);
+			result = 0;
+		}
+#else
 		const SDL_MessageBoxData mbox = {
 			SDL_MESSAGEBOX_ERROR,
 			NULL,
@@ -1640,6 +1737,7 @@ void vm_system_call(int code)
 		if (SDL_ShowMessageBox(&mbox, &result)) {
 			WARNING("Error displaying message box");
 		}
+#endif
 		free(utf);
 		if (result == 1) {
 			// stop execution
@@ -1775,12 +1873,202 @@ void vm_system_call(int code)
 	}
 }
 
+enum vm_switch_cache_kind {
+	VM_SW_UNBUILT = 0,
+	VM_SW_INT_SORTED = 1,
+	VM_SW_STR_HASH = 2,
+};
+
+struct vm_int_switch_case {
+	int32_t value;
+	uint32_t address;
+};
+
+struct vm_int_switch_sort_tmp {
+	int32_t value;
+	uint32_t address;
+	int32_t orig_index;
+};
+
+struct vm_str_switch_slot {
+	const struct string *key;
+	uint64_t hash;
+	uint32_t address;
+};
+
+struct vm_switch_cache_entry {
+	uint8_t kind;
+	int32_t nr;
+	union {
+		struct vm_int_switch_case *int_cases;
+		struct vm_str_switch_slot *str_slots;
+	};
+};
+
+static struct ain *vm_sw_cached_ain = NULL;
+static struct ain_switch *vm_sw_cached_switches = NULL;
+static int vm_sw_cached_nr = 0;
+static struct vm_switch_cache_entry *vm_sw_cache = NULL;
+
+void vm_reset_switch_cache(void)
+{
+	if (vm_sw_cache) {
+		for (int i = 0; i < vm_sw_cached_nr; i++) {
+			if (vm_sw_cache[i].kind == VM_SW_INT_SORTED)
+				free(vm_sw_cache[i].int_cases);
+			else if (vm_sw_cache[i].kind == VM_SW_STR_HASH)
+				free(vm_sw_cache[i].str_slots);
+		}
+		free(vm_sw_cache);
+		vm_sw_cache = NULL;
+	}
+	vm_sw_cached_ain = NULL;
+	vm_sw_cached_switches = NULL;
+	vm_sw_cached_nr = 0;
+}
+
+static struct vm_switch_cache_entry *vm_switch_cache_get(int no)
+{
+	if (unlikely(vm_sw_cached_ain != ain ||
+	             vm_sw_cached_switches != ain->switches ||
+	             vm_sw_cached_nr != ain->nr_switches)) {
+		vm_reset_switch_cache();
+		vm_sw_cached_ain = ain;
+		vm_sw_cached_switches = ain->switches;
+		vm_sw_cached_nr = ain->nr_switches;
+		if (vm_sw_cached_nr > 0)
+			vm_sw_cache = xcalloc((size_t)vm_sw_cached_nr, sizeof(*vm_sw_cache));
+	}
+	return &vm_sw_cache[no];
+}
+
+static int vm_int_switch_cmp(const void *_a, const void *_b)
+{
+	const struct vm_int_switch_sort_tmp *a = _a;
+	const struct vm_int_switch_sort_tmp *b = _b;
+	if (a->value < b->value)
+		return -1;
+	if (a->value > b->value)
+		return 1;
+	return (a->orig_index > b->orig_index) - (a->orig_index < b->orig_index);
+}
+
+static uint64_t vm_strswitch_hash(const char *s)
+{
+	const unsigned char *p = (const unsigned char *)s;
+	uint64_t h = 14695981039346656037ULL;
+	unsigned char c;
+	while ((c = *p++)) {
+		h ^= (uint64_t)c;
+		h *= 1099511628211ULL;
+	}
+	h ^= h >> 33;
+	h *= 0xff51afd7ed558ccdULL;
+	h ^= h >> 33;
+	return h;
+}
+
+static void vm_build_int_switch_cache(struct vm_switch_cache_entry *e, const struct ain_switch *s)
+{
+	if (e->kind == VM_SW_STR_HASH) {
+		free(e->str_slots);
+		e->str_slots = NULL;
+	}
+	struct vm_int_switch_sort_tmp *tmp = xmalloc((size_t)s->nr_cases * sizeof(*tmp));
+	for (int i = 0; i < s->nr_cases; i++) {
+		tmp[i].value = s->cases[i].value;
+		tmp[i].address = s->cases[i].address;
+		tmp[i].orig_index = i;
+	}
+	qsort(tmp, (size_t)s->nr_cases, sizeof(*tmp), vm_int_switch_cmp);
+
+	struct vm_int_switch_case *cases = xmalloc((size_t)s->nr_cases * sizeof(*cases));
+	int unique = 0;
+	for (int i = 0; i < s->nr_cases; i++) {
+		/* Preserve first-match semantics on duplicate case values. */
+		if (unique > 0 && cases[unique - 1].value == tmp[i].value)
+			continue;
+		cases[unique].value = tmp[i].value;
+		cases[unique].address = tmp[i].address;
+		unique++;
+	}
+	free(tmp);
+
+	e->kind = VM_SW_INT_SORTED;
+	e->nr = unique;
+	e->int_cases = cases;
+}
+
+static void vm_build_str_switch_cache(struct vm_switch_cache_entry *e, const struct ain_switch *s)
+{
+	if (e->kind == VM_SW_INT_SORTED) {
+		free(e->int_cases);
+		e->int_cases = NULL;
+	}
+	int32_t cap = 8;
+	int64_t target_cap = (int64_t)s->nr_cases * 2;
+	while ((int64_t)cap < target_cap && cap < (1 << 28))
+		cap <<= 1;
+	struct vm_str_switch_slot *slots = xcalloc((size_t)cap, sizeof(*slots));
+	uint32_t mask = (uint32_t)(cap - 1);
+
+	for (int i = 0; i < s->nr_cases; i++) {
+		int32_t str_idx = s->cases[i].value;
+		if (str_idx < 0 || str_idx >= ain->nr_strings || !ain->strings[str_idx])
+			continue;
+		const struct string *ks = ain->strings[str_idx];
+		uint64_t h = vm_strswitch_hash(ks->text);
+		uint32_t idx = (uint32_t)h & mask;
+		bool dup = false;
+		while (slots[idx].key) {
+			if (slots[idx].hash == h && !strcmp(slots[idx].key->text, ks->text)) {
+				/* Preserve first-match semantics on duplicate string cases. */
+				dup = true;
+				break;
+			}
+			idx = (idx + 1u) & mask;
+		}
+		if (!dup) {
+			slots[idx].key = ks;
+			slots[idx].hash = h;
+			slots[idx].address = s->cases[i].address;
+		}
+	}
+
+	e->kind = VM_SW_STR_HASH;
+	e->nr = cap;
+	e->str_slots = slots;
+}
+
+#define VM_HAS_SWITCH_CACHE 1
+
 uint32_t get_switch_address(int no, int val)
 {
 	struct ain_switch *s = &ain->switches[no];
-	for (int i = 0; i < s->nr_cases; i++) {
-		if (s->cases[i].value == val) {
-			return s->cases[i].address;
+#ifdef VM_HAS_SWITCH_CACHE
+	if (s->nr_cases >= 8 && no >= 0 && no < ain->nr_switches) {
+		struct vm_switch_cache_entry *e = vm_switch_cache_get(no);
+		if (unlikely(e->kind != VM_SW_INT_SORTED))
+			vm_build_int_switch_cache(e, s);
+		const struct vm_int_switch_case *cases = e->int_cases;
+		int lo = 0, hi = e->nr - 1;
+		while (lo <= hi) {
+			int mid = lo + ((hi - lo) >> 1);
+			int32_t mv = cases[mid].value;
+			if (val == mv)
+				return cases[mid].address;
+			if (val < mv)
+				hi = mid - 1;
+			else
+				lo = mid + 1;
+		}
+	} else
+#endif
+	{
+		for (int i = 0; i < s->nr_cases; i++) {
+			if (s->cases[i].value == val) {
+				return s->cases[i].address;
+			}
 		}
 	}
 	if (s->default_address > 0)
@@ -1792,9 +2080,27 @@ uint32_t get_switch_address(int no, int val)
 uint32_t get_strswitch_address(int no, struct string *str)
 {
 	struct ain_switch *s = &ain->switches[no];
-	for (int i = 0; i < s->nr_cases; i++) {
-		if (!strcmp(str->text, ain->strings[s->cases[i].value]->text)) {
-			return s->cases[i].address;
+#ifdef VM_HAS_SWITCH_CACHE
+	if (s->nr_cases >= 4 && no >= 0 && no < ain->nr_switches) {
+		struct vm_switch_cache_entry *e = vm_switch_cache_get(no);
+		if (unlikely(e->kind != VM_SW_STR_HASH))
+			vm_build_str_switch_cache(e, s);
+		const struct vm_str_switch_slot *slots = e->str_slots;
+		uint32_t mask = (uint32_t)(e->nr - 1);
+		uint64_t h = vm_strswitch_hash(str->text);
+		uint32_t idx = (uint32_t)h & mask;
+		while (slots[idx].key) {
+			if (slots[idx].hash == h && !strcmp(slots[idx].key->text, str->text))
+				return slots[idx].address;
+			idx = (idx + 1u) & mask;
+		}
+	} else
+#endif
+	{
+		for (int i = 0; i < s->nr_cases; i++) {
+			if (!strcmp(str->text, ain->strings[s->cases[i].value]->text)) {
+				return s->cases[i].address;
+			}
 		}
 	}
 	if (sys4_text_is_gbk) {
@@ -2105,7 +2411,7 @@ static enum opcode execute_instruction(enum opcode opcode)
 			VM_ERROR("Invalid message index: %d", get_argument(0));
 		if (config.echo)
 			echo_message(get_argument(0));
-#ifdef __ANDROID__
+#if ALICEHUB_HAS_TEXT_TRANSLATE
 		struct string *injected_msg = NULL;
 		if (unlikely(text_inject_is_enabled())) {
 			int msg_idx = get_argument(0);
@@ -2123,14 +2429,14 @@ static enum opcode execute_instruction(enum opcode opcode)
 		}
 #endif
 		if (ain->msgf < 0) {
-#ifdef __ANDROID__
+#if ALICEHUB_HAS_TEXT_TRANSLATE
 			if (injected_msg)
 				free_string(injected_msg);
 #endif
 			break;
 		}
 		if (ain->msgf >= ain->nr_functions || !ain->functions[ain->msgf].address) {
-#ifdef __ANDROID__
+#if ALICEHUB_HAS_TEXT_TRANSLATE
 			if (injected_msg)
 				free_string(injected_msg);
 #endif
@@ -2138,7 +2444,7 @@ static enum opcode execute_instruction(enum opcode opcode)
 		}
 		stack_push(get_argument(0));
 		stack_push(ain->nr_messages);
-#ifdef __ANDROID__
+#if ALICEHUB_HAS_TEXT_TRANSLATE
 		stack_push_string(injected_msg ? injected_msg : string_ref(ain->messages[get_argument(0)]));
 #else
 		stack_push_string(string_ref(ain->messages[get_argument(0)]));
@@ -2817,6 +3123,8 @@ static enum opcode execute_instruction(enum opcode opcode)
 	case S_GETPART: {
 		int len = stack_pop().i; // length
 		int i = stack_pop().i; // index
+		if (len < 0 && !getpart_accepts_negative_length())
+			len = 0;
 		struct string *s = string_copy(stack_peek_string(0), i, len);
 		heap_unref(stack_pop().i);
 		stack_push_string(s);
@@ -4043,6 +4351,8 @@ static enum opcode execute_instruction(enum opcode opcode)
 	return opcode;
 }
 
+atomic_uint vm_interrupt_flags = 0;
+
 static atomic_bool vm_pending_reset = false;
 static bool vm_reset_armed = false;
 static int vm_execute_depth = 0;
@@ -4050,6 +4360,13 @@ static int vm_execute_depth = 0;
 void vm_request_reset(void)
 {
 	atomic_store_explicit(&vm_pending_reset, true, memory_order_release);
+	vm_irq_set(VM_IRQ_RESET);
+}
+
+void vm_cancel_reset(void)
+{
+	atomic_store_explicit(&vm_pending_reset, false, memory_order_release);
+	vm_irq_clear(VM_IRQ_RESET);
 }
 
 bool vm_reset_requested(void)
@@ -4057,18 +4374,1774 @@ bool vm_reset_requested(void)
 	return atomic_load_explicit(&vm_pending_reset, memory_order_acquire);
 }
 
+enum vm_safepoint_kind {
+	VM_SP_NONE = 0,
+	VM_SP_ALWAYS = 1,
+	VM_SP_BACKEDGE = 2,
+};
+
+static const uint8_t vm_safepoint_table[NR_OPCODES] = {
+	[CALLFUNC]                          = VM_SP_ALWAYS,
+	[CALLFUNC2]                         = VM_SP_ALWAYS,
+	[CALLMETHOD]                        = VM_SP_ALWAYS,
+	[CALLHLL]                           = VM_SP_ALWAYS,
+	[CALLSYS]                           = VM_SP_ALWAYS,
+	[CALLONJUMP]                        = VM_SP_ALWAYS,
+	[SJUMP]                             = VM_SP_ALWAYS,
+	[_MSG]                              = VM_SP_ALWAYS,
+	[RETURN]                            = VM_SP_ALWAYS,
+	[ENDFUNC]                           = VM_SP_ALWAYS,
+	[S_MOD]                             = VM_SP_ALWAYS,
+	[DG_CALL]                           = VM_SP_ALWAYS,
+	[SH_STRUCTREF_CALLMETHOD_NO_PARAM]  = VM_SP_ALWAYS,
+	[SH_STRUCTREF2_CALLMETHOD_NO_PARAM] = VM_SP_ALWAYS,
+	[THISCALLMETHOD_NOPARAM]            = VM_SP_ALWAYS,
+	[JUMP]                              = VM_SP_BACKEDGE,
+	[IFZ]                               = VM_SP_BACKEDGE,
+	[IFNZ]                              = VM_SP_BACKEDGE,
+	[SWITCH]                            = VM_SP_BACKEDGE,
+	[STRSWITCH]                         = VM_SP_BACKEDGE,
+	[SH_IF_LOC_LT_IMM]                  = VM_SP_BACKEDGE,
+	[SH_IF_LOC_GE_IMM]                  = VM_SP_BACKEDGE,
+	[SH_IF_STRUCTREF_NE_LOCALREF]       = VM_SP_BACKEDGE,
+	[SH_IF_STRUCTREF_GT_IMM]            = VM_SP_BACKEDGE,
+	[SH_IF_STRUCTREF_Z]                 = VM_SP_BACKEDGE,
+	[SH_IF_STRUCT_A_NOT_EMPTY]          = VM_SP_BACKEDGE,
+	[SH_IF_LOC_GT_IMM]                  = VM_SP_BACKEDGE,
+	[SH_IF_STRUCTREF_NE_IMM]            = VM_SP_BACKEDGE,
+	[SH_IF_LOC_NE_IMM]                  = VM_SP_BACKEDGE,
+	[SH_IF_STRUCTREF_EQ_IMM]            = VM_SP_BACKEDGE,
+	[SH_IF_SREF_NE_STR0]                = VM_SP_BACKEDGE,
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static bool vm_service_interrupts(void)
+{
+	unsigned flags = atomic_load_explicit(&vm_interrupt_flags, memory_order_acquire);
+	if (!flags)
+		return false;
+	if ((flags & VM_IRQ_RESET) && vm_reset_armed && vm_execute_depth == 1) {
+		if (atomic_load_explicit(&vm_pending_reset, memory_order_acquire)) {
+			atomic_store_explicit(&vm_pending_reset, false, memory_order_release);
+			vm_irq_clear(VM_IRQ_RESET);
+			vm_reset();
+		} else {
+			vm_irq_clear(VM_IRQ_RESET);
+		}
+	}
+	if ((flags & VM_IRQ_QUICKSAVE) && vm_reset_armed && vm_execute_depth == 1) {
+		if (quicksave_service_vm_boundary())
+			return true;
+	}
+	if (flags & VM_IRQ_SCREENSHOT) {
+		screenshot_service_pending();
+	}
+	return false;
+}
+
 static void vm_execute(void)
 {
 	vm_execute_depth++;
-	for (;;) {
-		uint16_t opcode;
-		if (unlikely(vm_reset_armed && vm_execute_depth == 1 &&
-			     atomic_load_explicit(&vm_pending_reset, memory_order_relaxed))) {
-			if (atomic_load_explicit(&vm_pending_reset, memory_order_acquire)) {
-				atomic_store_explicit(&vm_pending_reset, false, memory_order_release);
-				vm_reset();
+	if (unlikely(atomic_load_explicit(&vm_interrupt_flags, memory_order_relaxed) != 0)) {
+		vm_service_interrupts();
+	}
+#if defined(__GNUC__) || defined(__clang__)
+	__extension__ static void *const dispatch_table[NR_OPCODES] = {
+		[PUSH]                             = &&OP_PUSH,
+		[POP]                              = &&OP_POP,
+		[REF]                              = &&OP_REF,
+		[REFREF]                           = &&OP_REFREF,
+		[PUSHGLOBALPAGE]                   = &&OP_PUSHGLOBALPAGE,
+		[PUSHLOCALPAGE]                    = &&OP_PUSHLOCALPAGE,
+		[INV]                              = &&OP_INV,
+		[NOT]                              = &&OP_NOT,
+		[COMPL]                            = &&OP_COMPL,
+		[ADD]                              = &&OP_ADD,
+		[SUB]                              = &&OP_SUB,
+		[MUL]                              = &&OP_MUL,
+		[DIV]                              = &&OP_DIV,
+		[MOD]                              = &&OP_MOD,
+		[AND]                              = &&OP_AND,
+		[OR]                               = &&OP_OR,
+		[XOR]                              = &&OP_XOR,
+		[LSHIFT]                           = &&OP_LSHIFT,
+		[RSHIFT]                           = &&OP_RSHIFT,
+		[LT]                               = &&OP_LT,
+		[GT]                               = &&OP_GT,
+		[LTE]                              = &&OP_LTE,
+		[GTE]                              = &&OP_GTE,
+		[NOTE]                             = &&OP_NOTE,
+		[EQUALE]                           = &&OP_EQUALE,
+		[ASSIGN]                           = &&OP_ASSIGN,
+		[PLUSA]                            = &&OP_PLUSA,
+		[MINUSA]                           = &&OP_MINUSA,
+		[MULA]                             = &&OP_MULA,
+		[DIVA]                             = &&OP_DIVA,
+		[MODA]                             = &&OP_MODA,
+		[ANDA]                             = &&OP_ANDA,
+		[ORA]                              = &&OP_ORA,
+		[XORA]                             = &&OP_XORA,
+		[LSHIFTA]                          = &&OP_LSHIFTA,
+		[RSHIFTA]                          = &&OP_RSHIFTA,
+		[F_ASSIGN]                         = &&OP_F_ASSIGN,
+		[F_PLUSA]                          = &&OP_F_PLUSA,
+		[F_MINUSA]                         = &&OP_F_MINUSA,
+		[F_MULA]                           = &&OP_F_MULA,
+		[F_DIVA]                           = &&OP_F_DIVA,
+		[DUP2]                             = &&OP_DUP2,
+		[DUP_X2]                           = &&OP_DUP_X2,
+		[CMP]                              = &&OP_SLOW,
+		[JUMP]                             = &&OP_JUMP,
+		[IFZ]                              = &&OP_IFZ,
+		[IFNZ]                             = &&OP_IFNZ,
+		[RETURN]                           = &&OP_RETURN,
+		[CALLFUNC]                         = &&OP_CALLFUNC,
+		[INC]                              = &&OP_INC,
+		[DEC]                              = &&OP_DEC,
+		[FTOI]                             = &&OP_FTOI,
+		[ITOF]                             = &&OP_ITOF,
+		[F_INV]                            = &&OP_F_INV,
+		[F_ADD]                            = &&OP_F_ADD,
+		[F_SUB]                            = &&OP_F_SUB,
+		[F_MUL]                            = &&OP_F_MUL,
+		[F_DIV]                            = &&OP_F_DIV,
+		[F_LT]                             = &&OP_F_LT,
+		[F_GT]                             = &&OP_F_GT,
+		[F_LTE]                            = &&OP_F_LTE,
+		[F_GTE]                            = &&OP_F_GTE,
+		[F_NOTE]                           = &&OP_F_NOTE,
+		[F_EQUALE]                         = &&OP_F_EQUALE,
+		[F_PUSH]                           = &&OP_F_PUSH,
+		[S_PUSH]                           = &&OP_S_PUSH,
+		[S_POP]                            = &&OP_S_POP,
+		[S_ADD]                            = &&OP_SLOW,
+		[S_ASSIGN]                         = &&OP_SLOW,
+		[S_PLUSA]                          = &&OP_SLOW,
+		[S_REF]                            = &&OP_SLOW,
+		[S_REFREF]                         = &&OP_SLOW,
+		[S_NOTE]                           = &&OP_S_NOTE,
+		[S_EQUALE]                         = &&OP_S_EQUALE,
+		[SF_CREATE]                        = &&OP_SLOW,
+		[SF_CREATEPIXEL]                   = &&OP_SLOW,
+		[SF_CREATEALPHA]                   = &&OP_SLOW,
+		[SR_POP]                           = &&OP_SLOW,
+		[SR_ASSIGN]                        = &&OP_SLOW,
+		[SR_REF]                           = &&OP_SLOW,
+		[SR_REFREF]                        = &&OP_SLOW,
+		[A_ALLOC]                          = &&OP_SLOW,
+		[A_REALLOC]                        = &&OP_SLOW,
+		[A_FREE]                           = &&OP_SLOW,
+		[A_NUMOF]                          = &&OP_SLOW,
+		[A_COPY]                           = &&OP_SLOW,
+		[A_FILL]                           = &&OP_SLOW,
+		[C_REF]                            = &&OP_SLOW,
+		[C_ASSIGN]                         = &&OP_SLOW,
+		[_MSG]                             = &&OP_SLOW,
+		[CALLHLL]                          = &&OP_CALLHLL,
+		[PUSHSTRUCTPAGE]                   = &&OP_PUSHSTRUCTPAGE,
+		[CALLMETHOD]                       = &&OP_CALLMETHOD,
+		[SH_GLOBALREF]                     = &&OP_SH_GLOBALREF,
+		[SH_LOCALREF]                      = &&OP_SH_LOCALREF,
+		[SWITCH]                           = &&OP_SWITCH,
+		[STRSWITCH]                        = &&OP_STRSWITCH,
+		[FUNC]                             = &&OP_FUNC,
+		[_EOF]                             = &&OP_SLOW,
+		[CALLSYS]                          = &&OP_CALLSYS,
+		[SJUMP]                            = &&OP_SLOW,
+		[CALLONJUMP]                       = &&OP_SLOW,
+		[SWAP]                             = &&OP_SWAP,
+		[SH_STRUCTREF]                     = &&OP_SH_STRUCTREF,
+		[S_LENGTH]                         = &&OP_SLOW,
+		[S_LENGTHBYTE]                     = &&OP_SLOW,
+		[I_STRING]                         = &&OP_SLOW,
+		[CALLFUNC2]                        = &&OP_CALLFUNC2,
+		[DUP2_X1]                          = &&OP_DUP2_X1,
+		[R_ASSIGN]                         = &&OP_R_ASSIGN,
+		[FT_ASSIGNS]                       = &&OP_SLOW,
+		[ASSERT]                           = &&OP_SLOW,
+		[S_LT]                             = &&OP_SLOW,
+		[S_GT]                             = &&OP_SLOW,
+		[S_LTE]                            = &&OP_SLOW,
+		[S_GTE]                            = &&OP_SLOW,
+		[S_LENGTH2]                        = &&OP_SLOW,
+		[S_LENGTHBYTE2]                    = &&OP_SLOW,
+		[NEW]                              = &&OP_SLOW,
+		[DELETE]                           = &&OP_SLOW,
+		[CHECKUDO]                         = &&OP_SLOW,
+		[A_REF]                            = &&OP_SLOW,
+		[DUP]                              = &&OP_DUP,
+		[DUP_U2]                           = &&OP_DUP_U2,
+		[SP_INC]                           = &&OP_SLOW,
+		[SP_DEC]                           = &&OP_SLOW,
+		[ENDFUNC]                          = &&OP_ENDFUNC,
+		[R_EQUALE]                         = &&OP_R_EQUALE,
+		[R_NOTE]                           = &&OP_R_NOTE,
+		[SH_LOCALCREATE]                   = &&OP_SLOW,
+		[SH_LOCALDELETE]                   = &&OP_SLOW,
+		[STOI]                             = &&OP_SLOW,
+		[A_PUSHBACK]                       = &&OP_SLOW,
+		[A_POPBACK]                        = &&OP_SLOW,
+		[S_EMPTY]                          = &&OP_S_EMPTY,
+		[A_EMPTY]                          = &&OP_SLOW,
+		[A_ERASE]                          = &&OP_SLOW,
+		[A_INSERT]                         = &&OP_SLOW,
+		[SH_LOCALINC]                      = &&OP_SH_LOCALINC,
+		[SH_LOCALDEC]                      = &&OP_SH_LOCALDEC,
+		[SH_LOCALASSIGN]                   = &&OP_SH_LOCALASSIGN,
+		[ITOB]                             = &&OP_ITOB,
+		[S_FIND]                           = &&OP_SLOW,
+		[S_GETPART]                        = &&OP_SLOW,
+		[A_SORT]                           = &&OP_SLOW,
+		[S_PUSHBACK]                       = &&OP_SLOW,
+		[S_POPBACK]                        = &&OP_SLOW,
+		[FTOS]                             = &&OP_SLOW,
+		[S_MOD]                            = &&OP_SLOW,
+		[S_PLUSA2]                         = &&OP_SLOW,
+		[OBJSWAP]                          = &&OP_SLOW,
+		[S_ERASE]                          = &&OP_SLOW,
+		[SR_REF2]                          = &&OP_SLOW,
+		[S_ERASE2]                         = &&OP_SLOW,
+		[S_PUSHBACK2]                      = &&OP_SLOW,
+		[S_POPBACK2]                       = &&OP_SLOW,
+		[ITOLI]                            = &&OP_SLOW,
+		[LI_ADD]                           = &&OP_SLOW,
+		[LI_SUB]                           = &&OP_SLOW,
+		[LI_MUL]                           = &&OP_SLOW,
+		[LI_DIV]                           = &&OP_SLOW,
+		[LI_MOD]                           = &&OP_SLOW,
+		[LI_ASSIGN]                        = &&OP_SLOW,
+		[LI_PLUSA]                         = &&OP_SLOW,
+		[LI_MINUSA]                        = &&OP_SLOW,
+		[LI_MULA]                          = &&OP_SLOW,
+		[LI_DIVA]                          = &&OP_SLOW,
+		[LI_MODA]                          = &&OP_SLOW,
+		[LI_ANDA]                          = &&OP_SLOW,
+		[LI_ORA]                           = &&OP_SLOW,
+		[LI_XORA]                          = &&OP_SLOW,
+		[LI_LSHIFTA]                       = &&OP_SLOW,
+		[LI_RSHIFTA]                       = &&OP_SLOW,
+		[LI_INC]                           = &&OP_SLOW,
+		[LI_DEC]                           = &&OP_SLOW,
+		[A_FIND]                           = &&OP_SLOW,
+		[A_REVERSE]                        = &&OP_SLOW,
+		[SH_SR_ASSIGN]                     = &&OP_SLOW,
+		[SH_MEM_ASSIGN_LOCAL]              = &&OP_SH_MEM_ASSIGN_LOCAL,
+		[A_NUMOF_GLOB_1]                   = &&OP_A_NUMOF_GLOB_1,
+		[A_NUMOF_STRUCT_1]                 = &&OP_A_NUMOF_STRUCT_1,
+		[SH_MEM_ASSIGN_IMM]                = &&OP_SH_MEM_ASSIGN_IMM,
+		[SH_LOCALREFREF]                   = &&OP_SH_LOCALREFREF,
+		[SH_LOCALASSIGN_SUB_IMM]           = &&OP_SH_LOCALASSIGN_SUB_IMM,
+		[SH_IF_LOC_LT_IMM]                 = &&OP_SH_IF_LOC_LT_IMM,
+		[SH_IF_LOC_GE_IMM]                 = &&OP_SH_IF_LOC_GE_IMM,
+		[SH_LOCREF_ASSIGN_MEM]             = &&OP_SH_LOCREF_ASSIGN_MEM,
+		[PAGE_REF]                         = &&OP_PAGE_REF,
+		[SH_GLOBAL_ASSIGN_LOCAL]           = &&OP_SLOW,
+		[SH_STRUCTREF_GT_IMM]              = &&OP_SH_STRUCTREF_GT_IMM,
+		[SH_STRUCT_ASSIGN_LOCALREF_ITOB]   = &&OP_SH_STRUCT_ASSIGN_LOCALREF_ITOB,
+		[SH_LOCAL_ASSIGN_STRUCTREF]        = &&OP_SH_LOCAL_ASSIGN_STRUCTREF,
+		[SH_IF_STRUCTREF_NE_LOCALREF]      = &&OP_SH_IF_STRUCTREF_NE_LOCALREF,
+		[SH_IF_STRUCTREF_GT_IMM]           = &&OP_SH_IF_STRUCTREF_GT_IMM,
+		[SH_STRUCTREF_CALLMETHOD_NO_PARAM] = &&OP_SH_STRUCTREF_CALLMETHOD_NO_PARAM,
+		[SH_STRUCTREF2]                    = &&OP_SH_STRUCTREF2,
+		[SH_REF_STRUCTREF2]                = &&OP_SH_REF_STRUCTREF2,
+		[SH_STRUCTREF3]                    = &&OP_SH_STRUCTREF3,
+		[SH_STRUCTREF2_CALLMETHOD_NO_PARAM]= &&OP_SH_STRUCTREF2_CALLMETHOD_NO_PARAM,
+		[SH_IF_STRUCTREF_Z]                = &&OP_SH_IF_STRUCTREF_Z,
+		[SH_IF_STRUCT_A_NOT_EMPTY]         = &&OP_SH_IF_STRUCT_A_NOT_EMPTY,
+		[SH_IF_LOC_GT_IMM]                 = &&OP_SH_IF_LOC_GT_IMM,
+		[SH_IF_STRUCTREF_NE_IMM]           = &&OP_SH_IF_STRUCTREF_NE_IMM,
+		[THISCALLMETHOD_NOPARAM]           = &&OP_THISCALLMETHOD_NOPARAM,
+		[SH_IF_LOC_NE_IMM]                 = &&OP_SH_IF_LOC_NE_IMM,
+		[SH_IF_STRUCTREF_EQ_IMM]           = &&OP_SH_IF_STRUCTREF_EQ_IMM,
+		[SH_GLOBAL_ASSIGN_IMM]             = &&OP_SLOW,
+		[SH_LOCALSTRUCT_ASSIGN_IMM]        = &&OP_SH_LOCALSTRUCT_ASSIGN_IMM,
+		[SH_STRUCT_A_PUSHBACK_LOCAL_STRUCT]= &&OP_SLOW,
+		[SH_GLOBAL_A_PUSHBACK_LOCAL_STRUCT]= &&OP_SLOW,
+		[SH_LOCAL_A_PUSHBACK_LOCAL_STRUCT] = &&OP_SLOW,
+		[SH_IF_SREF_NE_STR0]               = &&OP_SLOW,
+		[SH_S_ASSIGN_REF]                  = &&OP_SLOW,
+		[SH_A_FIND_SREF]                   = &&OP_SLOW,
+		[SH_SREF_EMPTY]                    = &&OP_SLOW,
+		[SH_STRUCTSREF_EQ_LOCALSREF]       = &&OP_SLOW,
+		[SH_LOCALSREF_EQ_STR0]             = &&OP_SLOW,
+		[SH_STRUCTSREF_NE_LOCALSREF]       = &&OP_SLOW,
+		[SH_LOCALSREF_NE_STR0]             = &&OP_SLOW,
+		[SH_STRUCT_SR_REF]                 = &&OP_SLOW,
+		[SH_STRUCT_S_REF]                  = &&OP_SLOW,
+		[S_REF2]                           = &&OP_SLOW,
+		[SH_REF_LOCAL_ASSIGN_STRUCTREF2]   = &&OP_SLOW,
+		[SH_GLOBAL_S_REF]                  = &&OP_SLOW,
+		[SH_LOCAL_S_REF]                   = &&OP_SLOW,
+		[SH_LOCALREF_SASSIGN_LOCALSREF]    = &&OP_SLOW,
+		[SH_LOCAL_APUSHBACK_LOCALSREF]     = &&OP_SLOW,
+		[SH_S_ASSIGN_CALLSYS19]            = &&OP_SLOW,
+		[SH_S_ASSIGN_STR0]                 = &&OP_SLOW,
+		[SH_SASSIGN_LOCALSREF]             = &&OP_SLOW,
+		[SH_STRUCTREF_SASSIGN_LOCALSREF]   = &&OP_SLOW,
+		[SH_LOCALSREF_EMPTY]               = &&OP_SLOW,
+		[SH_GLOBAL_APUSHBACK_LOCALSREF]    = &&OP_SLOW,
+		[SH_STRUCT_APUSHBACK_LOCALSREF]    = &&OP_SLOW,
+		[SH_STRUCTSREF_EMPTY]              = &&OP_SLOW,
+		[SH_GLOBALSREF_EMPTY]              = &&OP_SLOW,
+		[SH_SASSIGN_STRUCTSREF]            = &&OP_SLOW,
+		[SH_SASSIGN_GLOBALSREF]            = &&OP_SLOW,
+		[SH_STRUCTSREF_NE_STR0]            = &&OP_SLOW,
+		[SH_GLOBALSREF_NE_STR0]            = &&OP_SLOW,
+		[SH_LOC_LT_IMM_OR_LOC_GE_IMM]      = &&OP_SH_LOC_LT_IMM_OR_LOC_GE_IMM,
+		[A_SORT_MEM]                       = &&OP_SLOW,
+		[DG_SET]                           = &&OP_SLOW,
+		[DG_ADD]                           = &&OP_SLOW,
+		[DG_CALL]                          = &&OP_SLOW,
+		[DG_NUMOF]                         = &&OP_SLOW,
+		[DG_EXIST]                         = &&OP_SLOW,
+		[DG_ERASE]                         = &&OP_SLOW,
+		[DG_CLEAR]                         = &&OP_SLOW,
+		[DG_COPY]                          = &&OP_SLOW,
+		[DG_ASSIGN]                        = &&OP_SLOW,
+		[DG_PLUSA]                         = &&OP_SLOW,
+		[DG_POP]                           = &&OP_SLOW,
+		[DG_NEW_FROM_METHOD]               = &&OP_SLOW,
+		[DG_MINUSA]                        = &&OP_SLOW,
+		[DG_CALLBEGIN]                     = &&OP_SLOW,
+		[DG_NEW]                           = &&OP_SLOW,
+		[DG_STR_TO_METHOD]                 = &&OP_SLOW,
+		[OP_0X102]                         = &&OP_SLOW,
+		[X_GETENV]                         = &&OP_SLOW,
+		[X_SET]                            = &&OP_SLOW,
+		[X_ICAST]                          = &&OP_SLOW,
+		[X_OP_SET]                         = &&OP_SLOW,
+		[OP_0X107]                         = &&OP_SLOW,
+		[OP_0X108]                         = &&OP_SLOW,
+		[OP_0X109]                         = &&OP_SLOW,
+		[X_DUP]                            = &&OP_X_DUP,
+		[X_MOV]                            = &&OP_X_MOV,
+		[X_REF]                            = &&OP_X_REF,
+		[X_ASSIGN]                         = &&OP_X_ASSIGN,
+		[X_A_INIT]                         = &&OP_SLOW,
+		[X_A_SIZE]                         = &&OP_X_A_SIZE,
+		[X_TO_STR]                         = &&OP_SLOW,
+	};
+
+	const uint8_t *code;
+	size_t code_size;
+	size_t max_ip;
+	size_t ip;
+	union vm_value *stk;
+	int32_t sp;
+	int32_t stk_limit;
+	struct page *cur_local;
+	int32_t cur_struct_slot;
+	struct page *cur_struct;
+	uint16_t opcode;
+
+#define VM_SYNC() do { instr_ptr = ip; stack_ptr = sp; } while (0)
+#define VM_RELOAD() do { \
+	code = ain->code; \
+	code_size = ain->code_size; \
+	max_ip = code_size >= 2 ? code_size - 2 : 0; \
+	ip = instr_ptr; \
+	stk = stack; \
+	sp = stack_ptr; \
+	stk_limit = stack_size > 64 ? (int32_t)(stack_size - 64) : 0; \
+	cur_local = (call_stack_ptr > 0 && page_index_valid(call_stack[call_stack_ptr - 1].page_slot)) \
+		? heap[call_stack[call_stack_ptr - 1].page_slot].page : NULL; \
+	cur_struct_slot = struct_page_slot(); \
+	cur_struct = page_index_valid(cur_struct_slot) ? heap[cur_struct_slot].page : NULL; \
+} while (0)
+#define VM_ENSURE_STACK(extra) do { \
+	if (unlikely(sp + (extra) > stk_limit + 64 || sp >= stk_limit)) { \
+		stack_ptr = sp; \
+		stack_ensure((extra) > 64 ? (extra) : 64); \
+		stk = stack; \
+		stk_limit = stack_size > 64 ? (int32_t)(stack_size - 64) : 0; \
+	} \
+} while (0)
+#define VM_CHECK_WIDTH(w) do { \
+	if (unlikely(ip + (size_t)(w) > code_size)) { \
+		VM_SYNC(); \
+		VM_ERROR("Truncated instruction 0x%04x at 0x%08lX", opcode, (unsigned long)ip); \
+	} \
+} while (0)
+#define VM_DISPATCH() do { \
+	if (unlikely(code_size < 2 || ip > max_ip)) { \
+		VM_SYNC(); \
+		if (ip == VM_RETURN) { \
+			vm_execute_depth--; \
+			return; \
+		} \
+		VM_ERROR("Illegal instruction pointer: 0x%08lX", (unsigned long)ip); \
+	} \
+	opcode = LittleEndian_getW(code, ip); \
+	if (unlikely(opcode >= NR_OPCODES)) \
+		goto OP_SLOW; \
+	goto *dispatch_table[opcode]; \
+} while (0)
+#define VM_BACKEDGE(target_ip) do { \
+	size_t _prev_ip = ip; \
+	ip = (size_t)(uint32_t)(target_ip); \
+	if (unlikely(ip <= _prev_ip && \
+	             atomic_load_explicit(&vm_interrupt_flags, memory_order_relaxed) != 0)) { \
+		VM_SYNC(); \
+		vm_service_interrupts(); \
+		VM_RELOAD(); \
+	} \
+} while (0)
+#define VM_ALWAYS_SAFEPOINT() do { \
+	if (unlikely(atomic_load_explicit(&vm_interrupt_flags, memory_order_relaxed) != 0)) { \
+		vm_service_interrupts(); \
+	} \
+} while (0)
+#define VM_POP_VAR(out_ptr) do { \
+	int32_t _pidx = stk[--sp].i; \
+	int32_t _hidx = stk[--sp].i; \
+	(out_ptr) = vm_resolve_var_fast(_hidx, _pidx); \
+	if (unlikely(!(out_ptr))) { \
+		sp += 2; \
+		VM_SYNC(); \
+		(out_ptr) = stack_pop_var(); \
+		sp = stack_ptr; \
+	} \
+} while (0)
+#define VM_MEMBER_GET(varno_expr, out_val) do { \
+	int32_t _mno = (varno_expr); \
+	if (likely(cur_struct && (uint32_t)_mno < (uint32_t)cur_struct->nr_vars)) { \
+		(out_val) = cur_struct->values[_mno]; \
+	} else { \
+		VM_SYNC(); \
+		(out_val) = member_get(_mno); \
+	} \
+} while (0)
+#define VM_MEMBER_SET(varno_expr, val_i) do { \
+	int32_t _mno = (varno_expr); \
+	int32_t _mv = (val_i); \
+	if (likely(cur_struct && (uint32_t)_mno < (uint32_t)cur_struct->nr_vars)) { \
+		cur_struct->values[_mno].i = _mv; \
+	} else { \
+		VM_SYNC(); \
+		member_set(_mno, _mv); \
+	} \
+} while (0)
+#define VM_RD_I32(off) ((int32_t)LittleEndian_getDW(code, ip + (off)))
+
+	VM_RELOAD();
+	VM_DISPATCH();
+
+OP_PUSH: {
+	VM_CHECK_WIDTH(6);
+	VM_ENSURE_STACK(1);
+	stk[sp++].i = VM_RD_I32(2);
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_POP: {
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_PUSH: {
+	VM_CHECK_WIDTH(6);
+	VM_ENSURE_STACK(1);
+	stk[sp++].i = VM_RD_I32(2);
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_REF: {
+	union vm_value *v;
+	VM_POP_VAR(v);
+	stk[sp++].i = v->i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_REFREF: {
+	int32_t pidx = stk[--sp].i;
+	int32_t hidx = stk[--sp].i;
+	union vm_value *ref;
+	if (likely(hidx >= 0 && (size_t)hidx < heap_size &&
+	           heap[hidx].ref > 0 && heap[hidx].type == VM_PAGE && heap[hidx].page &&
+	           pidx >= 0 && pidx + 1 < heap[hidx].page->nr_vars)) {
+		last_var_heap = hidx;
+		last_var_page = pidx;
+		last_dummy_type = NULL;
+		ref = &heap[hidx].page->values[pidx];
+	} else {
+		sp += 2;
+		VM_SYNC();
+		ref = stack_pop_var();
+		sp = stack_ptr;
+	}
+	stk[sp++].i = ref[0].i;
+	stk[sp++].i = ref[1].i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_DUP: {
+	VM_ENSURE_STACK(1);
+	stk[sp].i = stk[sp - 1].i;
+	sp++;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_DUP2: {
+	VM_ENSURE_STACK(2);
+	int32_t a = stk[sp - 2].i;
+	int32_t b = stk[sp - 1].i;
+	stk[sp].i = a;
+	stk[sp + 1].i = b;
+	sp += 2;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_DUP_X2: {
+	VM_ENSURE_STACK(1);
+	int32_t a = stk[sp - 3].i;
+	int32_t b = stk[sp - 2].i;
+	int32_t c = stk[sp - 1].i;
+	stk[sp - 3].i = c;
+	stk[sp - 2].i = a;
+	stk[sp - 1].i = b;
+	stk[sp].i = c;
+	sp++;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_DUP2_X1: {
+	VM_ENSURE_STACK(2);
+	int32_t a = stk[sp - 3].i;
+	int32_t b = stk[sp - 2].i;
+	int32_t c = stk[sp - 1].i;
+	stk[sp - 3].i = b;
+	stk[sp - 2].i = c;
+	stk[sp - 1].i = a;
+	stk[sp].i = b;
+	stk[sp + 1].i = c;
+	sp += 2;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_DUP_U2: {
+	VM_ENSURE_STACK(1);
+	stk[sp].i = stk[sp - 2].i;
+	sp++;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_SWAP: {
+	union vm_value tmp = stk[sp - 2];
+	stk[sp - 2] = stk[sp - 1];
+	stk[sp - 1] = tmp;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_PUSHGLOBALPAGE: {
+	VM_ENSURE_STACK(1);
+	stk[sp++].i = 0;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_PUSHLOCALPAGE: {
+	VM_ENSURE_STACK(1);
+	stk[sp++].i = call_stack[call_stack_ptr - 1].page_slot;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_PUSHSTRUCTPAGE: {
+	VM_ENSURE_STACK(1);
+	stk[sp++].i = cur_struct_slot;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_ASSIGN:
+OP_F_ASSIGN: {
+	union vm_value val = stk[--sp];
+	union vm_value *v;
+	VM_POP_VAR(v);
+	*v = val;
+	stk[sp++] = val;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_SH_GLOBALREF: {
+	VM_CHECK_WIDTH(6);
+	VM_ENSURE_STACK(1);
+	stk[sp++].i = heap[0].page->values[VM_RD_I32(2)].i;
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_SH_LOCALREF: {
+	VM_CHECK_WIDTH(6);
+	VM_ENSURE_STACK(1);
+	stk[sp++].i = cur_local->values[VM_RD_I32(2)].i;
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_SH_STRUCTREF: {
+	VM_CHECK_WIDTH(6);
+	VM_ENSURE_STACK(1);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(2), mv);
+	stk[sp++] = mv;
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_SH_LOCALASSIGN: {
+	VM_CHECK_WIDTH(10);
+	cur_local->values[VM_RD_I32(2)].i = VM_RD_I32(6);
+	ip += 10;
+	VM_DISPATCH();
+}
+OP_SH_LOCALINC: {
+	VM_CHECK_WIDTH(6);
+	int32_t vno = VM_RD_I32(2);
+	cur_local->values[vno].i = (int32_t)((uint32_t)cur_local->values[vno].i + 1u);
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_SH_LOCALDEC: {
+	VM_CHECK_WIDTH(6);
+	int32_t vno = VM_RD_I32(2);
+	cur_local->values[vno].i = (int32_t)((uint32_t)cur_local->values[vno].i - 1u);
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_SH_LOCALASSIGN_SUB_IMM: {
+	VM_CHECK_WIDTH(10);
+	int32_t vno = VM_RD_I32(2);
+	cur_local->values[vno].i = (int32_t)((uint32_t)cur_local->values[vno].i - (uint32_t)VM_RD_I32(6));
+	ip += 10;
+	VM_DISPATCH();
+}
+OP_SH_LOCALREFREF: {
+	VM_CHECK_WIDTH(6);
+	VM_ENSURE_STACK(2);
+	int32_t vno = VM_RD_I32(2);
+	stk[sp++] = cur_local->values[vno];
+	stk[sp++] = cur_local->values[vno + 1];
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_SH_MEM_ASSIGN_LOCAL: {
+	VM_CHECK_WIDTH(10);
+	VM_MEMBER_SET(VM_RD_I32(2), cur_local->values[VM_RD_I32(6)].i);
+	ip += 10;
+	VM_DISPATCH();
+}
+OP_SH_MEM_ASSIGN_IMM: {
+	VM_CHECK_WIDTH(10);
+	VM_MEMBER_SET(VM_RD_I32(2), VM_RD_I32(6));
+	ip += 10;
+	VM_DISPATCH();
+}
+OP_SH_LOCAL_ASSIGN_STRUCTREF: {
+	VM_CHECK_WIDTH(10);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(6), mv);
+	cur_local->values[VM_RD_I32(2)].i = mv.i;
+	ip += 10;
+	VM_DISPATCH();
+}
+OP_SH_STRUCT_ASSIGN_LOCALREF_ITOB: {
+	VM_CHECK_WIDTH(10);
+	VM_MEMBER_SET(VM_RD_I32(2), cur_local->values[VM_RD_I32(6)].i != 0);
+	ip += 10;
+	VM_DISPATCH();
+}
+OP_SH_STRUCTREF_GT_IMM: {
+	VM_CHECK_WIDTH(10);
+	VM_ENSURE_STACK(1);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(2), mv);
+	stk[sp++].i = (mv.i > VM_RD_I32(6)) ? 1 : 0;
+	ip += 10;
+	VM_DISPATCH();
+}
+OP_SH_STRUCTREF2: {
+	VM_CHECK_WIDTH(10);
+	VM_ENSURE_STACK(1);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(2), mv);
+	int32_t memb = mv.i;
+	struct page *p;
+	if (likely(page_index_valid(memb) && heap[memb].page)) {
+		p = heap[memb].page;
+	} else {
+		VM_SYNC();
+		p = heap_get_page(memb);
+	}
+	stk[sp++] = page_get_var(p, VM_RD_I32(6));
+	ip += 10;
+	VM_DISPATCH();
+}
+OP_SH_REF_STRUCTREF2: {
+	VM_CHECK_WIDTH(10);
+	int32_t pslot = stk[--sp].i;
+	struct page *p0;
+	if (likely(page_index_valid(pslot) && heap[pslot].page)) {
+		p0 = heap[pslot].page;
+	} else {
+		VM_SYNC();
+		p0 = heap_get_page(pslot);
+	}
+	int32_t memb = page_get_var(p0, VM_RD_I32(2)).i;
+	struct page *p1;
+	if (likely(page_index_valid(memb) && heap[memb].page)) {
+		p1 = heap[memb].page;
+	} else {
+		VM_SYNC();
+		p1 = heap_get_page(memb);
+	}
+	stk[sp++] = page_get_var(p1, VM_RD_I32(6));
+	ip += 10;
+	VM_DISPATCH();
+}
+OP_SH_STRUCTREF3: {
+	VM_CHECK_WIDTH(14);
+	VM_ENSURE_STACK(1);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(2), mv);
+	int32_t memb0 = mv.i;
+	struct page *p0;
+	if (likely(page_index_valid(memb0) && heap[memb0].page)) {
+		p0 = heap[memb0].page;
+	} else {
+		VM_SYNC();
+		p0 = heap_get_page(memb0);
+	}
+	int32_t memb1 = page_get_var(p0, VM_RD_I32(6)).i;
+	struct page *p1;
+	if (likely(page_index_valid(memb1) && heap[memb1].page)) {
+		p1 = heap[memb1].page;
+	} else {
+		VM_SYNC();
+		p1 = heap_get_page(memb1);
+	}
+	stk[sp++] = page_get_var(p1, VM_RD_I32(10));
+	ip += 14;
+	VM_DISPATCH();
+}
+OP_SH_LOCREF_ASSIGN_MEM: {
+	VM_CHECK_WIDTH(10);
+	int32_t loc = VM_RD_I32(2);
+	int32_t pslot = cur_local->values[loc].i;
+	int32_t index = cur_local->values[loc + 1].i;
+	struct page *p;
+	if (likely(page_index_valid(pslot) && heap[pslot].page)) {
+		p = heap[pslot].page;
+	} else {
+		VM_SYNC();
+		p = heap_get_page(pslot);
+	}
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(6), mv);
+	page_set_var(p, index, mv);
+	ip += 10;
+	VM_DISPATCH();
+}
+OP_PAGE_REF: {
+	VM_CHECK_WIDTH(6);
+	int32_t pslot = stk[--sp].i;
+	struct page *p;
+	if (likely(page_index_valid(pslot) && heap[pslot].page)) {
+		p = heap[pslot].page;
+	} else {
+		VM_SYNC();
+		p = heap_get_page(pslot);
+	}
+	stk[sp++] = page_get_var(p, VM_RD_I32(2));
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_SH_LOCALSTRUCT_ASSIGN_IMM: {
+	VM_CHECK_WIDTH(14);
+	int32_t pslot = cur_local->values[VM_RD_I32(2)].i;
+	struct page *p;
+	if (likely(page_index_valid(pslot) && heap[pslot].page)) {
+		p = heap[pslot].page;
+	} else {
+		VM_SYNC();
+		p = heap_get_page(pslot);
+	}
+	page_set_var(p, VM_RD_I32(6), VM_RD_I32(10));
+	ip += 14;
+	VM_DISPATCH();
+}
+OP_SH_LOC_LT_IMM_OR_LOC_GE_IMM: {
+	VM_CHECK_WIDTH(14);
+	VM_ENSURE_STACK(1);
+	int32_t i = cur_local->values[VM_RD_I32(2)].i;
+	stk[sp++].i = (i < VM_RD_I32(6) || i >= VM_RD_I32(10)) ? 1 : 0;
+	ip += 14;
+	VM_DISPATCH();
+}
+OP_R_ASSIGN: {
+	int32_t src_var = stk[--sp].i;
+	int32_t src_page = stk[--sp].i;
+	int32_t dst_var = stk[--sp].i;
+	int32_t dst_slot = stk[--sp].i;
+	struct page *dst;
+	if (likely(page_index_valid(dst_slot) && heap[dst_slot].page)) {
+		dst = heap[dst_slot].page;
+	} else {
+		VM_SYNC();
+		dst = heap_get_page(dst_slot);
+	}
+	page_set_var(dst, dst_var, src_page);
+	page_set_var(dst, dst_var + 1, src_var);
+	stk[sp++].i = src_page;
+	stk[sp++].i = src_var;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_R_EQUALE: {
+	int32_t rhs_var = stk[--sp].i;
+	int32_t rhs_page = stk[--sp].i;
+	int32_t lhs_var = stk[--sp].i;
+	int32_t lhs_page = stk[--sp].i;
+	stk[sp++].i = (lhs_page == rhs_page && lhs_var == rhs_var) ? 1 : 0;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_R_NOTE: {
+	int32_t rhs_var = stk[--sp].i;
+	int32_t rhs_page = stk[--sp].i;
+	int32_t lhs_var = stk[--sp].i;
+	int32_t lhs_page = stk[--sp].i;
+	stk[sp++].i = (lhs_page == rhs_page && lhs_var == rhs_var) ? 0 : 1;
+	ip += 2;
+	VM_DISPATCH();
+}
+
+/* --- Control Flow & Calls --- */
+OP_JUMP: {
+	VM_CHECK_WIDTH(6);
+	VM_BACKEDGE(VM_RD_I32(2));
+	VM_DISPATCH();
+}
+OP_IFZ: {
+	VM_CHECK_WIDTH(6);
+	if (!stk[--sp].i) {
+		VM_BACKEDGE(VM_RD_I32(2));
+	} else {
+		ip += 6;
+	}
+	VM_DISPATCH();
+}
+OP_IFNZ: {
+	VM_CHECK_WIDTH(6);
+	if (stk[--sp].i) {
+		VM_BACKEDGE(VM_RD_I32(2));
+	} else {
+		ip += 6;
+	}
+	VM_DISPATCH();
+}
+OP_SH_IF_LOC_LT_IMM: {
+	VM_CHECK_WIDTH(14);
+	if (cur_local->values[VM_RD_I32(2)].i < VM_RD_I32(6)) {
+		VM_BACKEDGE(VM_RD_I32(10));
+	} else {
+		ip += 14;
+	}
+	VM_DISPATCH();
+}
+OP_SH_IF_LOC_GE_IMM: {
+	VM_CHECK_WIDTH(14);
+	if (cur_local->values[VM_RD_I32(2)].i >= VM_RD_I32(6)) {
+		VM_BACKEDGE(VM_RD_I32(10));
+	} else {
+		ip += 14;
+	}
+	VM_DISPATCH();
+}
+OP_SH_IF_LOC_GT_IMM: {
+	VM_CHECK_WIDTH(14);
+	if (cur_local->values[VM_RD_I32(2)].i > VM_RD_I32(6)) {
+		VM_BACKEDGE(VM_RD_I32(10));
+	} else {
+		ip += 14;
+	}
+	VM_DISPATCH();
+}
+OP_SH_IF_LOC_NE_IMM: {
+	VM_CHECK_WIDTH(14);
+	if (cur_local->values[VM_RD_I32(2)].i != VM_RD_I32(6)) {
+		VM_BACKEDGE(VM_RD_I32(10));
+	} else {
+		ip += 14;
+	}
+	VM_DISPATCH();
+}
+OP_SH_IF_STRUCTREF_NE_LOCALREF: {
+	VM_CHECK_WIDTH(14);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(2), mv);
+	if (mv.i != cur_local->values[VM_RD_I32(6)].i) {
+		VM_BACKEDGE(VM_RD_I32(10));
+	} else {
+		ip += 14;
+	}
+	VM_DISPATCH();
+}
+OP_SH_IF_STRUCTREF_GT_IMM: {
+	VM_CHECK_WIDTH(14);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(2), mv);
+	if (mv.i > VM_RD_I32(6)) {
+		VM_BACKEDGE(VM_RD_I32(10));
+	} else {
+		ip += 14;
+	}
+	VM_DISPATCH();
+}
+OP_SH_IF_STRUCTREF_Z: {
+	VM_CHECK_WIDTH(10);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(2), mv);
+	if (!mv.i) {
+		VM_BACKEDGE(VM_RD_I32(6));
+	} else {
+		ip += 10;
+	}
+	VM_DISPATCH();
+}
+OP_SH_IF_STRUCT_A_NOT_EMPTY: {
+	VM_CHECK_WIDTH(10);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(2), mv);
+	struct page *arr;
+	if (likely(page_index_valid(mv.i))) {
+		arr = heap[mv.i].page;
+	} else {
+		VM_SYNC();
+		arr = heap_get_page(mv.i);
+	}
+	if (arr && arr->nr_vars) {
+		VM_BACKEDGE(VM_RD_I32(6));
+	} else {
+		ip += 10;
+	}
+	VM_DISPATCH();
+}
+OP_SH_IF_STRUCTREF_NE_IMM: {
+	VM_CHECK_WIDTH(14);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(2), mv);
+	if (mv.i != VM_RD_I32(6)) {
+		VM_BACKEDGE(VM_RD_I32(10));
+	} else {
+		ip += 14;
+	}
+	VM_DISPATCH();
+}
+OP_SH_IF_STRUCTREF_EQ_IMM: {
+	VM_CHECK_WIDTH(14);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(2), mv);
+	if (mv.i == VM_RD_I32(6)) {
+		VM_BACKEDGE(VM_RD_I32(10));
+	} else {
+		ip += 14;
+	}
+	VM_DISPATCH();
+}
+OP_SWITCH: {
+	VM_CHECK_WIDTH(6);
+	int32_t sw_no = VM_RD_I32(2);
+	int32_t val = stk[--sp].i;
+	VM_SYNC();
+	uint32_t target = get_switch_address(sw_no, val);
+	VM_BACKEDGE(target);
+	VM_DISPATCH();
+}
+OP_STRSWITCH: {
+	VM_CHECK_WIDTH(6);
+	int32_t sw_no = VM_RD_I32(2);
+	int32_t str_slot = stk[--sp].i;
+	size_t prev_ip = ip;
+	VM_SYNC();
+	uint32_t target = get_strswitch_address(sw_no, heap_get_string(str_slot));
+	heap_unref(str_slot);
+	instr_ptr = target;
+	if (unlikely(target <= prev_ip &&
+	             atomic_load_explicit(&vm_interrupt_flags, memory_order_relaxed) != 0)) {
+		vm_service_interrupts();
+	}
+	VM_RELOAD();
+	VM_DISPATCH();
+}
+OP_CALLFUNC: {
+	VM_CHECK_WIDTH(6);
+	VM_ENSURE_STACK(64);
+	int32_t fno = VM_RD_I32(2);
+	VM_SYNC();
+	function_call(fno, (int)(ip + 6));
+	if (unlikely(game_rance02 || game_rance8 || game_rance9))
+		modifier_before_method();
+	VM_ALWAYS_SAFEPOINT();
+	VM_RELOAD();
+	VM_DISPATCH();
+}
+OP_CALLFUNC2: {
+	VM_ENSURE_STACK(64);
+	VM_SYNC();
+	stack_pop();
+	function_call(stack_pop().i, (int)(ip + 2));
+	VM_ALWAYS_SAFEPOINT();
+	VM_RELOAD();
+	VM_DISPATCH();
+}
+OP_CALLMETHOD: {
+	VM_CHECK_WIDTH(6);
+	VM_ENSURE_STACK(64);
+	int32_t fno = VM_RD_I32(2);
+	VM_SYNC();
+	if (ain->version >= 11) {
+		int argc = fno;
+		if (argc < 0 || argc + 2 > stack_ptr)
+			VM_ERROR("Invalid CALLMETHOD argument count: %d", argc);
+		int pos = stack_ptr - argc - 1;
+		fno = stack[pos].i;
+		memmove(stack + pos, stack + pos + 1, (size_t)argc * sizeof(*stack));
+		stack_ptr--;
+	}
+	method_call(fno, (int)(ip + 6));
+	VM_ALWAYS_SAFEPOINT();
+	VM_RELOAD();
+	VM_DISPATCH();
+}
+OP_THISCALLMETHOD_NOPARAM: {
+	VM_CHECK_WIDTH(6);
+	VM_ENSURE_STACK(64);
+	int32_t fno = VM_RD_I32(2);
+	int32_t this_page = cur_struct_slot;
+	VM_SYNC();
+	function_call(fno, (int)(ip + 6));
+	set_struct_page(this_page);
+	local_page()->local.struct_ptr = this_page;
+	VM_ALWAYS_SAFEPOINT();
+	VM_RELOAD();
+	VM_DISPATCH();
+}
+OP_SH_STRUCTREF_CALLMETHOD_NO_PARAM: {
+	VM_CHECK_WIDTH(10);
+	VM_ENSURE_STACK(64);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(2), mv);
+	int32_t fno = VM_RD_I32(6);
+	VM_SYNC();
+	function_call(fno, (int)(ip + 10));
+	set_struct_page(mv.i);
+	local_page()->local.struct_ptr = mv.i;
+	VM_ALWAYS_SAFEPOINT();
+	VM_RELOAD();
+	VM_DISPATCH();
+}
+OP_SH_STRUCTREF2_CALLMETHOD_NO_PARAM: {
+	VM_CHECK_WIDTH(14);
+	VM_ENSURE_STACK(64);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(2), mv);
+	VM_SYNC();
+	int32_t memb2 = page_get_var(heap_get_page(mv.i), VM_RD_I32(6)).i;
+	function_call(VM_RD_I32(10), (int)(ip + 14));
+	set_struct_page(memb2);
+	local_page()->local.struct_ptr = memb2;
+	VM_ALWAYS_SAFEPOINT();
+	VM_RELOAD();
+	VM_DISPATCH();
+}
+OP_CALLHLL: {
+	size_t w = ain->version >= 11 ? 14 : 10;
+	VM_CHECK_WIDTH(w);
+	VM_ENSURE_STACK(64);
+	int32_t lib = VM_RD_I32(2);
+	int32_t fn = VM_RD_I32(6);
+	int32_t type_param = ain->version >= 11 ? VM_RD_I32(10) : 0;
+	VM_SYNC();
+	if (!v12_hll_call(lib, fn, type_param))
+		hll_call(lib, fn);
+	instr_ptr += w;
+	VM_ALWAYS_SAFEPOINT();
+	VM_RELOAD();
+	VM_DISPATCH();
+}
+OP_CALLSYS: {
+	VM_CHECK_WIDTH(6);
+	VM_ENSURE_STACK(64);
+	int32_t syscode = VM_RD_I32(2);
+	VM_SYNC();
+	vm_system_call(syscode);
+	instr_ptr += 6;
+	VM_ALWAYS_SAFEPOINT();
+	VM_RELOAD();
+	VM_DISPATCH();
+}
+OP_RETURN: {
+	VM_SYNC();
+	function_return();
+	VM_ALWAYS_SAFEPOINT();
+	VM_RELOAD();
+	VM_DISPATCH();
+}
+OP_FUNC: {
+	VM_CHECK_WIDTH(6);
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_ENDFUNC: {
+	VM_CHECK_WIDTH(6);
+	VM_SYNC();
+	function_return();
+	VM_ALWAYS_SAFEPOINT();
+	VM_RELOAD();
+	VM_DISPATCH();
+}
+
+/* --- Integer Arithmetic, Comparisons & Compound Assign --- */
+OP_INV: {
+	stk[sp - 1].i = (int32_t)-(uint32_t)stk[sp - 1].i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_NOT: {
+	stk[sp - 1].i = !stk[sp - 1].i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_COMPL: {
+	stk[sp - 1].i = ~stk[sp - 1].i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_ADD: {
+	stk[sp - 2].i = (int32_t)((uint32_t)stk[sp - 2].i + (uint32_t)stk[sp - 1].i);
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_SUB: {
+	stk[sp - 2].i = (int32_t)((uint32_t)stk[sp - 2].i - (uint32_t)stk[sp - 1].i);
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_MUL: {
+	stk[sp - 2].i = (int32_t)((uint32_t)stk[sp - 2].i * (uint32_t)stk[sp - 1].i);
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_DIV: {
+	int32_t a = stk[sp - 2].i;
+	int32_t b = stk[sp - 1].i;
+	if (unlikely(!b)) {
+		stk[sp - 2].i = 0;
+	} else if (unlikely(a == INT32_MIN && b == -1)) {
+		stk[sp - 2].i = INT32_MIN;
+	} else {
+		stk[sp - 2].i = a / b;
+	}
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_MOD: {
+	int32_t a = stk[sp - 2].i;
+	int32_t b = stk[sp - 1].i;
+	if (unlikely(!b || (a == INT32_MIN && b == -1))) {
+		stk[sp - 2].i = 0;
+	} else {
+		stk[sp - 2].i = a % b;
+	}
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_AND: {
+	stk[sp - 2].i &= stk[sp - 1].i;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_OR: {
+	stk[sp - 2].i |= stk[sp - 1].i;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_XOR: {
+	stk[sp - 2].i ^= stk[sp - 1].i;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_LSHIFT: {
+	int32_t sh = stk[sp - 1].i;
+	if (unlikely(sh < 0 || sh >= 32)) {
+		stk[sp - 2].i = 0;
+	} else {
+		stk[sp - 2].i = (int32_t)((uint32_t)stk[sp - 2].i << sh);
+	}
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_RSHIFT: {
+	int32_t sh = stk[sp - 1].i;
+	if (unlikely(sh < 0 || sh >= 32)) {
+		stk[sp - 2].i = (stk[sp - 2].i < 0 && sh >= 32) ? -1 : 0;
+	} else {
+		stk[sp - 2].i >>= sh;
+	}
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_LT: {
+	stk[sp - 2].i = (stk[sp - 2].i < stk[sp - 1].i) ? 1 : 0;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_GT: {
+	stk[sp - 2].i = (stk[sp - 2].i > stk[sp - 1].i) ? 1 : 0;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_LTE: {
+	stk[sp - 2].i = (stk[sp - 2].i <= stk[sp - 1].i) ? 1 : 0;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_GTE: {
+	stk[sp - 2].i = (stk[sp - 2].i >= stk[sp - 1].i) ? 1 : 0;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_NOTE: {
+	stk[sp - 2].i = (stk[sp - 2].i != stk[sp - 1].i) ? 1 : 0;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_EQUALE: {
+	stk[sp - 2].i = (stk[sp - 2].i == stk[sp - 1].i) ? 1 : 0;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_PLUSA: {
+	int32_t n = stk[--sp].i;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	v->i = (int32_t)((uint32_t)v->i + (uint32_t)n);
+	stk[sp++].i = v->i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_MINUSA: {
+	int32_t n = stk[--sp].i;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	v->i = (int32_t)((uint32_t)v->i - (uint32_t)n);
+	stk[sp++].i = v->i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_MULA: {
+	int32_t n = stk[--sp].i;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	v->i = (int32_t)((uint32_t)v->i * (uint32_t)n);
+	stk[sp++].i = v->i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_DIVA: {
+	int32_t n = stk[--sp].i;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	if (unlikely(!n)) {
+		stk[sp++].i = 0;
+	} else if (unlikely(v->i == INT32_MIN && n == -1)) {
+		v->i = INT32_MIN;
+		stk[sp++].i = INT32_MIN;
+	} else {
+		v->i /= n;
+		stk[sp++].i = v->i;
+	}
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_MODA: {
+	int32_t n = stk[--sp].i;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	if (unlikely(!n)) {
+		stk[sp++].i = 0;
+	} else if (unlikely(v->i == INT32_MIN && n == -1)) {
+		v->i = 0;
+		stk[sp++].i = 0;
+	} else {
+		v->i %= n;
+		stk[sp++].i = v->i;
+	}
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_ANDA: {
+	int32_t n = stk[--sp].i;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	v->i &= n;
+	stk[sp++].i = v->i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_ORA: {
+	int32_t n = stk[--sp].i;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	v->i |= n;
+	stk[sp++].i = v->i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_XORA: {
+	int32_t n = stk[--sp].i;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	v->i ^= n;
+	stk[sp++].i = v->i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_LSHIFTA: {
+	int32_t n = stk[--sp].i;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	if (unlikely(n < 0 || n >= 32)) {
+		v->i = 0;
+	} else {
+		v->i = (int32_t)((uint32_t)v->i << n);
+	}
+	stk[sp++].i = v->i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_RSHIFTA: {
+	int32_t n = stk[--sp].i;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	if (unlikely(n < 0 || n >= 32)) {
+		v->i = (v->i < 0 && n >= 32) ? -1 : 0;
+	} else {
+		v->i >>= n;
+	}
+	stk[sp++].i = v->i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_INC: {
+	union vm_value *v;
+	VM_POP_VAR(v);
+	v->i = (int32_t)((uint32_t)v->i + 1u);
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_DEC: {
+	union vm_value *v;
+	VM_POP_VAR(v);
+	if (likely(!game_rance03) || !modifier_keep_dec_item(v))
+		v->i = (int32_t)((uint32_t)v->i - 1u);
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_ITOB: {
+	stk[sp - 1].i = (stk[sp - 1].i != 0);
+	ip += 2;
+	VM_DISPATCH();
+}
+
+/* --- Floating Point Arithmetic & Comparisons --- */
+OP_FTOI: {
+	float f = stk[sp - 1].f;
+	int32_t res;
+	if (unlikely(f != f)) {
+		res = 0;
+	} else if (unlikely(f >= 2147483648.0f)) {
+		res = INT32_MAX;
+	} else if (unlikely(f < -2147483648.0f)) {
+		res = INT32_MIN;
+	} else {
+		res = (int32_t)f;
+	}
+	stk[sp - 1].i = res;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_ITOF: {
+	stk[sp - 1].f = (float)stk[sp - 1].i;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_INV: {
+	stk[sp - 1].f = -stk[sp - 1].f;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_ADD: {
+	stk[sp - 2].f = stk[sp - 2].f + stk[sp - 1].f;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_SUB: {
+	stk[sp - 2].f = stk[sp - 2].f - stk[sp - 1].f;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_MUL: {
+	stk[sp - 2].f = stk[sp - 2].f * stk[sp - 1].f;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_DIV: {
+	float f = stk[sp - 1].f;
+	stk[sp - 2].f = unlikely(f == 0.0f) ? 0.0f : stk[sp - 2].f / f;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_LT: {
+	stk[sp - 2].i = (stk[sp - 2].f < stk[sp - 1].f) ? 1 : 0;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_GT: {
+	stk[sp - 2].i = (stk[sp - 2].f > stk[sp - 1].f) ? 1 : 0;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_LTE: {
+	stk[sp - 2].i = (stk[sp - 2].f <= stk[sp - 1].f) ? 1 : 0;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_GTE: {
+	stk[sp - 2].i = (stk[sp - 2].f >= stk[sp - 1].f) ? 1 : 0;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_NOTE: {
+	stk[sp - 2].i = (stk[sp - 2].f != stk[sp - 1].f) ? 1 : 0;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_EQUALE: {
+	stk[sp - 2].i = (stk[sp - 2].f == stk[sp - 1].f) ? 1 : 0;
+	sp--;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_PLUSA: {
+	float n = stk[--sp].f;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	v->f += n;
+	stk[sp++].f = v->f;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_MINUSA: {
+	float n = stk[--sp].f;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	v->f -= n;
+	stk[sp++].f = v->f;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_MULA: {
+	float n = stk[--sp].f;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	v->f *= n;
+	stk[sp++].f = v->f;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_F_DIVA: {
+	float n = stk[--sp].f;
+	union vm_value *v;
+	VM_POP_VAR(v);
+	v->f = unlikely(n == 0.0f) ? 0.0f : v->f / n;
+	stk[sp++].f = v->f;
+	ip += 2;
+	VM_DISPATCH();
+}
+
+/* --- Hot String, Array & AIN v14 Stack Ops --- */
+OP_S_PUSH: {
+	VM_CHECK_WIDTH(6);
+	VM_ENSURE_STACK(1);
+	int32_t idx = VM_RD_I32(2);
+#ifdef DEBUG_HEAP
+	instr_ptr = ip;
+#endif
+	int32_t slot = heap_alloc_slot(VM_STRING);
+	heap[slot].s = string_ref(ain->version == 0 ? ain->messages[idx] : ain->strings[idx]);
+	stk[sp++].i = slot;
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_S_POP: {
+	int32_t slot = stk[--sp].i;
+#ifndef DEBUG_HEAP
+	if (likely(slot >= 0 && (size_t)slot < heap_size &&
+	           heap[slot].type == VM_STRING && !heap[slot].exiting && heap[slot].ref > 1)) {
+		heap[slot].ref--;
+	} else
+#endif
+	{
+		VM_SYNC();
+		heap_unref(slot);
+		VM_RELOAD();
+	}
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_S_EQUALE: {
+	int32_t b_slot = stk[--sp].i;
+	int32_t a_slot = stk[--sp].i;
+	struct string *a = string_index_valid(a_slot) ? heap[a_slot].s : &EMPTY_STRING;
+	struct string *b = string_index_valid(b_slot) ? heap[b_slot].s : &EMPTY_STRING;
+	int32_t eq = (a == b || vm_string_equal(a, b)) ? 1 : 0;
+	VM_SYNC();
+	heap_unref(b_slot);
+	heap_unref(a_slot);
+	VM_RELOAD();
+	stk[sp++].i = eq;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_S_NOTE: {
+	int32_t b_slot = stk[--sp].i;
+	int32_t a_slot = stk[--sp].i;
+	struct string *a = string_index_valid(a_slot) ? heap[a_slot].s : &EMPTY_STRING;
+	struct string *b = string_index_valid(b_slot) ? heap[b_slot].s : &EMPTY_STRING;
+	int32_t noteq = (a == b || vm_string_equal(a, b)) ? 0 : 1;
+	VM_SYNC();
+	heap_unref(b_slot);
+	heap_unref(a_slot);
+	VM_RELOAD();
+	stk[sp++].i = noteq;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_S_EMPTY: {
+	int32_t slot = stk[--sp].i;
+	int32_t empty = !(string_index_valid(slot) ? heap[slot].s : &EMPTY_STRING)->size ? 1 : 0;
+#ifndef DEBUG_HEAP
+	if (likely(slot >= 0 && (size_t)slot < heap_size &&
+	           heap[slot].type == VM_STRING && !heap[slot].exiting && heap[slot].ref > 1)) {
+		heap[slot].ref--;
+	} else
+#endif
+	{
+		VM_SYNC();
+		heap_unref(slot);
+		VM_RELOAD();
+	}
+	stk[sp++].i = empty;
+	ip += 2;
+	VM_DISPATCH();
+}
+OP_A_NUMOF_GLOB_1: {
+	VM_CHECK_WIDTH(6);
+	VM_ENSURE_STACK(1);
+	int32_t arr = heap[0].page->values[VM_RD_I32(2)].i;
+	struct page *p;
+	if (likely(page_index_valid(arr))) {
+		p = heap[arr].page;
+	} else {
+		VM_SYNC();
+		p = heap_get_page(arr);
+	}
+	stk[sp++].i = array_numof(p, 1);
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_A_NUMOF_STRUCT_1: {
+	VM_CHECK_WIDTH(6);
+	VM_ENSURE_STACK(1);
+	union vm_value mv;
+	VM_MEMBER_GET(VM_RD_I32(2), mv);
+	struct page *p;
+	if (likely(page_index_valid(mv.i))) {
+		p = heap[mv.i].page;
+	} else {
+		VM_SYNC();
+		p = heap_get_page(mv.i);
+	}
+	stk[sp++].i = array_numof(p, 1);
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_X_DUP: {
+	VM_CHECK_WIDTH(6);
+	int32_t count = VM_RD_I32(2);
+	if (unlikely(count < 0 || count > sp)) {
+		VM_SYNC();
+		VM_ERROR("Invalid X_DUP count: %d (stack_ptr=%d)", count, sp);
+	}
+	VM_ENSURE_STACK(count);
+	if (count > 0) {
+		memcpy(&stk[sp], &stk[sp - count], (size_t)count * sizeof(union vm_value));
+		sp += count;
+	}
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_X_MOV: {
+	VM_CHECK_WIDTH(10);
+	int32_t depth = VM_RD_I32(2);
+	int32_t count = VM_RD_I32(6);
+	if (unlikely(depth < 0 || count < 0 || count > depth || depth > sp)) {
+		VM_SYNC();
+		VM_ERROR("Invalid X_MOV %d %d (stack_ptr=%d)", depth, count, sp);
+	}
+	if (count > 0 && count < depth) {
+		union vm_value small_buf[16];
+		union vm_value *tmp = (count <= 16) ? small_buf : xmalloc((size_t)count * sizeof(union vm_value));
+		memcpy(tmp, &stk[sp - count], (size_t)count * sizeof(union vm_value));
+		memmove(&stk[sp - depth + count], &stk[sp - depth],
+			(size_t)(depth - count) * sizeof(union vm_value));
+		memcpy(&stk[sp - depth], tmp, (size_t)count * sizeof(union vm_value));
+		if (tmp != small_buf)
+			free(tmp);
+	}
+	ip += 10;
+	VM_DISPATCH();
+}
+OP_X_REF: {
+	VM_CHECK_WIDTH(6);
+	int32_t count = VM_RD_I32(2);
+	if (unlikely(count < 0 || count > 4)) {
+		VM_SYNC();
+		VM_ERROR("Invalid X_REF count: %d", count);
+	}
+	VM_ENSURE_STACK(count);
+	int32_t pidx = stk[--sp].i;
+	int32_t hidx = stk[--sp].i;
+	last_var_heap = hidx;
+	last_var_page = pidx;
+	if (likely(hidx >= 0 && (size_t)hidx < heap_size &&
+	           heap[hidx].ref > 0 && heap[hidx].type == VM_PAGE && heap[hidx].page &&
+	           pidx >= 0 && pidx + count <= heap[hidx].page->nr_vars)) {
+		last_dummy_type = NULL;
+		union vm_value *vals = &heap[hidx].page->values[pidx];
+		for (int i = 0; i < count; i++)
+			stk[sp++] = vals[i];
+	} else {
+		union vm_value dummy[4];
+		VM_SYNC();
+		if (invalid_var_warn_count++ < INVALID_VAR_WARN_LIMIT)
+			WARNING("Out of bounds X_REF(%d): %d/%d at 0x%zx in %s", count, hidx, pidx,
+				instr_ptr, call_stack_ptr > 0 ? ain->functions[call_stack[call_stack_ptr-1].fno].name : "?");
+		prepare_dummy_var(dummy, hidx, pidx);
+		for (int i = 0; i < count; i++)
+			stk[sp++] = dummy[i];
+	}
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_X_ASSIGN: {
+	VM_CHECK_WIDTH(6);
+	int32_t count = VM_RD_I32(2);
+	if (unlikely(count < 0 || sp < count + 2)) {
+		VM_SYNC();
+		VM_ERROR("Invalid X_ASSIGN count: %d (stack_ptr=%d)", count, sp);
+	}
+	int32_t pos = sp - count - 2;
+	int32_t hidx = stk[pos].i;
+	int32_t pidx = stk[pos + 1].i;
+	if (likely(hidx >= 0 && (size_t)hidx < heap_size &&
+	           heap[hidx].ref > 0 && heap[hidx].type == VM_PAGE && heap[hidx].page &&
+	           pidx >= 0 && pidx + count <= heap[hidx].page->nr_vars)) {
+		if (count > 0)
+			memcpy(&heap[hidx].page->values[pidx], &stk[pos + 2], (size_t)count * sizeof(union vm_value));
+	} else {
+		VM_SYNC();
+		if (invalid_var_warn_count++ < INVALID_VAR_WARN_LIMIT)
+			WARNING("Out of bounds X_ASSIGN(%d): %d/%d at 0x%zx in %s", count, hidx, pidx,
+				instr_ptr, call_stack_ptr > 0 ? ain->functions[call_stack[call_stack_ptr-1].fno].name : "?");
+	}
+	if (count > 0)
+		memmove(&stk[pos], &stk[pos + 2], (size_t)count * sizeof(union vm_value));
+	sp -= 2;
+	ip += 6;
+	VM_DISPATCH();
+}
+OP_X_A_SIZE: {
+	int32_t arr_slot = stk[--sp].i;
+	if (likely(page_index_valid(arr_slot) && heap[arr_slot].page && heap[arr_slot].page->type == ARRAY_PAGE)) {
+		stk[sp++].i = v12_array_length(heap[arr_slot].page);
+	} else {
+		stk[sp++].i = 0;
+	}
+	ip += 2;
+	VM_DISPATCH();
+}
+
+/* --- Fallback for cold/complex opcodes, breakpoints, and illegal opcodes --- */
+OP_SLOW: {
+	VM_SYNC();
+	stack_ensure(64);
+	size_t prev_ip = ip;
+	uint16_t raw_op = opcode & ~OPTYPE_MASK;
+	if (unlikely(raw_op < NR_OPCODES && ip + (size_t)instruction_width(raw_op) > code_size)) {
+		VM_ERROR("Truncated instruction 0x%04x at 0x%08lX", opcode, (unsigned long)ip);
+	}
+	opcode = execute_instruction(opcode);
+	instr_ptr += instructions[opcode].ip_inc;
+	uint8_t sp_kind = vm_safepoint_table[opcode];
+	if (unlikely(sp_kind != VM_SP_NONE)) {
+		if (sp_kind == VM_SP_ALWAYS || instr_ptr <= prev_ip) {
+			if (unlikely(atomic_load_explicit(&vm_interrupt_flags, memory_order_relaxed) != 0)) {
+				vm_service_interrupts();
 			}
 		}
+	}
+	VM_RELOAD();
+	VM_DISPATCH();
+}
+
+#undef VM_RD_I32
+#undef VM_MEMBER_SET
+#undef VM_MEMBER_GET
+#undef VM_POP_VAR
+#undef VM_ALWAYS_SAFEPOINT
+#undef VM_BACKEDGE
+#undef VM_DISPATCH
+#undef VM_CHECK_WIDTH
+#undef VM_ENSURE_STACK
+#undef VM_RELOAD
+#undef VM_SYNC
+#else
+	for (;;) {
+		uint16_t opcode;
 		if (instr_ptr == VM_RETURN) {
 			vm_execute_depth--;
 			return;
@@ -4077,6 +6150,7 @@ static void vm_execute(void)
 			VM_ERROR("Illegal instruction pointer: 0x%08lX", instr_ptr);
 		}
 		stack_ensure(64);
+		size_t prev_ip = instr_ptr;
 		opcode = get_opcode(instr_ptr);
 		uint16_t raw_op = opcode & ~OPTYPE_MASK;
 		if (unlikely(raw_op < NR_OPCODES && instr_ptr + (size_t)instruction_width(raw_op) > ain->code_size)) {
@@ -4084,7 +6158,16 @@ static void vm_execute(void)
 		}
 		opcode = execute_instruction(opcode);
 		instr_ptr += instructions[opcode].ip_inc;
+		uint8_t sp = vm_safepoint_table[opcode];
+		if (unlikely(sp != VM_SP_NONE)) {
+			if (sp == VM_SP_ALWAYS || instr_ptr <= prev_ip) {
+				if (unlikely(atomic_load_explicit(&vm_interrupt_flags, memory_order_relaxed) != 0)) {
+					vm_service_interrupts();
+				}
+			}
+		}
 	}
+#endif
 }
 
 static void call_global_destructors(void)
@@ -4107,6 +6190,9 @@ static void vm_free(void)
 {
 	vm_reset_armed = false;
 	atomic_store_explicit(&vm_pending_reset, false, memory_order_release);
+	vm_irq_clear(VM_IRQ_RESET);
+	quicksave_cancel_pending();
+	screenshot_cancel_pending();
 	if (game_dungeons_and_dolls) {
 		// Dungeons & Dolls saves the game state in destructors of global variables
 		call_global_destructors();
@@ -4125,6 +6211,7 @@ static void vm_free(void)
 		exit_unref(0);
 
 	savedata_reset();
+	vm_reset_switch_cache();
 	dg_callbegin_pending = false;
 	vm_delegate_reset_call_stack();
 	vm_reset_once = true;
@@ -4132,7 +6219,7 @@ static void vm_free(void)
 
 static jmp_buf reset_buf;
 
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 static bool session_active;
 void unlink_libraries(void);
 
@@ -4142,12 +6229,20 @@ void vm_end_session(void)
 		session_active = false;
 		savedata_flush_on_background();
 		vm_free();
+	} else {
+		quicksave_cancel_pending();
+		screenshot_cancel_pending();
+		exit_libraries();
+		savedata_reset();
 	}
 	unlink_libraries();
 	modifier_end_session();
 	v12_reset_caches();
+	vm_reset_switch_cache();
 	ain = NULL;
 	page_end_session();
+	savedata_end_session();
+	resume_end_session();
 	free(dg_call_stack);
 	dg_call_stack = NULL;
 	dg_call_stack_ptr = 0;
@@ -4160,7 +6255,9 @@ void vm_end_session(void)
 	vm_execute_depth = 0;
 	vm_reset_armed = false;
 	atomic_store_explicit(&vm_pending_reset, false, memory_order_release);
+	vm_irq_clear(VM_IRQ_RESET | VM_IRQ_QUICKSAVE | VM_IRQ_SCREENSHOT);
 	vm_reset_once = false;
+	vm_clock_reset(true);
 }
 #endif
 
@@ -4173,13 +6270,21 @@ _Noreturn void vm_reset(void)
 int vm_execute_ain(struct ain *program)
 {
 	ain = program;
+	vm_clock_reset(false);
 	v12_reset_caches();
+	vm_reset_switch_cache();
 	init_lambda_parents();
 	setjmp(reset_buf);
 	vm_reset_armed = false;
 	vm_execute_depth = 0;
 	atomic_store_explicit(&vm_pending_reset, false, memory_order_release);
+	vm_irq_clear(VM_IRQ_RESET);
 	modifier_on_ain_init();
+#if defined(ALICEHUB_OHOS) || defined(__ANDROID__) || defined(ALICEHUB_IOS)
+	if (modifier_api_is_quit_requested()) {
+		return 0;
+	}
+#endif
 
 	// initialize VM state
 	if (!stack) {
@@ -4195,7 +6300,15 @@ int vm_execute_ain(struct ain *program)
 
 	heap_init();
 	init_libraries();
-#ifdef ALICEHUB_IOS
+	/* Seed Math RNG before global struct constructors run on Sys43 (AIN v12+):
+	 * Rance 10's global FixedRandomDigit (g_randomDigit) populates its 32767-entry
+	 * treasure/card RNG table via Math.RandF() before main()/initLibrary() calls
+	 * Math.SetSeedByCurrentTime(). The original has seeded it at startup since
+	 * Oyako Rankan. With a fixed seed, Evenicle greets the player with the same
+	 * voice each time. Keep the legacy 4357 default for older games. */
+	if (ain->version >= 6)
+		math_seed_for_new_session();
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	session_active = true;
 #endif
 
@@ -4243,6 +6356,11 @@ int vm_execute_ain(struct ain *program)
 		case AIN_REF_DELEGATE:
 		case AIN_REF_ARRAY_TYPE:
 		case AIN_REF_ARRAY:
+		case AIN_REF_INT:
+		case AIN_REF_FLOAT:
+		case AIN_REF_BOOL:
+		case AIN_REF_LONG_INT:
+		case AIN_REF_FUNC_TYPE:
 			// Resolved in the second pass once target globals have valid heap slots.
 			break;
 		default: {
@@ -4289,6 +6407,20 @@ int vm_execute_ain(struct ain *program)
 				exit_unref(old_slot);
 			break;
 		}
+		case AIN_REF_INT:
+		case AIN_REF_FLOAT:
+		case AIN_REF_BOOL:
+		case AIN_REF_LONG_INT:
+		case AIN_REF_FUNC_TYPE:
+			// A reference to a scalar is a (page, variable) pair. The second
+			// half is in the void variable that follows.
+			if (v->int_value >= 0 && v->int_value < ain->nr_globals
+					&& v->global_index + 1 < ain->nr_globals) {
+				heap[0].page->values[v->global_index].i = 0;
+				heap[0].page->values[v->global_index + 1].i = v->int_value;
+				heap_ref(0);
+			}
+			break;
 		default:
 			break;
 		}
@@ -4309,7 +6441,8 @@ int vm_execute_ain(struct ain *program)
 	vm_reset_armed = true;
 	vm_call(ain->main, -1);
 	vm_reset_armed = false;
-	return stack_pop().i;
+	// A scenario jump abandons main() along with its return value.
+	return stack_ptr > 0 ? stack_pop().i : 0;
 }
 
 void vm_stack_trace(void)
@@ -4482,15 +6615,33 @@ static void vm_clock_advance_locked(uint64_t real_now)
 		uint64_t delta = real_now - vm_clock_last_real_ms;
 		vm_clock_virtual_100 += delta * (uint64_t)vm_game_speed_pct;
 		vm_clock_last_real_ms = real_now;
+	} else if (real_now < vm_clock_last_real_ms) {
+		/* SDL_GetTicks64() reset backwards (e.g. after SDL_Quit()/SDL_Init()
+		 * across sessions in a resident library): re-anchor so vm_time() never
+		 * stalls waiting for the new tick counter to catch up to the old one. */
+		vm_clock_last_real_ms = real_now;
 	}
+}
+
+void vm_clock_reset(bool reset_speed)
+{
+	pthread_mutex_lock(&vm_clock_mutex);
+	vm_clock_initialized = false;
+	vm_clock_last_real_ms = 0;
+	vm_clock_virtual_100 = 0;
+	if (reset_speed)
+		vm_game_speed_pct = VM_GAME_SPEED_DEFAULT_PCT;
+	pthread_mutex_unlock(&vm_clock_mutex);
 }
 
 int vm_set_game_speed_percent(int pct)
 {
 	int clamped = clamp_game_speed_pct(pct);
-	uint64_t real_now = SDL_GetTicks64();
 	pthread_mutex_lock(&vm_clock_mutex);
-	vm_clock_advance_locked(real_now);
+	if (vm_clock_initialized) {
+		uint64_t real_now = SDL_GetTicks64();
+		vm_clock_advance_locked(real_now);
+	}
 	vm_game_speed_pct = clamped;
 	pthread_mutex_unlock(&vm_clock_mutex);
 	return clamped;
@@ -4536,7 +6687,7 @@ int vm_scale_sleep_ms(int ms)
 
 void vm_sleep(int ms)
 {
-	if (ms <= 0 || vm_reset_requested())
+	if (ms <= 0 || vm_reset_requested() || input_is_force_quit_requested() || quicksave_has_pending_request() || screenshot_has_pending_request())
 		return;
 	gfx_android_delay((Uint32)vm_scale_sleep_ms(ms));
 }
@@ -4548,7 +6699,7 @@ _Noreturn void vm_exit(int code)
 	if (code == 0)
 		savedata_flush_on_background();
 	vm_free();
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	session_active = false;
 #endif
 #ifdef DEBUG_HEAP

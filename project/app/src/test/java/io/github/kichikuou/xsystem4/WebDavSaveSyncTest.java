@@ -3,9 +3,14 @@ package io.github.kichikuou.xsystem4;
 import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.Context;
+import android.content.Intent;
+import android.os.Looper;
+import android.text.method.PasswordTransformationMethod;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.EditText;
 
 import org.junit.After;
 import org.junit.Before;
@@ -14,8 +19,11 @@ import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.Shadows;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.ConscryptMode;
+import org.robolectric.fakes.RoboMenuItem;
 import org.robolectric.shadows.ShadowAlertDialog;
 import org.robolectric.shadows.ShadowLooper;
 
@@ -24,10 +32,12 @@ import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
@@ -38,8 +48,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -47,7 +59,11 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertThrows;
+import static org.robolectric.Shadows.shadowOf;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 33)
@@ -131,8 +147,29 @@ public class WebDavSaveSyncTest {
         assertTrue(loaded.shouldSyncGame("兰斯10"));
         assertFalse(loaded.shouldSyncGame("OtherGame"));
 
+        // loadConfigSummary returns metadata without decrypting password (safe on UI thread).
+        WebDavConfig summary = WebDavSaveSync.INSTANCE.loadConfigSummary(context);
+        assertTrue(summary.getEnabled());
+        assertFalse(summary.getAutoSync());
+        assertEquals("http://127.0.0.1:" + server.getPort() + "/dav", summary.getServerUrl());
+        assertEquals("alice", summary.getUsername());
+        assertEquals("", summary.getPassword());
+        assertEquals("/AliceHub/Saves", summary.getRemotePath());
+        assertFalse(summary.getSyncAllGames());
+        assertEquals(selected, summary.getSelectedGames());
+        assertTrue(summary.isConfigured());
+        assertTrue(summary.isActive());
+        assertFalse(summary.isAutoSyncActive());
+
+        // syncGame acquires the cross-process OS file lock (webdav_sync.lock in filesDir).
+        File saveDir = new File(context.getFilesDir(), "saves/WebDavLockTest");
+        saveDir.mkdirs();
+        WebDavSaveSync.INSTANCE.syncGame(context, saveDir, WebDavSaveSync.Mode.UPLOAD_ONLY, testConfig(false));
+        assertTrue(new File(context.getFilesDir(), "webdav_sync.lock").isFile());
+
         WebDavSaveSync.INSTANCE.clearConfig(context);
         assertFalse(WebDavSaveSync.INSTANCE.loadConfig(context).isConfigured());
+        assertFalse(WebDavSaveSync.INSTANCE.loadConfigSummary(context).isConfigured());
     }
 
     @Test
@@ -237,6 +274,187 @@ public class WebDavSaveSyncTest {
             if (f.getName().contains(".conflict-")) conflictCount2++;
         }
         assertEquals(1, conflictCount2);
+
+        // Playing on without resolving it must not store the same remote save again and again
+        writeBytes(slot1, "local-branch-v4".getBytes(StandardCharsets.UTF_8));
+        assertEquals(1, WebDavSaveSync.INSTANCE.syncGame(context, gameDir, WebDavSaveSync.Mode.TWO_WAY, cfg).getConflicts());
+        File[] copies = saveDataDir.listFiles((d, name) -> name.contains(".conflict-"));
+        assertEquals(1, copies.length);
+        assertArrayEquals(remoteV3, Files.readAllBytes(copies[0].toPath()));
+    }
+
+    @Test
+    public void http412EqualHashCachesFreshEtagForFastPathSkip() throws Exception {
+        WebDavConfig cfg = testConfig(true);
+        File gameDir = AppStorage.INSTANCE.saveDir(context, "Etag412");
+        File slot = new File(gameDir, "slot.asd");
+        writeBytes(slot, "v1".getBytes(StandardCharsets.UTF_8));
+
+        WebDavSaveSync.Summary s1 = WebDavSaveSync.INSTANCE.syncGame(
+                context, gameDir, WebDavSaveSync.Mode.TWO_WAY, cfg);
+        assertEquals(1, s1.getPushed());
+
+        byte[] sameV2 = "same-v2".getBytes(StandardCharsets.UTF_8);
+        writeBytes(slot, sameV2);
+        server.concurrentPayloadOn412 = sameV2;
+        server.force412OnNextPut.set(true);
+
+        WebDavSaveSync.Summary s2 = WebDavSaveSync.INSTANCE.syncGame(
+                context, gameDir, WebDavSaveSync.Mode.TWO_WAY, cfg);
+        assertEquals(0, s2.getPulled());
+        assertEquals(0, s2.getPushed());
+        assertEquals(0, s2.getConflicts());
+
+        // Subsequent sync must fast-path skip using fresh.etag cached after 412 (0 GETs, 0 PUTs).
+        int getsBefore = server.getCount.get();
+        int putsBefore = server.putCount.get();
+        WebDavSaveSync.Summary s3 = WebDavSaveSync.INSTANCE.syncGame(
+                context, gameDir, WebDavSaveSync.Mode.TWO_WAY, cfg);
+        assertEquals(0, s3.getPulled());
+        assertEquals(0, s3.getPushed());
+        assertEquals(0, s3.getConflicts());
+        assertEquals(getsBefore, server.getCount.get());
+        assertEquals(putsBefore, server.putCount.get());
+    }
+
+    @Test
+    public void downloadsDoNotOverwriteSavesWrittenDuringGet() throws Exception {
+        WebDavConfig cfg = testConfig(true);
+        for (boolean existing : new boolean[]{true, false}) {
+            String gameName = existing ? "UpdatedSlot" : "NewSlot";
+            File game = AppStorage.INSTANCE.saveDir(context, gameName);
+            assertTrue(game.mkdirs() || game.isDirectory());
+            File slot = new File(game, "slot.asd");
+            String path = "/dav/AliceHub/Saves/" + gameName + "/slot.asd";
+            if (existing) {
+                Files.write(slot.toPath(), new byte[]{1, 2, 3});
+                WebDavSaveSync.INSTANCE.syncGame(context, game, WebDavSaveSync.Mode.TWO_WAY, cfg);
+            }
+            byte[] newer = {4, 5, 6};
+            server.putFile(path, new byte[]{7, 8, 9});
+            server.writeDuringGet = slot;
+            assertThrows(IOException.class, () -> WebDavSaveSync.INSTANCE.syncGame(
+                    context, game, WebDavSaveSync.Mode.TWO_WAY, cfg));
+            assertArrayEquals(newer, Files.readAllBytes(slot.toPath()));
+            WebDavSaveSync.Summary retry = WebDavSaveSync.INSTANCE.syncGame(
+                    context, game, WebDavSaveSync.Mode.TWO_WAY, cfg);
+            assertEquals(1, retry.getConflicts());
+            assertArrayEquals(newer, Files.readAllBytes(slot.toPath()));
+        }
+    }
+
+    @Test
+    public void partialAndStaleDownloadsCannotReplaceSavesOrAdvanceSyncState() throws Exception {
+        WebDavConfig cfg = testConfig(true);
+        File game = AppStorage.INSTANCE.saveDir(context, "Complete");
+        File slot = new File(game, "slot.asd");
+        byte[] original = {1, 2, 3};
+        byte[] remote = {4, 5, 6, 7};
+        writeBytes(slot, original);
+        WebDavSaveSync.INSTANCE.syncGame(context, game, WebDavSaveSync.Mode.TWO_WAY, cfg);
+        server.putFile("/dav/AliceHub/Saves/Complete/slot.asd", remote);
+
+        org.junit.function.ThrowingRunnable sync = () ->
+                WebDavSaveSync.INSTANCE.syncGame(context, game, WebDavSaveSync.Mode.TWO_WAY, cfg);
+        server.getStatus = 206;
+        assertThrows(WebDavHttpException.class, sync);
+        server.getStatus = 204;
+        assertThrows(WebDavHttpException.class, sync);
+        server.getStatus = 200;
+        server.getRange = "bytes 0-3/8";
+        assertThrows(IOException.class, sync);
+        server.getRange = null;
+        server.getBody = new byte[]{4, 5};
+        assertThrows(IOException.class, sync);
+        server.getBody = null;
+        server.getEtag = "\"another-version\"";
+        assertThrows(IOException.class, sync);
+        server.getEtag = null;
+
+        assertArrayEquals(original, Files.readAllBytes(slot.toPath()));
+        assertEquals(1, WebDavSaveSync.INSTANCE.syncGame(
+                context, game, WebDavSaveSync.Mode.TWO_WAY, cfg).getPulled());
+        assertArrayEquals(remote, Files.readAllBytes(slot.toPath()));
+    }
+
+    @Test
+    public void remoteOnlyDownloadChecksKnownSizeAndRecoversOldShortRecords() throws Exception {
+        WebDavConfig cfg = testConfig(true);
+        File game = AppStorage.INSTANCE.saveDir(context, "RemoteOnly");
+        File slot = new File(game, "slot.asd");
+        String remote = "/dav/AliceHub/Saves/RemoteOnly/slot.asd";
+        byte[] complete = {1, 2, 3};
+        server.putFile(remote, complete);
+        server.getBody = new byte[]{1};
+        assertThrows(IOException.class, () -> WebDavSaveSync.INSTANCE.syncGame(
+                context, game, WebDavSaveSync.Mode.TWO_WAY, cfg));
+        assertFalse(slot.exists());
+
+        // A server omitting the size leaves only the GET body to go on.
+        server.omitSize = true;
+        WebDavSaveSync.INSTANCE.syncGame(context, game, WebDavSaveSync.Mode.TWO_WAY, cfg);
+        assertArrayEquals(new byte[]{1}, Files.readAllBytes(slot.toPath()));
+        // The size is now known. The unchanged ETag must not hide the short local copy.
+        server.omitSize = false;
+        server.getBody = null;
+        server.putFile("/dav/AliceHub/Saves/RemoteOnly/empty.asd", new byte[0]);
+        assertEquals(2, WebDavSaveSync.INSTANCE.syncGame(
+                context, game, WebDavSaveSync.Mode.TWO_WAY, cfg).getPulled());
+        assertArrayEquals(complete, Files.readAllBytes(slot.toPath()));
+        assertArrayEquals(new byte[0], Files.readAllBytes(new File(game, "empty.asd").toPath()));
+    }
+
+    @Test
+    public void failedSyncStateWriteDoesNotReportSuccess() throws Exception {
+        WebDavConfig cfg = testConfig(true);
+        WebDavSaveSync.INSTANCE.saveConfig(context, cfg);
+        File game = AppStorage.INSTANCE.saveDir(context, "State");
+        writeBytes(new File(game, "slot.asd"), new byte[]{1, 2, 3});
+        File blocker = new File(context.getFilesDir(), "webdav_sync_state");
+        assertTrue(blocker.createNewFile());
+        assertThrows(IOException.class, () -> WebDavSaveSync.INSTANCE.syncGame(
+                context, game, WebDavSaveSync.Mode.TWO_WAY, cfg));
+        assertEquals(0L, WebDavSaveSync.INSTANCE.loadConfig(context).getLastSyncTimeMs());
+        assertTrue(blocker.delete());
+        WebDavSaveSync.INSTANCE.syncGame(context, game, WebDavSaveSync.Mode.TWO_WAY, cfg);
+        assertTrue(WebDavSaveSync.INSTANCE.loadConfig(context).getLastSyncTimeMs() > 0L);
+    }
+
+    @Test
+    public void laterFailureDoesNotDuplicateAnEarlierConflictOnRetry() throws Exception {
+        WebDavConfig cfg = testConfig(true);
+        File game = AppStorage.INSTANCE.saveDir(context, "Partial");
+        writeBytes(new File(game, "a.asd"), new byte[]{1});
+        server.putFile("/dav/AliceHub/Saves/Partial/a.asd", new byte[]{2});
+        server.putFile("/dav/AliceHub/Saves/Partial/b.asd", new byte[]{3});
+        assertTrue(new File(game, "b.asd").mkdir());
+        for (int i = 0; i < 2; i++) {
+            assertThrows(IOException.class, () -> WebDavSaveSync.INSTANCE.syncGame(
+                    context, game, WebDavSaveSync.Mode.TWO_WAY, cfg));
+        }
+        File[] copies = game.listFiles(f -> f.getName().contains(".conflict-"));
+        assertEquals(1, copies.length);
+        assertArrayEquals(new byte[]{2}, Files.readAllBytes(copies[0].toPath()));
+    }
+
+    @Test
+    public void failedRemoteInstallPreservesExistingDirectoryAndCanRetry() throws Exception {
+        WebDavConfig cfg = testConfig(true);
+        byte[] remote = "from-remote".getBytes(StandardCharsets.UTF_8);
+        server.putFile("/dav/AliceHub/Saves/Collision/slot.asd", remote);
+        File game = AppStorage.INSTANCE.saveDir(context, "Collision");
+        File directory = new File(game, "slot.asd");
+        assertTrue(directory.mkdirs());
+
+        assertThrows(IOException.class, () -> WebDavSaveSync.INSTANCE.syncGame(
+                context, game, WebDavSaveSync.Mode.TWO_WAY, cfg));
+        assertTrue(directory.isDirectory());
+        assertEquals(1, game.listFiles().length);
+        assertTrue(directory.delete());
+        WebDavSaveSync.Summary retry = WebDavSaveSync.INSTANCE.syncGame(
+                context, game, WebDavSaveSync.Mode.TWO_WAY, cfg);
+        assertEquals(1, retry.getPulled());
+        assertArrayEquals(remote, Files.readAllBytes(directory.toPath()));
     }
 
     @Test
@@ -345,28 +563,548 @@ public class WebDavSaveSyncTest {
         assertFalse(writeRan.get());
     }
 
+    private ActivityController<SaveSyncProtocolActivity> openProtocol(
+            SaveSyncSettingsActivity list, SyncProtocol protocol) {
+        ViewGroup picker = list.findViewById(R.id.sync_protocol_picker);
+        // Protocol rows alternate with dividers.
+        picker.getChildAt(2 * SyncProtocol.UI_ORDER.indexOf(protocol)).performClick();
+        Intent launch = shadowOf(list).getNextStartedActivity();
+        assertNotNull(launch);
+        assertEquals(SaveSyncProtocolActivity.class.getName(), launch.getComponent().getClassName());
+        assertEquals(0, launch.getFlags() & Intent.FLAG_ACTIVITY_NO_ANIMATION);
+        assertSame(picker, list.findViewById(R.id.sync_protocol_picker));
+        assertNull(list.findViewById(R.id.btn_webdav_save));
+
+        ActivityController<SaveSyncProtocolActivity> detail =
+                Robolectric.buildActivity(SaveSyncProtocolActivity.class, launch).create().start().resume();
+        assertEquals(protocol.getDisplayName() + " · " + list.getString(R.string.settings_webdav_sync),
+                detail.get().getTitle());
+        assertNull(detail.get().findViewById(R.id.sync_protocol_picker));
+        assertNotNull(detail.get().findViewById(R.id.btn_webdav_save));
+        return detail;
+    }
+
     @Test
     public void webDavSettingsDialogButtonsCenteredAndGameRowPresent() {
-        SettingsActivity activity = Robolectric.buildActivity(SettingsActivity.class).create().start().resume().get();
-        View row = activity.findViewById(R.id.row_settings_webdav);
+        SettingsActivity settings = Robolectric.buildActivity(SettingsActivity.class).create().start().resume().get();
+        View row = settings.findViewById(R.id.row_settings_webdav);
         assertNotNull(row);
         row.performClick();
         ShadowLooper.idleMainLooper();
 
-        AlertDialog dlg = ShadowAlertDialog.getLatestAlertDialog();
-        assertNotNull("Expected WebDAV dialog to be shown", dlg);
-        Button btnTest = dlg.findViewById(R.id.btn_webdav_test);
-        Button btnSync = dlg.findViewById(R.id.btn_webdav_sync_now);
-        View gamesRow = dlg.findViewById(R.id.row_webdav_games);
+        Intent started = Shadows.shadowOf(settings).getNextStartedActivity();
+        assertNotNull("Expected SaveSyncSettingsActivity to be launched", started);
+        assertEquals(SaveSyncSettingsActivity.class.getName(), started.getComponent().getClassName());
+
+        SaveSyncSettingsActivity list = Robolectric.buildActivity(SaveSyncSettingsActivity.class, started)
+                .create().start().resume().get();
+        ViewGroup picker = list.findViewById(R.id.sync_protocol_picker);
+        assertNotNull("Expected Level 1 5-protocol picker", picker);
+        assertNull("Expected Level 2 buttons hidden on Level 1", list.findViewById(R.id.btn_webdav_test));
+        SaveSyncProtocolActivity syncActivity = openProtocol(list, SyncProtocol.WEBDAV).get();
+
+        Button btnTest = syncActivity.findViewById(R.id.btn_webdav_test);
+        Button btnSync = syncActivity.findViewById(R.id.btn_webdav_sync_now);
+        Button btnSave = syncActivity.findViewById(R.id.btn_webdav_save);
+        View gamesRow = syncActivity.findViewById(R.id.row_webdav_games);
         assertNotNull(btnTest);
         assertNotNull(btnSync);
+        assertNotNull(btnSave);
         assertNotNull(gamesRow);
         assertEquals(Gravity.CENTER, btnTest.getGravity());
         assertEquals(Gravity.CENTER, btnSync.getGravity());
         assertTrue("Expected horizontal padding on Test button", btnTest.getPaddingLeft() > 0 && btnTest.getPaddingRight() > 0);
         assertTrue("Expected horizontal padding on Sync button", btnSync.getPaddingLeft() > 0 && btnSync.getPaddingRight() > 0);
         assertTrue("Expected vertical padding on Test button", btnTest.getPaddingTop() > 0 && btnTest.getPaddingBottom() > 0);
-        dlg.dismiss();
+
+        // Back from Level 2 returns to Level 1 protocol picker
+        syncActivity.onBackPressed();
+        ShadowLooper.idleMainLooper();
+        assertTrue(syncActivity.isFinishing());
+        assertFalse(list.isFinishing());
+        assertSame(picker, list.findViewById(R.id.sync_protocol_picker));
+    }
+
+    @Test
+    public void protocolNavigationRejectsDoubleTapAndRestoresDetailAfterRecreation() {
+        ActivityController<SaveSyncSettingsActivity> list =
+                Robolectric.buildActivity(SaveSyncSettingsActivity.class).create().start().resume();
+        ViewGroup picker = list.get().findViewById(R.id.sync_protocol_picker);
+        for (SyncProtocol protocol : SyncProtocol.UI_ORDER) {
+            ActivityController<SaveSyncProtocolActivity> detail = openProtocol(list.get(), protocol);
+            picker.getChildAt(0).performClick();
+            assertNull("A second tap must not stack another detail", shadowOf(list.get()).getNextStartedActivity());
+            list.pause();
+            if (protocol == SyncProtocol.FTP) {
+                CharSequence title = detail.get().getTitle();
+                detail.recreate();
+                assertEquals(title, detail.get().getTitle());
+                assertNotNull(detail.get().findViewById(R.id.btn_webdav_save));
+            }
+            assertTrue(detail.get().onOptionsItemSelected(new RoboMenuItem(android.R.id.home)));
+            assertTrue(detail.get().isFinishing());
+            detail.pause().stop().destroy();
+            list.resume();
+            assertSame(picker, list.get().findViewById(R.id.sync_protocol_picker));
+        }
+        list.pause().stop().destroy();
+    }
+
+    @Test
+    public void savingAndClearingRefreshStatusWithoutReplacingPicker() {
+        ActivityController<SaveSyncSettingsActivity> list =
+                Robolectric.buildActivity(SaveSyncSettingsActivity.class).create().start().resume();
+        ViewGroup picker = list.get().findViewById(R.id.sync_protocol_picker);
+        WebDavSaveSync.INSTANCE.saveConfig(context, testConfig(true));
+        ActivityController<SaveSyncProtocolActivity> detail = openProtocol(list.get(), SyncProtocol.WEBDAV);
+        list.pause();
+        detail.get().findViewById(R.id.btn_webdav_save).performClick();
+        assertTrue(detail.get().isFinishing());
+        detail.pause().stop().destroy();
+        list.resume();
+
+        ArrayList<View> badges = new ArrayList<>();
+        picker.findViewsWithText(badges, list.get().getString(R.string.webdav_status_auto), View.FIND_VIEWS_WITH_TEXT);
+        assertEquals(1, badges.size());
+        assertEquals(View.VISIBLE, badges.get(0).getVisibility());
+        detail = openProtocol(list.get(), SyncProtocol.WEBDAV);
+        list.pause();
+        detail.get().findViewById(R.id.btn_webdav_clear).performClick();
+        assertTrue(detail.get().isFinishing());
+        detail.pause().stop().destroy();
+        list.resume();
+        assertSame(picker, list.get().findViewById(R.id.sync_protocol_picker));
+        assertEquals(View.GONE, badges.get(0).getVisibility());
+        assertFalse(WebDavSaveSync.INSTANCE.loadConfigSummary(context).isConfigured());
+        list.pause().stop().destroy();
+    }
+
+    @Test
+    public void webDavPasswordStartsMaskedAndCanBeShownAndHidden() {
+        SaveSyncSettingsActivity list = Robolectric.buildActivity(SaveSyncSettingsActivity.class)
+                .create().start().resume().get();
+        SaveSyncProtocolActivity syncActivity = openProtocol(list, SyncProtocol.WEBDAV).get();
+
+        ArrayList<View> buttons = new ArrayList<>();
+        syncActivity.getWindow().getDecorView().findViewsWithText(
+                buttons, syncActivity.getString(R.string.webdav_show_password), View.FIND_VIEWS_WITH_TEXT);
+        assertEquals(1, buttons.size());
+        View toggle = buttons.get(0);
+        EditText password = (EditText) ((ViewGroup) toggle.getParent()).getChildAt(0);
+        password.setText("fixture-password");
+        assertTrue(password.getTransformationMethod() instanceof PasswordTransformationMethod);
+        toggle.performClick();
+        assertFalse(password.getTransformationMethod() instanceof PasswordTransformationMethod);
+        toggle.performClick();
+        assertTrue(password.getTransformationMethod() instanceof PasswordTransformationMethod);
+    }
+
+    @Test
+    public void multiProtocolConfigPersistenceAndProtocolPickerUi() {
+        WebDavConfig smbCfg = new WebDavConfig(
+                true, true, "smb://192.168.1.50/Saves/", "alice", "s3cr3t",
+                "/AliceHub/Saves", 0L, true, Collections.emptySet(),
+                SyncProtocol.SMB, "WORKGROUP", "", false
+        );
+        WebDavSaveSync.INSTANCE.saveConfig(context, smbCfg);
+        WebDavConfig loadedSmb = WebDavSaveSync.INSTANCE.loadConfig(context);
+        assertEquals(SyncProtocol.SMB, loadedSmb.getProtocol());
+        assertEquals("smb://192.168.1.50/Saves", loadedSmb.getServerUrl());
+        assertEquals("WORKGROUP", loadedSmb.getSmbDomain());
+
+        String fakeKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nTEST\n-----END OPENSSH PRIVATE KEY-----";
+        WebDavConfig sftpCfg = new WebDavConfig(
+                true, false, "sftp://192.168.1.50:22/home/alice", "alice", "passphrase",
+                "/AliceHub/Saves", 0L, true, Collections.emptySet(),
+                SyncProtocol.SFTP, "", fakeKey, false
+        );
+        WebDavSaveSync.INSTANCE.saveConfig(context, sftpCfg);
+        WebDavConfig loadedSftp = WebDavSaveSync.INSTANCE.loadConfig(context);
+        assertEquals(SyncProtocol.SFTP, loadedSftp.getProtocol());
+        assertEquals(fakeKey, loadedSftp.getSshPrivateKey());
+        // loadConfigSummary must not decrypt SSH private key on the UI thread.
+        WebDavConfig summary = WebDavSaveSync.INSTANCE.loadConfigSummary(context);
+        assertEquals(SyncProtocol.SFTP, summary.getProtocol());
+        assertEquals("", summary.getSshPrivateKey());
+
+        WebDavConfig ftpCfg = new WebDavConfig(
+                true, true, "ftpes://nas.local:21", "alice", "pw",
+                "/AliceHub/Saves", 0L, true, Collections.emptySet(),
+                SyncProtocol.FTP, "", "", true
+        );
+        WebDavSaveSync.INSTANCE.saveConfig(context, ftpCfg);
+        WebDavConfig loadedFtp = WebDavSaveSync.INSTANCE.loadConfig(context);
+        assertEquals(SyncProtocol.FTP, loadedFtp.getProtocol());
+        assertTrue(loadedFtp.getTlsInsecure());
+
+        // Two-level SaveSyncSettingsActivity renders 5-protocol picker on Level 1 (no SMB hint text)
+        SaveSyncSettingsActivity syncActivity = Robolectric.buildActivity(SaveSyncSettingsActivity.class)
+                .create().start().resume().get();
+        View picker = syncActivity.findViewById(R.id.sync_protocol_picker);
+        assertNotNull("Expected 5-protocol picker container", picker);
+        assertTrue(picker instanceof ViewGroup);
+        assertEquals(9, ((ViewGroup) picker).getChildCount()); // 5 rows + 4 dividers
+        ArrayList<View> hintMatches = new ArrayList<>();
+        syncActivity.getWindow().getDecorView().findViewsWithText(hintMatches, "Not sure?", View.FIND_VIEWS_WITH_TEXT);
+        assertTrue("SMB recommendation hint text should be removed", hintMatches.isEmpty());
+        openProtocol(syncActivity, SyncProtocol.SMB);
+    }
+
+    @Test
+    public void listAndResolveConflictsKeepLocalAndKeepCloud() throws Exception {
+        WebDavConfig cfg = testConfig(true);
+        File gameDir = AppStorage.INSTANCE.saveDir(context, "ConflictGame");
+        File saveDataDir = new File(gameDir, "SaveData");
+        assertTrue(saveDataDir.mkdirs());
+        File rootFile = new File(gameDir, "GlobalSave.asd");
+        File nestedFile = new File(saveDataDir, "LocalSave1.asd");
+        writeBytes(rootFile, "global-v1".getBytes(StandardCharsets.UTF_8));
+        writeBytes(nestedFile, "slot-v1".getBytes(StandardCharsets.UTF_8));
+
+        // Initial push establishes clean baseline
+        assertEquals(2, WebDavSaveSync.INSTANCE.syncGame(context, gameDir, WebDavSaveSync.Mode.TWO_WAY, cfg).getPushed());
+        assertTrue(WebDavSaveSync.INSTANCE.listConflicts(context, gameDir, cfg).isEmpty());
+
+        // Diverge both files locally and remotely
+        byte[] globalLocal = "global-local-v2".getBytes(StandardCharsets.UTF_8);
+        byte[] globalCloud = "global-cloud-v2".getBytes(StandardCharsets.UTF_8);
+        byte[] slotLocal = "slot-local-v2".getBytes(StandardCharsets.UTF_8);
+        byte[] slotCloud = "slot-cloud-v2".getBytes(StandardCharsets.UTF_8);
+        writeBytes(rootFile, globalLocal);
+        writeBytes(nestedFile, slotLocal);
+        server.putFile("/dav/AliceHub/Saves/ConflictGame/GlobalSave.asd", globalCloud);
+        server.putFile("/dav/AliceHub/Saves/ConflictGame/SaveData/LocalSave1.asd", slotCloud);
+
+        WebDavSaveSync.Summary conflictSummary = WebDavSaveSync.INSTANCE.syncGame(
+                context, gameDir, WebDavSaveSync.Mode.TWO_WAY, cfg);
+        assertEquals(2, conflictSummary.getConflicts());
+
+        List<WebDavSaveSync.ConflictEntry> conflicts = WebDavSaveSync.INSTANCE.listConflicts(context, gameDir, cfg);
+        assertEquals(2, conflicts.size());
+        assertEquals("GlobalSave.asd", conflicts.get(0).getRelativePath());
+        assertNotNull(conflicts.get(0).getConflictFile());
+        assertTrue(conflicts.get(0).getConflictFile().isFile());
+        assertEquals("SaveData/LocalSave1.asd", conflicts.get(1).getRelativePath());
+        assertNotNull(conflicts.get(1).getConflictFile());
+        assertTrue(conflicts.get(1).getConflictFile().isFile());
+
+        // 1. Keep Local for GlobalSave.asd -> overwrites cloud, deletes sidecar, clears record
+        File globalSidecar = conflicts.get(0).getConflictFile();
+        WebDavSaveSync.INSTANCE.resolveConflictKeepLocal(context, gameDir, "GlobalSave.asd", cfg);
+        assertArrayEquals(globalLocal, server.getFile("/dav/AliceHub/Saves/ConflictGame/GlobalSave.asd"));
+        assertArrayEquals(globalLocal, Files.readAllBytes(rootFile.toPath()));
+        assertFalse("Sidecar must be deleted after Keep Local", globalSidecar.exists());
+        List<WebDavSaveSync.ConflictEntry> remaining = WebDavSaveSync.INSTANCE.listConflicts(context, gameDir, cfg);
+        assertEquals(1, remaining.size());
+        assertEquals("SaveData/LocalSave1.asd", remaining.get(0).getRelativePath());
+
+        // 2. Keep Cloud for SaveData/LocalSave1.asd -> backs up local first, replaces local with cloud, deletes sidecar
+        File slotSidecar = remaining.get(0).getConflictFile();
+        WebDavSaveSync.INSTANCE.resolveConflictKeepCloud(context, gameDir, "SaveData/LocalSave1.asd", cfg);
+        assertArrayEquals(slotCloud, Files.readAllBytes(nestedFile.toPath()));
+        assertFalse("Sidecar must be deleted after Keep Cloud", slotSidecar.exists());
+        assertTrue(WebDavSaveSync.INSTANCE.listConflicts(context, gameDir, cfg).isEmpty());
+
+        // Verify backup ZIP captured the overwritten local save
+        File[] backups = AppStorage.INSTANCE.backupDir(context, "ConflictGame")
+                .listFiles((dir, name) -> name.startsWith("SaveData_") && name.endsWith(".zip"));
+        assertNotNull(backups);
+        assertTrue("Expected auto-backup ZIP before Keep Cloud overwrite", backups.length >= 1);
+        try (ZipFile zf = new ZipFile(backups[0])) {
+            ZipEntry backedSlot = zf.getEntry("SaveData/SaveData/LocalSave1.asd");
+            assertNotNull(backedSlot);
+            byte[] backedBytes;
+            try (java.io.InputStream in = zf.getInputStream(backedSlot)) {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                byte[] buf = new byte[1024];
+                int n;
+                while ((n = in.read(buf)) >= 0) baos.write(buf, 0, n);
+                backedBytes = baos.toByteArray();
+            }
+            assertArrayEquals(slotLocal, backedBytes);
+        }
+
+        // 3. Subsequent two-way sync fast-path skips cleanly (0 GETs, 0 PUTs, 0 conflicts)
+        int getsBefore = server.getCount.get();
+        int putsBefore = server.putCount.get();
+        WebDavSaveSync.Summary after = WebDavSaveSync.INSTANCE.syncGame(
+                context, gameDir, WebDavSaveSync.Mode.TWO_WAY, cfg);
+        assertEquals(0, after.getPulled());
+        assertEquals(0, after.getPushed());
+        assertEquals(0, after.getConflicts());
+        assertEquals(getsBefore, server.getCount.get());
+        assertEquals(putsBefore, server.putCount.get());
+    }
+
+    @Test
+    public void saveManagerActivityDisplaysAndResolvesWebDavConflicts() throws Exception {
+        WebDavConfig cfg = testConfig(true);
+        WebDavSaveSync.INSTANCE.saveConfig(context, cfg);
+
+        File gameDir = AppStorage.INSTANCE.saveDir(context, "Rance10");
+        assertTrue(gameDir.mkdirs() || gameDir.isDirectory());
+        File slot1 = new File(gameDir, "GlobalSave.asd");
+        File slot2 = new File(gameDir, "Collection.asd");
+        writeBytes(slot1, "v1".getBytes(StandardCharsets.UTF_8));
+        writeBytes(slot2, "col-v1".getBytes(StandardCharsets.UTF_8));
+        assertEquals(2, WebDavSaveSync.INSTANCE.syncGame(context, gameDir, WebDavSaveSync.Mode.TWO_WAY, cfg).getPushed());
+
+        byte[] localV2 = "ui-local-v2".getBytes(StandardCharsets.UTF_8);
+        byte[] cloudV2 = "ui-cloud-v2".getBytes(StandardCharsets.UTF_8);
+        byte[] colLocalV2 = "col-local-v2".getBytes(StandardCharsets.UTF_8);
+        byte[] colCloudV2 = "col-cloud-v2".getBytes(StandardCharsets.UTF_8);
+        writeBytes(slot1, localV2);
+        writeBytes(slot2, colLocalV2);
+        server.putFile("/dav/AliceHub/Saves/Rance10/GlobalSave.asd", cloudV2);
+        server.putFile("/dav/AliceHub/Saves/Rance10/Collection.asd", colCloudV2);
+        assertEquals(2, WebDavSaveSync.INSTANCE.syncGame(context, gameDir, WebDavSaveSync.Mode.TWO_WAY, cfg).getConflicts());
+        assertEquals(2, WebDavSaveSync.INSTANCE.listConflicts(context, gameDir).size());
+
+        Intent intent = new Intent(context, SaveManagerActivity.class)
+                .putExtra(SaveManagerActivity.EXTRA_GAME_ID, GameCatalog.ID_RANCE10)
+                .putExtra(SaveManagerActivity.EXTRA_DIR_NAME, "Rance10");
+        ActivityController<SaveManagerActivity> controller =
+                Robolectric.buildActivity(SaveManagerActivity.class, intent).create().start().resume();
+        try {
+            SaveManagerActivity activity = controller.get();
+            View conflictBanner = activity.findViewById(R.id.btn_webdav_conflicts);
+            awaitCondition(() -> conflictBanner.getVisibility() == View.VISIBLE && conflictBanner.isEnabled());
+
+            // 1. With 2 conflicts, clicking banner opens list picker; select Collection.asd (index 0) -> Keep Cloud
+            conflictBanner.performClick();
+            shadowOf(Looper.getMainLooper()).idle();
+            AlertDialog listDlg = ShadowAlertDialog.getLatestAlertDialog();
+            assertNotNull("Expected conflict list dialog", listDlg);
+            shadowOf(listDlg).clickOnItem(0);
+            shadowOf(Looper.getMainLooper()).idle();
+
+            AlertDialog resolveDlg1 = ShadowAlertDialog.getLatestAlertDialog();
+            assertNotNull("Expected conflict resolution dialog for Collection.asd", resolveDlg1);
+            Button keepCloudBtn = resolveDlg1.findViewById(R.id.btn_webdav_conflict_keep_cloud);
+            assertNotNull(keepCloudBtn);
+            keepCloudBtn.performClick();
+            awaitCondition(() -> WebDavSaveSync.INSTANCE.listConflicts(context, gameDir).size() == 1
+                    && conflictBanner.isEnabled());
+            assertArrayEquals(colCloudV2, Files.readAllBytes(slot2.toPath()));
+
+            // Dismiss result message dialog if shown
+            AlertDialog resultDlg1 = ShadowAlertDialog.getLatestAlertDialog();
+            if (resultDlg1 != null && resultDlg1.isShowing()) resultDlg1.dismiss();
+
+            // 2. With 1 conflict left (GlobalSave.asd), clicking banner opens resolution dialog directly -> Keep Local
+            conflictBanner.performClick();
+            shadowOf(Looper.getMainLooper()).idle();
+            AlertDialog resolveDlg2 = ShadowAlertDialog.getLatestAlertDialog();
+            assertNotNull("Expected conflict resolution dialog for GlobalSave.asd", resolveDlg2);
+            Button keepLocalBtn = resolveDlg2.findViewById(R.id.btn_webdav_conflict_keep_local);
+            assertNotNull(keepLocalBtn);
+            keepLocalBtn.performClick();
+
+            awaitCondition(() -> WebDavSaveSync.INSTANCE.listConflicts(context, gameDir).isEmpty()
+                    && conflictBanner.getVisibility() == View.GONE);
+            assertArrayEquals(localV2, server.getFile("/dav/AliceHub/Saves/Rance10/GlobalSave.asd"));
+            File[] sidecars = gameDir.listFiles(f -> f.getName().contains(".conflict-"));
+            assertTrue(sidecars == null || sidecars.length == 0);
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    public void chunkedBodyRejectsIntOverflowChunkSize() throws Exception {
+        try (ServerSocket rawServer = new ServerSocket(0)) {
+            Thread responder = new Thread(() -> {
+                try (Socket sock = rawServer.accept()) {
+                    BufferedInputStream in = new BufferedInputStream(sock.getInputStream());
+                    while (true) {
+                        String line = MiniWebDavServer.readLine(in);
+                        if (line == null || line.isEmpty()) break;
+                    }
+                    BufferedOutputStream out = new BufferedOutputStream(sock.getOutputStream());
+                    String resp = "HTTP/1.1 200 OK\r\n"
+                            + "Transfer-Encoding: chunked\r\n"
+                            + "Connection: close\r\n"
+                            + "\r\n"
+                            + "1\r\na\r\n"
+                            + "7fffffff\r\n";
+                    out.write(resp.getBytes(StandardCharsets.ISO_8859_1));
+                    out.flush();
+                } catch (Throwable ignored) {
+                }
+            });
+            responder.setDaemon(true);
+            responder.start();
+
+            WebDavClient client = new WebDavClient(
+                    "http://127.0.0.1:" + rawServer.getLocalPort(),
+                    "alice", "s3cr3t", 5_000, 5_000);
+            IOException err = assertThrows(IOException.class, () -> client.download("overflow.bin"));
+            assertTrue("Expected size-limit error instead of int overflow, got: " + err.getMessage(),
+                    err.getMessage() != null && err.getMessage().contains("Chunked response exceeds size limit"));
+            responder.join(2_000);
+        }
+    }
+
+    @Test
+    public void digestAuthReauthenticatesAcrossSameOriginRedirectsAndMaxRedirectHops() throws Exception {
+        final String realm = "AliceDigest";
+        final String user = "alice";
+        final String pass = "s3cr3t";
+        final Map<String, String> redirects = new LinkedHashMap<>();
+        redirects.put("/r0/file.bin", "/r1/file.bin");
+        redirects.put("/r1/file.bin", "/r2/file.bin");
+        redirects.put("/r2/file.bin", "/final/file.bin?v=1");
+        final Map<String, Integer> redirectCodes = new LinkedHashMap<>();
+        redirectCodes.put("/r0/file.bin", 307);
+        redirectCodes.put("/r1/file.bin", 302);
+        redirectCodes.put("/r2/file.bin", 301);
+        final byte[] expectedPayload = "digest-after-3-redirects".getBytes(StandardCharsets.UTF_8);
+        final List<String> seenInitialAuth = Collections.synchronizedList(new ArrayList<>());
+        final List<String> authenticatedTargets = Collections.synchronizedList(new ArrayList<>());
+        final AtomicBoolean stop = new AtomicBoolean(false);
+
+        try (ServerSocket rawServer = new ServerSocket(0)) {
+            Thread responder = new Thread(() -> {
+                while (!stop.get()) {
+                    try (Socket sock = rawServer.accept()) {
+                        BufferedInputStream in = new BufferedInputStream(sock.getInputStream());
+                        String reqLine = MiniWebDavServer.readLine(in);
+                        if (reqLine == null) continue;
+                        String[] parts = reqLine.split(" ");
+                        String method = parts[0];
+                        String target = parts[1];
+                        Map<String, String> reqHeaders = new LinkedHashMap<>();
+                        while (true) {
+                            String line = MiniWebDavServer.readLine(in);
+                            if (line == null || line.isEmpty()) break;
+                            int colon = line.indexOf(':');
+                            if (colon > 0) {
+                                reqHeaders.put(line.substring(0, colon).trim().toLowerCase(Locale.ROOT),
+                                        line.substring(colon + 1).trim());
+                            }
+                        }
+                        String expectedNonce = "nonce-" + target.replace('/', '_');
+                        String auth = reqHeaders.get("authorization");
+                        boolean ok = false;
+                        if (auth != null && auth.startsWith("Digest ")) {
+                            Map<String, String> params = parseTestDigestParams(auth.substring(7));
+                            String uriParam = params.get("uri");
+                            String nonceParam = params.get("nonce");
+                            String ncParam = params.get("nc");
+                            String cnonceParam = params.get("cnonce");
+                            String respParam = params.get("response");
+                            if (user.equals(params.get("username"))
+                                    && realm.equals(params.get("realm"))
+                                    && expectedNonce.equals(nonceParam)
+                                    && target.equals(uriParam)
+                                    && ncParam != null && cnonceParam != null && respParam != null) {
+                                String ha1 = md5Hex(user + ":" + realm + ":" + pass);
+                                String ha2 = md5Hex(method + ":" + target);
+                                String expectedResp = md5Hex(ha1 + ":" + expectedNonce + ":" + ncParam + ":" + cnonceParam + ":auth:" + ha2);
+                                ok = expectedResp.equalsIgnoreCase(respParam);
+                            }
+                        } else {
+                            seenInitialAuth.add(target + ":" + (auth != null && auth.startsWith("Basic ") ? "Basic" : String.valueOf(auth)));
+                        }
+                        BufferedOutputStream out = new BufferedOutputStream(sock.getOutputStream());
+                        if (!ok) {
+                            Map<String, String> h = new LinkedHashMap<>();
+                            h.put("WWW-Authenticate", "Digest realm=\"" + realm + "\", qop=\"auth\", nonce=\"" + expectedNonce + "\"");
+                            MiniWebDavServer.send(out, 401, "Unauthorized", h, new byte[0]);
+                            continue;
+                        }
+                        authenticatedTargets.add(target);
+                        if (redirects.containsKey(target)) {
+                            Map<String, String> h = new LinkedHashMap<>();
+                            h.put("Location", redirects.get(target));
+                            MiniWebDavServer.send(out, redirectCodes.get(target), "Redirect", h, new byte[0]);
+                        } else if ("/final/file.bin?v=1".equals(target)) {
+                            MiniWebDavServer.send(out, 200, "OK", new LinkedHashMap<>(), expectedPayload);
+                        } else {
+                            MiniWebDavServer.send(out, 404, "Not Found", new LinkedHashMap<>(), new byte[0]);
+                        }
+                    } catch (Throwable ignored) {
+                        if (stop.get()) break;
+                    }
+                }
+            });
+            responder.setDaemon(true);
+            responder.start();
+
+            WebDavClient client = new WebDavClient(
+                    "http://127.0.0.1:" + rawServer.getLocalPort() + "/r0",
+                    user, pass, 5_000, 5_000);
+            byte[] got = client.download("file.bin");
+            assertArrayEquals(expectedPayload, got);
+            assertEquals(
+                    Arrays.asList("/r0/file.bin", "/r1/file.bin", "/r2/file.bin", "/final/file.bin?v=1"),
+                    authenticatedTargets);
+            assertEquals(
+                    Arrays.asList(
+                            "/r0/file.bin:Basic",
+                            "/r1/file.bin:Basic",
+                            "/r2/file.bin:Basic",
+                            "/final/file.bin?v=1:Basic"),
+                    seenInitialAuth);
+            stop.set(true);
+        } finally {
+            stop.set(true);
+        }
+    }
+
+    private static String md5Hex(String s) throws Exception {
+        byte[] digest = java.security.MessageDigest.getInstance("MD5")
+                .digest(s.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) sb.append(String.format(Locale.ROOT, "%02x", b & 0xFF));
+        return sb.toString();
+    }
+
+    private static Map<String, String> parseTestDigestParams(String raw) {
+        Map<String, String> out = new LinkedHashMap<>();
+        int i = 0, n = raw.length();
+        while (i < n) {
+            while (i < n && (raw.charAt(i) == ',' || raw.charAt(i) == ' ')) i++;
+            int ks = i;
+            while (i < n && raw.charAt(i) != '=' && raw.charAt(i) != ',') i++;
+            String k = raw.substring(ks, i).trim().toLowerCase(Locale.ROOT);
+            if (i >= n || raw.charAt(i) != '=') { while (i < n && raw.charAt(i) != ',') i++; continue; }
+            i++;
+            while (i < n && raw.charAt(i) == ' ') i++;
+            String v;
+            if (i < n && raw.charAt(i) == '"') {
+                i++;
+                StringBuilder sb = new StringBuilder();
+                while (i < n && raw.charAt(i) != '"') {
+                    if (raw.charAt(i) == '\\' && i + 1 < n) i++;
+                    sb.append(raw.charAt(i++));
+                }
+                if (i < n && raw.charAt(i) == '"') i++;
+                v = sb.toString();
+            } else {
+                int vs = i;
+                while (i < n && raw.charAt(i) != ',') i++;
+                v = raw.substring(vs, i).trim();
+            }
+            if (!k.isEmpty()) out.put(k, v);
+        }
+        return out;
+    }
+
+    private static void awaitCondition(BooleanSupplier condition) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle();
+            if (condition.getAsBoolean()) return;
+            try {
+                Thread.sleep(15);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        shadowOf(Looper.getMainLooper()).idle();
+        assertTrue("Timed out waiting for condition", condition.getAsBoolean());
     }
 
     private static final class MiniWebDavServer {
@@ -380,6 +1118,12 @@ public class WebDavSaveSyncTest {
         final AtomicInteger putCount = new AtomicInteger(0);
         final AtomicBoolean force412OnNextPut = new AtomicBoolean(false);
         volatile byte[] concurrentPayloadOn412 = null;
+        volatile File writeDuringGet;
+        volatile int getStatus = 200;
+        volatile String getRange;
+        volatile String getEtag;
+        volatile byte[] getBody;
+        volatile boolean omitSize;
         private final AtomicBoolean running = new AtomicBoolean(false);
         private ServerSocket serverSocket;
 
@@ -532,13 +1276,20 @@ public class WebDavSaveSyncTest {
                 }
                 case "GET": {
                     getCount.incrementAndGet();
+                    File pending = writeDuringGet;
+                    if (pending != null) {
+                        writeDuringGet = null;
+                        Files.write(pending.toPath(), new byte[]{4, 5, 6});
+                    }
                     byte[] data = files.get(path);
                     if (data == null) {
                         send(out, 404, "Not Found", new LinkedHashMap<>(), new byte[0]);
                     } else {
                         Map<String, String> h = new LinkedHashMap<>();
-                        h.put("ETag", etags.get(path));
-                        send(out, 200, "OK", h, data);
+                        h.put("ETag", getEtag != null ? getEtag : etags.get(path));
+                        if (getRange != null) h.put("Content-Range", getRange);
+                        send(out, getStatus, "GET", h, getStatus == 204 ? new byte[0]
+                                : (getBody != null ? getBody : data));
                     }
                     break;
                 }
@@ -580,9 +1331,11 @@ public class WebDavSaveSyncTest {
                         String f = entry.getKey();
                         if (f.startsWith(prefix) && !f.substring(prefix.length()).contains("/")) {
                             sb.append("<D:response><D:href>").append(encodeHref(f, false))
-                                    .append("</D:href><D:propstat><D:prop><D:resourcetype/>")
-                                    .append("<D:getcontentlength>").append(entry.getValue().length).append("</D:getcontentlength>")
-                                    .append("<D:getetag>").append(etags.get(f)).append("</D:getetag>")
+                                    .append("</D:href><D:propstat><D:prop><D:resourcetype/>");
+                            if (!omitSize) {
+                                sb.append("<D:getcontentlength>").append(entry.getValue().length).append("</D:getcontentlength>");
+                            }
+                            sb.append("<D:getetag>").append(etags.get(f)).append("</D:getetag>")
                                     .append("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
                         }
                     }

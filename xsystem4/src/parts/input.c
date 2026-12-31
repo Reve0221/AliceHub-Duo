@@ -53,6 +53,12 @@ static bool whole_mclick_down = false;
 static int clicked_parts = 0;
 // the current (partially) clicked parts number
 static int click_down_parts = 0;
+static int last_clicked_parts_no = 0;
+static bool last_clicked_parts_gone = false;
+static bool parts_last_input_ctrl_valid = false;
+static int parts_last_input_ctrl_index = 0;
+static int parts_last_input_ctrl_id = 0;
+static uint32_t parts_last_ui_transition_gen = 0;
 static int click_down_repeat_ms = 0;
 static bool click_down_repeating = false;
 static bool parts_hold_active = false;
@@ -195,6 +201,7 @@ static void text_box_update_focus(void)
 {
 	if (text_box_can_edit(text_box_focus))
 		return;
+	parts_list_ensure_sorted(parts_current);
 	struct parts *parts;
 	PARTS_LIST_FOREACH_REVERSE(parts) {
 		if (text_box_can_edit(parts)) {
@@ -395,6 +402,15 @@ static bool parts_hittest(struct parts *parts, int state, Point pos)
 		}
 		return true;
 	}
+	// The sprite is drawn scaled around the position of the part.
+	float scale_x = parts->global.scale.x, scale_y = parts->global.scale.y;
+	if (scale_x != 1.0f || scale_y != 1.0f) {
+		int local_x = parts->local.pos.x, local_y = parts->local.pos.y;
+		hitbox.x = local_x + lroundf((hitbox.x - local_x) * scale_x);
+		hitbox.y = local_y + lroundf((hitbox.y - local_y) * scale_y);
+		hitbox.w = lroundf(hitbox.w * scale_x);
+		hitbox.h = lroundf(hitbox.h * scale_y);
+	}
 	if (parts->parent) {
 		hitbox.x += parts->parent->global.pos.x;
 		hitbox.y += parts->parent->global.pos.y;
@@ -406,8 +422,8 @@ static bool parts_hittest(struct parts *parts, int state, Point pos)
 			|| (parts->pixel_decide && !parts->scrollbar && !checkbox_with_label)) {
 		float base_x = parts->local.pos.x + (parts->parent ? parts->parent->global.pos.x : 0.0f);
 		float base_y = parts->local.pos.y + (parts->parent ? parts->parent->global.pos.y : 0.0f);
-		int px = (int)floorf(pos.x - base_x - alpha_state->common.origin_offset.x);
-		int py = (int)floorf(pos.y - base_y - alpha_state->common.origin_offset.y);
+		int px = (int)floorf((pos.x - base_x) / scale_x - alpha_state->common.origin_offset.x);
+		int py = (int)floorf((pos.y - base_y) / scale_y - alpha_state->common.origin_offset.y);
 		parts_apply_sprite_deform_pixel(parts, alpha_state, &px, &py);
 		return parts_common_check_alpha(alpha_state, px, py);
 	}
@@ -470,6 +486,10 @@ void parts_input_reset_part(struct parts *parts)
 		click_down_repeat_ms = 0;
 		click_down_repeating = false;
 	}
+	if (last_clicked_parts_no == parts->no) {
+		last_clicked_parts_no = 0;
+		last_clicked_parts_gone = true;
+	}
 }
 
 static void reset_transient_pointer_state(void)
@@ -482,6 +502,9 @@ static void reset_transient_pointer_state(void)
 	whole_mclick_down = false;
 	clicked_parts = 0;
 	click_down_parts = 0;
+	last_clicked_parts_no = 0;
+	last_clicked_parts_gone = false;
+	parts_last_input_ctrl_valid = false;
 	click_touch_press_id = 0;
 	press_hold_ms = 0;
 	click_fired_this_frame = false;
@@ -519,6 +542,7 @@ void parts_input_load_state(struct iarray_reader *r, int version)
 	// Games disable input before loading, then rely on the restored state.
 	PE_SetEnableInput(version >= 34 ? !!iarray_read(r) : true);
 	reset_transient_pointer_state();
+	input_clear_idle_touch_hover();
 }
 
 void parts_input_load_legacy_state(void)
@@ -550,6 +574,21 @@ void parts_input_load_legacy_state(void)
 	// for the load transition.
 	PE_SetEnableInput(true);
 	reset_transient_pointer_state();
+	input_clear_idle_touch_hover();
+}
+
+void parts_input_load_native_depth(int depth)
+{
+	if (depth < 0)
+		depth = 0;
+	input_depth = parts_v2 ? depth : 0;
+	parts_began_click = depth > 0;
+	// Native PC foreground scenes do not store a separate global input-enable
+	// bit; restore enabled input if the caller disabled it for the load
+	// transition.
+	PE_SetEnableInput(true);
+	reset_transient_pointer_state();
+	input_clear_idle_touch_hover();
 }
 
 static bool parts_is_descendant_of(struct parts *child, struct parts *ancestor)
@@ -566,6 +605,7 @@ static struct parts *find_swipe_target(Point pos)
 	if (!parts_v2 || !parts_began_click)
 		return NULL;
 	struct parts *first_opaque = NULL;
+	parts_list_ensure_sorted(parts_current);
 	struct parts *p;
 	PARTS_LIST_FOREACH_REVERSE(p) {
 		if (p->controller_no != ctrl_stack.active || !parts_is_visible(p))
@@ -621,7 +661,8 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 			if (parts_began_click)
 				parts_msg_push(parts, PARTS_MSG_MOUSE_LEAVE, "ii", cur_pos.x, cur_pos.y);
 		}
-		parts_set_state(parts, PARTS_STATE_DEFAULT);
+		if (was_hovered || click_down_parts == parts->no || drag_parts == parts)
+			parts_set_state(parts, PARTS_STATE_DEFAULT);
 		parts_input_reset_part(parts);
 		return;
 	}
@@ -755,6 +796,7 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 
 static void update_drop_target(Point cur_pos)
 {
+	parts_list_ensure_sorted(parts_current);
 	struct parts *new_drop = NULL;
 	struct parts *parts;
 	PARTS_LIST_FOREACH_REVERSE(parts) {
@@ -788,6 +830,7 @@ void PE_SetEnableInput(bool enable)
 	if (parts_input_enabled == enable)
 		return;
 	parts_input_enabled = enable;
+	input_clear_idle_touch_hover();
 	if (!enable) {
 		reset_transient_pointer_state();
 		struct parts *p;
@@ -804,10 +847,47 @@ bool PE_IsEnableInput(void)
 	return parts_input_enabled;
 }
 
+// A canceled drag has no release position. Close both script interactions
+// without delivering a drop, even when the cursor was over a valid target.
+static void notify_drag_end(const Point *release_pos)
+{
+	if (drop_target) {
+		if (release_pos)
+			parts_msg_push(drop_target, PARTS_MSG_DROPPED, "iii",
+					drag_parts->no, release_pos->x, release_pos->y);
+		parts_msg_push(drop_target, PARTS_MSG_DROP_LEAVE, "i", drag_parts->no);
+	}
+	if (ain->version >= 14) {
+		parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "ii",
+				VK_LBUTTON, release_pos && drop_target ? 0 : 1);
+	} else if (ain->version >= 12) {
+		parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "ib", VK_LBUTTON, false);
+	} else if (ain->version >= 11) {
+		parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "i", VK_LBUTTON);
+	} else if (drag_parts->draggable) {
+		parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "");
+	}
+}
+
 static void update_touch_click_capture(bool cur_clicking)
 {
+	bool lost_focus = input_take_pointer_focus_loss();
 	uint64_t canceled_press = input_take_long_touch_click_cancel();
-	if (prev_clicking && canceled_press && click_touch_press_id == canceled_press) {
+	if (lost_focus) {
+		if (parts_v2 && parts_began_click) {
+			if (whole_rclick_down)
+				parts_msg_push(NULL, PARTS_MSG_KEY_UP, "i", VK_RBUTTON);
+			if (whole_mclick_down)
+				parts_msg_push(NULL, PARTS_MSG_KEY_UP, "i", VK_MBUTTON);
+		}
+		prev_rclicking = prev_mclicking = false;
+		whole_rclick_down = whole_mclick_down = false;
+		whole_key_repeat_ms[VK_RBUTTON] = whole_key_repeat_ms[VK_MBUTTON] = 0;
+		whole_key_repeating[VK_RBUTTON] = whole_key_repeating[VK_MBUTTON] = false;
+	}
+	if (lost_focus || (prev_clicking && canceled_press && click_touch_press_id == canceled_press)) {
+		if (is_dragging && drag_parts)
+			notify_drag_end(NULL);
 		struct parts *down = click_down_parts ? parts_try_get(click_down_parts) : NULL;
 		if (down)
 			parts_msg_push(down, PARTS_MSG_KEY_UP, "i", VK_LBUTTON);
@@ -821,12 +901,77 @@ static void update_touch_click_capture(bool cur_clicking)
 		click_down_repeat_ms = 0;
 		click_down_repeating = false;
 		drag_state_reset();
-		swipe_candidate = NULL;
+		// Cancellation bypasses the normal release path that ends a swipe.
+		PE_Parts_StopSwipe();
 	}
 	if (!cur_clicking || !parts_began_click)
 		click_touch_press_id = 0;
 	else if (!prev_clicking)
 		click_touch_press_id = input_get_touch_press_id();
+}
+
+static uint32_t parts_current_ui_transition_gen(void)
+{
+	return parts_current ? parts_current->ui_transition_gen : 0;
+}
+
+static int parts_current_controller_id(void)
+{
+	if (ctrl_stack.active == PARTS_CONTROLLER_SYSTEM_OVERLAY)
+		return ctrl_stack.overlay_id ? ctrl_stack.overlay_id : PARTS_CONTROLLER_SYSTEM_OVERLAY;
+	if (parts_v2 && ctrl_stack.active >= 0 && ctrl_stack.active < ctrl_stack.nr_controllers
+			&& ctrl_stack.ids[ctrl_stack.active] > 0)
+		return ctrl_stack.ids[ctrl_stack.active];
+	return ctrl_stack.active;
+}
+
+static void parts_check_touch_hover_transition(void)
+{
+	bool screen_transition = false;
+	bool clicked_part_invalidated = false;
+	int cur_ctrl_index = ctrl_stack.active;
+	int cur_ctrl_id = parts_current_controller_id();
+	uint32_t cur_ui_gen = parts_current_ui_transition_gen();
+
+	if (parts_last_input_ctrl_valid) {
+		if (cur_ctrl_index != parts_last_input_ctrl_index
+				|| cur_ctrl_id != parts_last_input_ctrl_id
+				|| cur_ui_gen != parts_last_ui_transition_gen) {
+			screen_transition = true;
+		}
+	}
+	parts_last_input_ctrl_index = cur_ctrl_index;
+	parts_last_input_ctrl_id = cur_ctrl_id;
+	parts_last_ui_transition_gen = cur_ui_gen;
+	parts_last_input_ctrl_valid = true;
+
+	if (last_clicked_parts_gone) {
+		last_clicked_parts_gone = false;
+		clicked_part_invalidated = true;
+	} else if (last_clicked_parts_no > 0 && !prev_clicking) {
+		struct parts *clicked = parts_try_get(last_clicked_parts_no);
+		if (!clicked || !clicked->enable_input
+				|| (clicked->widget && !clicked->widget->enabled)
+				|| !parts_is_visible(clicked)
+				|| (parts_v2 && clicked->controller_no != ctrl_stack.active)) {
+			last_clicked_parts_no = 0;
+			clicked_part_invalidated = true;
+		}
+	}
+
+	if (screen_transition) {
+		last_clicked_parts_no = 0;
+		last_clicked_parts_gone = false;
+		input_clear_idle_touch_hover();
+	} else if (clicked_part_invalidated) {
+		last_clicked_parts_no = 0;
+		last_clicked_parts_gone = false;
+		// Keep mouse_get_pos() intact on same-controller part hide/disable/release
+		// so hover-kept inline menus (e.g. Rance 10 BattleCardButton@IsInsideButton
+		// polling AFL_Mouse_GetPos()) stay open, while still suppressing stale
+		// PartsEngine hover highlights on newly revealed parts at the same coords.
+		input_suppress_idle_touch_parts_hover();
+	}
 }
 
 void PE_UpdateInputState(int passed_time)
@@ -835,6 +980,7 @@ void PE_UpdateInputState(int passed_time)
 	click_fired_this_frame = false;
 	parts_hold_active = false;
 	input_parts_poll_begin(parts_began_click && parts_input_enabled);
+	parts_check_touch_hover_transition();
 	mouse_get_pos(&cur_pos.x, &cur_pos.y);
 	if (!parts_input_enabled) {
 		text_box_set_focus(NULL);
@@ -850,8 +996,12 @@ void PE_UpdateInputState(int passed_time)
 	int wheel_forward, wheel_back;
 	mouse_get_wheel(&wheel_forward, &wheel_back);
 
-	bool hover_consumed = false;
+	bool hover_consumed = !cur_clicking && !prev_clicking && input_is_touch_hover_suppressed();
 	bool click_consumed = false;
+	if (parts_began_click && cur_clicking && !prev_clicking) {
+		last_clicked_parts_no = 0;
+		last_clicked_parts_gone = false;
+	}
 	if (parts_v2 && parts_began_click && cur_clicking && !prev_clicking) {
 		if (swipe_inertia && swipe_parts) {
 			parts_msg_push(swipe_parts, PARTS_MSG_SWIPE_END, "");
@@ -892,6 +1042,7 @@ void PE_UpdateInputState(int passed_time)
 			}
 		}
 	}
+	parts_list_ensure_sorted(parts_current);
 	struct parts *parts;
 	// Iterate front-to-back (highest z first) for proper cursor consumption
 	PARTS_LIST_FOREACH_REVERSE(parts) {
@@ -1083,21 +1234,7 @@ void PE_UpdateInputState(int passed_time)
 			}
 		} else {
 			if (is_dragging && drag_parts) {
-				if (drop_target) {
-					parts_msg_push(drop_target, PARTS_MSG_DROPPED,
-							"iii", drag_parts->no, cur_pos.x, cur_pos.y);
-					parts_msg_push(drop_target, PARTS_MSG_DROP_LEAVE, "i", drag_parts->no);
-				}
-				if (ain->version >= 14) {
-					parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "ii",
-							VK_LBUTTON, drop_target ? 0 : 1);
-				} else if (ain->version >= 12) {
-					parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "ib", VK_LBUTTON, false);
-				} else if (ain->version >= 11) {
-					parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "i", VK_LBUTTON);
-				} else if (drag_parts->draggable) {
-					parts_msg_push(drag_parts, PARTS_MSG_DRAG_END, "");
-				}
+				notify_drag_end(&cur_pos);
 				if (ain->version >= 11 && click_down_parts == drag_parts->no && !click_fired_this_frame) {
 					bool drag_enabled = !drag_parts->widget || drag_parts->widget->enabled;
 					bool drag_clickable = drag_enabled && (drag_parts->clickable || drag_parts->widget
@@ -1129,6 +1266,10 @@ void PE_UpdateInputState(int passed_time)
 			if (!click_down_parts) {
 				if (parts_began_click && click_miss_sound_name && click_miss_sound_name->size)
 					kiwi_play_system_sound(click_miss_sound_name);
+			}
+			if (click_fired_this_frame && click_down_parts > 0) {
+				last_clicked_parts_no = click_down_parts;
+				last_clicked_parts_gone = false;
 			}
 			click_down_parts = 0;
 		}
@@ -1340,6 +1481,10 @@ struct string *PE_GetClickMissSoundName(void)
 	return string_ref(click_miss_sound_name ? click_miss_sound_name : &EMPTY_STRING);
 }
 
+// Rance 10 calls PE_BeginInput/EndInput around its per-frame input polling.
+// Do not clear idle touch hover here: that would upgrade PARTS_SUPPRESSED to
+// CLEARED and close hover-kept menus such as the battle skill list. Real
+// screen changes are detected by parts_check_touch_hover_transition().
 void PE_BeginInput(void)
 {
 	if (parts_v2) {

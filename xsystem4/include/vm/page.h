@@ -17,6 +17,7 @@
 #ifndef SYSTEM4_PAGE_H
 #define SYSTEM4_PAGE_H
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include "system4/ain.h"
@@ -85,8 +86,22 @@ struct page {
 		} delegate;
 	};
 	int nr_vars;
+	// Physical value slots. Only [0, nr_vars) is live, copied or serialized.
+	int capacity;
 	union vm_value values[];
 };
+
+// Reserve ~50% headroom for incremental growth. Large explicit allocations
+// keep their requested size, and growth cannot overflow an int byte count.
+static inline int array_grown_capacity(int current, int requested)
+{
+	int limit = INT_MAX / (int)sizeof(union vm_value);
+	int extra = current / 2 + 1;
+	if (current > limit - extra)
+		return requested;
+	int grown = current + extra;
+	return grown > requested ? grown : requested;
+}
 
 static inline union vm_value page_get_var(struct page *page, int i)
 {
@@ -125,6 +140,12 @@ enum ain_data_type variable_type(struct page *page, int varno, int *struct_type,
 void variable_set(struct page *page, int varno, enum ain_data_type type, union vm_value val);
 
 // pages
+enum page_fn_local_flag {
+	PAGE_FN_NEEDS_LOCAL_INIT = 1u << 0,
+	PAGE_FN_ARGS_NEED_REF    = 1u << 1,
+	PAGE_FN_VARS_ALL_SCALAR  = 1u << 2,
+};
+uint8_t page_get_fn_local_flags(int fno);
 void page_end_session(void);
 struct page *alloc_page(enum page_type type, int type_index, int nr_vars);
 void free_page(struct page *page);

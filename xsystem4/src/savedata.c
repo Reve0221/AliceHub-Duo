@@ -20,21 +20,35 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__) || defined(ALICEHUB_VITA)
 #include <sys/stat.h>
 #endif
 #include <zlib.h>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <windows.h>
 #include <io.h>
 #else
 #include <strings.h>
 #include <unistd.h>
+#endif
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
 #endif
 #include "cJSON.h"
 
 #include "system4.h"
 #include "system4/ain.h"
 #include "system4/file.h"
+#include "system4/hashtable.h"
 #include "system4/savefile.h"
 #include "system4/string.h"
 #include "system4/utfsjis.h"
@@ -252,6 +266,8 @@ static void untrack_global_save(const char *filename)
 	}
 }
 
+static void (*background_flush_hook)(void) = NULL;
+
 void savedata_reset(void)
 {
 	for (int i = 0; i < nr_tracked_global_saves; i++) {
@@ -263,6 +279,8 @@ void savedata_reset(void)
 		tracked_global_saves[i].group_name = NULL;
 	}
 	nr_tracked_global_saves = 0;
+	flushing_background_saves = false;
+	background_flush_hook = NULL;
 }
 
 FILE *atomic_save_open(const char *path, const char *mode, char **tmp_path_out)
@@ -293,20 +311,36 @@ void atomic_save_abort(FILE *fp, char *tmp_path)
 	}
 }
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__) || defined(ALICEHUB_VITA)
 static int commit_switch_save(const char *tmp_path, const char *path)
 {
-	int rc = rename(tmp_path, path);
-	if (rc == 0 || errno != EEXIST)
-		return rc;
-
 	struct stat st;
-	if (stat(path, &st) != 0)
-		return -1;
+	bool dst_exists = (stat(path, &st) == 0);
+#if defined(__vita__) || defined(ALICEHUB_VITA)
+	/* VitaSDK newlib _rename_r() calls sceIoRemove(dst) before sceIoRename(src, dst),
+	 * which leaves a crash window with no savefile if called directly on an existing file.
+	 * Move the existing file aside to .switch-old first when present. */
+	if (!dst_exists)
+		return rename(tmp_path, path);
 	if (!S_ISREG(st.st_mode)) {
 		errno = EISDIR;
 		return -1;
 	}
+#else
+	int rc = rename(tmp_path, path);
+	if (rc == 0)
+		return 0;
+
+	int orig_err = errno;
+	if (!dst_exists) {
+		errno = orig_err;
+		return -1;
+	}
+	if (!S_ISREG(st.st_mode)) {
+		errno = EISDIR;
+		return -1;
+	}
+#endif
 
 	char *recovery = xmalloc(strlen(path) + sizeof(".switch-old"));
 	sprintf(recovery, "%s.switch-old", path);
@@ -317,16 +351,16 @@ static int commit_switch_save(const char *tmp_path, const char *path)
 		return -1;
 	}
 
-	rc = rename(tmp_path, path);
+	int rc2 = rename(tmp_path, path);
 	int error = errno;
-	if (rc == 0) {
+	if (rc2 == 0) {
 		unlink(recovery);
 	} else if (rename(recovery, path) != 0) {
 		WARNING("Previous save remains at %s: %s", display_utf0(recovery), strerror(errno));
 	}
 	free(recovery);
 	errno = error;
-	return rc;
+	return rc2;
 }
 #endif
 
@@ -337,8 +371,8 @@ bool atomic_save_commit(FILE *fp, const char *path, char *tmp_path, bool keep_ba
 #ifdef _WIN32
 	if (ok && !volatile_mem && _commit(_fileno(fp)) != 0)
 		ok = false;
-#else
-	if (ok && !volatile_mem && fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS)
+#elif !defined(__SWITCH__) && !defined(__vita__) && !defined(ALICEHUB_VITA)
+	if (ok && !volatile_mem && fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS && errno != ENOSYS)
 		ok = false;
 #endif
 	if (fclose(fp) != 0)
@@ -359,11 +393,26 @@ bool atomic_save_commit(FILE *fp, const char *path, char *tmp_path, bool keep_ba
 #ifdef _WIN32
 	wchar_t *wtmp = utf8_to_wchar(tmp_path);
 	wchar_t *wpath = utf8_to_wchar(path);
-	remove_utf8(path);
-	int rc = _wrename(wtmp, wpath);
+	int rc = -1;
+	DWORD win_err = 0;
+	if (wtmp && wpath) {
+		DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+		for (int attempt = 0; attempt < 5; attempt++) {
+			if (MoveFileExW(wtmp, wpath, flags)) {
+				rc = 0;
+				break;
+			}
+			win_err = GetLastError();
+			if (win_err != ERROR_ACCESS_DENIED && win_err != ERROR_SHARING_VIOLATION)
+				break;
+			Sleep((DWORD)(10u * (unsigned)(attempt + 1)));
+		}
+	}
 	free(wtmp);
 	free(wpath);
-#elif defined(__SWITCH__)
+	if (rc != 0)
+		errno = (win_err == ERROR_ACCESS_DENIED || win_err == ERROR_SHARING_VIOLATION) ? EACCES : EIO;
+#elif defined(__SWITCH__) || defined(__vita__) || defined(ALICEHUB_VITA)
 	int rc = commit_switch_save(tmp_path, path);
 #else
 	int rc = rename(tmp_path, path);
@@ -375,6 +424,10 @@ bool atomic_save_commit(FILE *fp, const char *path, char *tmp_path, bool keep_ba
 		return false;
 	}
 	file_note_fs_mutation();
+#ifdef __EMSCRIPTEN__
+	if (!volatile_mem)
+		EM_ASM(if (globalThis.alicehubSyncFS) globalThis.alicehubSyncFS(););
+#endif
 	free(tmp_path);
 	return true;
 }
@@ -1603,7 +1656,7 @@ int save_globals(const char *keyname, const char *filename, const char *group_na
 	struct string **preserved_comments = NULL;
 	if (version >= 7 && file_exists(path)) {
 		enum savefile_error prev_err;
-		struct gsave *prev = gsave_read(path, &prev_err);
+		struct gsave *prev = gsave_read_comments_only(path, &prev_err);
 		if (prev) {
 			bool same_key = (keyname && prev->key)
 				? save_names_equal(keyname, prev->key)
@@ -1676,8 +1729,7 @@ int save_globals(const char *keyname, const char *filename, const char *group_na
 	bool encrypt = !AIN_VERSION_GTE(ain, 6, 0);
 	/* Use fast zlib level 1 for all AIN versions (RFC 1950 wire-compatible with PC saves). */
 	int compression_level = 1;
-	enum savefile_error error = gsave_write(save, fp, encrypt, compression_level);
-	gsave_free(save);
+	enum savefile_error error = gsave_write_and_free(save, fp, encrypt, compression_level);
 	if (error != SAVEFILE_SUCCESS) {
 		WARNING("Failed to write save file: %s", savefile_strerror(error));
 		atomic_save_abort(fp, tmp_path);
@@ -1957,6 +2009,9 @@ static bool ain_has_function_name(const char *name)
 {
 	if (!ain || !name || !name[0])
 		return false;
+	// Large event lists can otherwise require a full function scan for each key.
+	if (ain->_func_ht)
+		return ht_get(ain->_func_ht, name, NULL) != NULL;
 	for (int i = 0; i < ain->nr_functions; i++) {
 		const char *fn = ain->functions[i].name;
 		if (fn && fn[0] == name[0] && !strcmp(fn, name))
@@ -1970,7 +2025,31 @@ struct gsave_str_ctx {
 	bool src_is_utf8;
 	bool dst_is_gbk;
 	bool raw_lookup_keys;
+	bool event_keys;
 };
+
+// Rance Quest compares event flags byte-for-byte with AIN function names. The
+// Chinese release mixes CP932 identifiers with GBK text, including literal flags.
+// Repair previously transcoded names only when the script confirms the match.
+static struct string *save_decode_event_key(const char *s, size_t len, bool src_is_utf8)
+{
+	if (cjk_is_ascii_only(s) || ain_has_function_name(s))
+		return make_string(s, len);
+	bool utf8 = src_is_utf8 && save_is_strict_utf8(s, len);
+	for (int dst_is_gbk = 0; dst_is_gbk <= 1; dst_is_gbk++) {
+		size_t n = 0;
+		char *candidate = utf8
+			? save_transcode_utf8_to_cstr(s, len, dst_is_gbk, &n)
+			: save_transcode_cstr_strict(s, len, !dst_is_gbk, dst_is_gbk, &n);
+		if (candidate && ain_has_function_name(candidate)) {
+			struct string *key = make_string(candidate, n);
+			free(candidate);
+			return key;
+		}
+		free(candidate);
+	}
+	return make_string(s, len);
+}
 
 static struct string *save_decode_raw_lookup_key(const char *s, size_t len,
 		bool default_src_is_gbk, bool dst_is_gbk)
@@ -2020,6 +2099,8 @@ static struct string *save_decode_raw_lookup_key(const char *s, size_t len,
 
 static struct string *save_decode_gsave_string(const char *s, size_t len, const struct gsave_str_ctx *ctx)
 {
+	if (ctx->event_keys)
+		return save_decode_event_key(s, len, ctx->src_is_utf8);
 	if (ctx->src_is_utf8 && s && len > 0 && save_is_strict_utf8(s, len)) {
 		if (ctx->raw_lookup_keys && ain_has_function_name(s))
 			return make_string(s, len);
@@ -2683,6 +2764,8 @@ int load_globals_from_gsave(struct gsave *save, const char *keyname, const char 
 		.dst_is_gbk = dst_is_gbk,
 		.raw_lookup_keys = gsave_is_raw_lookup_extra_group(keyname, group_name),
 	};
+	bool rance8_system_data = keyname && !strcmp(group_name, "SAVE_SYSTEM_DATA")
+		&& (!strcmp(keyname, "RANCE8MAGNUM") || !strcmp(keyname, "RANCE8"));
 	int retval = 1;
 	for (int gi = 0; gi < save->nr_globals; gi++) {
 		struct gsave_global *g = &save->globals[gi];
@@ -2729,8 +2812,14 @@ int load_globals_from_gsave(struct gsave *save, const char *keyname, const char 
 				(*n)++;
 			continue;
 		}
+		// SAVE_SYSTEM_DATA also contains ordinary display text. Only the event
+		// backup is copied to _EV_TABLE on a fresh launch.
+		struct gsave_str_ctx value_ctx = str_ctx;
+		value_ctx.event_keys = rance8_system_data && type->data == AIN_ARRAY_STRING
+			&& ain->globals[global_index].name
+			&& !strcmp(ain->globals[global_index].name, "g_aszEventBackup");
 		bool call_dtors = false; // Destructors for old objects should not be called.
-		global_set(global_index, gsave_to_vm_value_typed(save, type, g->value, &str_ctx), call_dtors);
+		global_set(global_index, gsave_to_vm_value_typed(save, type, g->value, &value_ctx), call_dtors);
 		if (n)
 			(*n)++;
 	}
@@ -2847,8 +2936,6 @@ int delete_save_file(const char *filename)
 	free(path);
 	return 1;
 }
-
-static void (*background_flush_hook)(void) = NULL;
 
 void savedata_set_background_flush_hook(void (*hook)(void))
 {
@@ -3041,6 +3128,15 @@ static struct ain_type *x4ss_intern_ain_type(const struct ain_type *src)
 	node->next = x4ss_intern_pool;
 	x4ss_intern_pool = node;
 	return &node->type;
+}
+
+void savedata_end_session(void)
+{
+	while (x4ss_intern_pool) {
+		struct x4ss_intern_type *next = x4ss_intern_pool->next;
+		free(x4ss_intern_pool);
+		x4ss_intern_pool = next;
+	}
 }
 
 static const char *x4ss_type_symbol_name(enum ain_data_type data, int id)
@@ -6034,8 +6130,7 @@ int write_group_save_comment(const char *keyname, const char *filename, const st
 
 	bool encrypt = ain ? !AIN_VERSION_GTE(ain, 6, 0) : (gs->version <= 5);
 	int compression_level = 1;
-	err = gsave_write(gs, fp, encrypt, compression_level);
-	gsave_free(gs);
+	err = gsave_write_and_free(gs, fp, encrypt, compression_level);
 	if (err != SAVEFILE_SUCCESS) {
 		WARNING("Failed to write save file: %s", savefile_strerror(err));
 		atomic_save_abort(fp, tmp_path);
@@ -7509,6 +7604,43 @@ static bool savedata_copy_file_atomic(const char *src_path, const char *dst_path
 
 #include "savedata_pc_rsm.inc"
 
+const char *savedata_identify_save_file(const char *path, int *version, bool *encrypted)
+{
+	*version = 0;
+	*encrypted = false;
+	if (x4ss_is_container_file(path))
+		return "serialize-struct";
+	uint8_t *raw = NULL;
+	uint32_t length = 0;
+	if (gd_ss_decompress_file(path, &raw, &length)) {
+		free(raw);
+		return "serialize-struct";
+	}
+	enum savefile_error error;
+	struct savefile *sf = savefile_read(path, &error);
+	if (!sf)
+		return "unknown";
+	const char *kind = "unknown";
+	if (sf->len >= 8 && !memcmp(sf->buf, "RSM\0", 4)) {
+		struct rsave *rs = xcalloc(1, sizeof(*rs));
+		if (rsave_parse(sf->buf, sf->len, RSAVE_READ_COMMENTS, rs) == SAVEFILE_SUCCESS) {
+			*version = rs->version;
+			kind = "rsm";
+		}
+		rsave_free(rs);
+	} else {
+		struct gsave *gs = xcalloc(1, sizeof(*gs));
+		if (gsave_parse(sf->buf, sf->len, gs) == SAVEFILE_SUCCESS) {
+			*version = gs->version;
+			kind = "gsave";
+		}
+		gsave_free(gs);
+	}
+	*encrypted = sf->encrypted;
+	savefile_free(sf);
+	return kind;
+}
+
 bool savedata_export_pc_file_with_ain(const char *src_path, const char *dst_path, const char *ain_path)
 {
 	if (!src_path || !dst_path)
@@ -7585,9 +7717,8 @@ bool savedata_export_pc_file_with_ain(const char *src_path, const char *dst_path
 					savefile_free(sf);
 					return false;
 				}
-				enum savefile_error werr = rsave_write(rs, out, out_encrypt, 1);
-				rsave_free(rs);
 				savefile_free(sf);
+				enum savefile_error werr = rsave_write_and_free(rs, out, out_encrypt, 1);
 				if (werr != SAVEFILE_SUCCESS) {
 					atomic_save_abort(out, tmp_path);
 					return false;
@@ -7643,10 +7774,9 @@ bool savedata_export_pc_file_with_ain(const char *src_path, const char *dst_path
 							return false;
 						}
 						bool encrypt = (gs->version <= 5) ? sf->encrypted : false;
-						int comp_level = 1;
-						enum savefile_error werr = gsave_write(gs, out, encrypt, comp_level);
-						gsave_free(gs);
 						savefile_free(sf);
+						int comp_level = 1;
+						enum savefile_error werr = gsave_write_and_free(gs, out, encrypt, comp_level);
 						if (werr != SAVEFILE_SUCCESS) {
 							atomic_save_abort(out, tmp_path);
 							return false;

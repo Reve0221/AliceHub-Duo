@@ -37,10 +37,11 @@ static struct acx *acx_read(const uint8_t *data_raw, size_t raw_size,
 	int32_t nr_lines = (int32_t)LittleEndian_getDW(data_raw, 4 + (size_t)nr_columns * 4);
 	if (nr_lines < 0)
 		return NULL;
-	if (nr_columns > 0 && (size_t)nr_lines > (SIZE_MAX / sizeof(union acx_value)) / (size_t)nr_columns)
-		return NULL;
 	const uint8_t *data = data_raw + header_size;
 	size_t data_len = raw_size - header_size;
+	// Every cell takes at least one byte.
+	if (nr_columns > 0 && (size_t)nr_lines > data_len / (size_t)nr_columns)
+		return NULL;
 
 	struct acx *acx = xcalloc(1, sizeof(struct acx));
 	acx->nr_columns = nr_columns;
@@ -55,7 +56,7 @@ static struct acx *acx_read(const uint8_t *data_raw, size_t raw_size,
 	size_t total_cells = (size_t)acx->nr_lines * (size_t)acx->nr_columns;
 	acx->lines = total_cells > 0 ? xcalloc(total_cells, sizeof(union acx_value)) : NULL;
 	size_t ptr = 0;
-	for (int line = 0; line < acx->nr_lines; line++) {
+	for (int line = 0; nr_columns > 0 && line < acx->nr_lines; line++) {
 		for (int col = 0; col < acx->nr_columns; col++) {
 			size_t idx = (size_t)line * (size_t)acx->nr_columns + (size_t)col;
 			if (acx->column_types[col] == ACX_STRING) {

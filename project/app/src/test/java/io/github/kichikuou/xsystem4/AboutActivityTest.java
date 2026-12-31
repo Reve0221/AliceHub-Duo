@@ -10,11 +10,15 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
 import org.robolectric.Shadows;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.ConscryptMode;
 
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
@@ -79,7 +83,13 @@ public class AboutActivityTest {
     }
 
     @Test
-    public void aboutActivityDisplaysAnimatedLogoDeveloperHumanContributorsAndLinks() {
+    public void aboutActivityDisplaysAnimatedLogoDeveloperHumanContributorsAndLinks() throws Exception {
+        // A fresh cached list keeps the page off the network, where the real list keeps growing.
+        File cache = new File(RuntimeEnvironment.getApplication().getCacheDir(), "about_contributors.json");
+        Files.write(cache.toPath(), ("[{\"login\":\"TomorrowX6\",\"type\":\"User\"},"
+                + "{\"login\":\"willbe03\",\"type\":\"User\"},"
+                + "{\"login\":\"dependabot[bot]\",\"type\":\"Bot\"},"
+                + "{\"login\":\"new-helper\",\"type\":\"User\"}]").getBytes(StandardCharsets.UTF_8));
         try (ActivityController<AboutActivity> controller =
                      Robolectric.buildActivity(AboutActivity.class).setup()) {
             AboutActivity activity = controller.get();
@@ -108,7 +118,7 @@ public class AboutActivityTest {
             assertEquals("https://github.com/TomorrowX6", devIntent.getDataString());
 
             LinearLayout contribCard = activity.findViewById(R.id.about_contributors_card);
-            assertEquals(AboutContributors.INSTANCE.getBUILTIN_CONTRIBUTORS().size(), contribCard.getChildCount());
+            assertEquals(2, contribCard.getChildCount());
             for (int i = 0; i < contribCard.getChildCount(); i++) {
                 String login = String.valueOf(contribCard.getChildAt(i).getTag());
                 assertFalse("Bot must not appear in contributors: " + login,

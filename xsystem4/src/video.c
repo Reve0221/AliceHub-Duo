@@ -16,6 +16,10 @@
  */
 
 #include <SDL.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include "mixer.h"
+#endif
 #include "gfx/gl.h"
 #if defined(USE_GLES) && defined(__linux__)
 #include <GLES2/gl2ext.h>
@@ -25,12 +29,15 @@
 #include <string.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdatomic.h>
+#include "../../cmake/android/frame_pacer.h"
 #if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 #include "hub/controller_runtime.h"
 #endif
 #ifdef __ANDROID__
 #include <SDL_syswm.h>
 #include <dlfcn.h>
+#include "../../cmake/android/frame_stats.h"
 #include <time.h>
 #include <unistd.h>
 #include <sys/prctl.h>
@@ -39,6 +46,12 @@
 #include <android/log.h>
 #include <jni.h>
 static volatile uint64_t android_rendered_frames = 0;
+// Render thread only. The test uses the same instant as the HUD, before limiter sleep.
+static int64_t last_swap_ns;
+int64_t gfx_android_last_swap_ns(void)
+{
+	return last_swap_ns;
+}
 #endif
 static bool effective_wait_vsync(bool requested);
 
@@ -49,24 +62,73 @@ static bool effective_wait_vsync(bool requested);
 
 #include "gfx/gfx.h"
 #include "gfx/private.h"
+#include "gfx/shader_cache.h"
 #include "icon.h"
 #include "modifier.h"
 #include "xsystem4.h"
+#ifdef ALICEHUB_LINUX
+#include "perf_telemetry.h"
+static int s_perf_telemetry_enabled = -1;
+static char s_cached_gl_renderer[256];
+static bool s_cached_gl_renderer_valid = false;
+#endif
+#ifdef ALICEHUB_WINDOWS
+#include "hub/platform.h"
+#endif
 #if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
 #include "hub/runtime_menu_engines.h"
 static Texture *switch_menu_surface;
+static Texture switch_menu_tex;
 #endif
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 #include "input.h"
 #include "mixer.h"
 static uint32_t switch_swap_gen;
 static uint32_t switch_last_scene_swap_tick;
 static bool switch_cursor_swap_in_progress;
 #endif
+#ifdef __vita__
+static Texture vita_cursor_tex[2];
+#endif
 #ifdef ALICEHUB_IOS
 #include "EnginePlatform.h"
 #include "gfx/font.h"
 #include "mixer.h"
+#elif defined(ALICEHUB_OHOS)
+#include <dlfcn.h>
+#include "gfx/font.h"
+#include "mixer.h"
+static atomic_bool s_ohos_in_background = false;
+typedef bool (*ohos_sdl3_bool_fn)(void);
+static ohos_sdl3_bool_fn s_ohos_sdl3_is_in_background = NULL;
+static ohos_sdl3_bool_fn s_ohos_sdl3_has_valid_surface = NULL;
+static bool s_ohos_sdl3_fns_resolved = false;
+
+static void ohos_resolve_sdl3_lifecycle_fns(void)
+{
+	if (s_ohos_sdl3_fns_resolved)
+		return;
+	void *h = dlopen("libSDL3.so", RTLD_NOW | RTLD_NOLOAD);
+	if (!h)
+		return;
+	s_ohos_sdl3_is_in_background = (ohos_sdl3_bool_fn)dlsym(h, "SDL_OpenHarmonyIsInBackground");
+	s_ohos_sdl3_has_valid_surface = (ohos_sdl3_bool_fn)dlsym(h, "SDL_OpenHarmonyHasValidSurface");
+	dlclose(h);
+	if (s_ohos_sdl3_is_in_background || s_ohos_sdl3_has_valid_surface)
+		s_ohos_sdl3_fns_resolved = true;
+}
+
+static bool ohos_sdl3_is_in_background(void)
+{
+	ohos_resolve_sdl3_lifecycle_fns();
+	return s_ohos_sdl3_is_in_background ? s_ohos_sdl3_is_in_background() : false;
+}
+
+static bool ohos_sdl3_has_valid_surface(void)
+{
+	ohos_resolve_sdl3_lifecycle_fns();
+	return s_ohos_sdl3_has_valid_surface ? s_ohos_sdl3_has_valid_surface() : true;
+}
 #endif
 
 struct sdl_private sdl;
@@ -179,6 +241,9 @@ static void draw_switch_cursor(void)
 	if (!enabled)
 		glDisable(GL_SCISSOR_TEST);
 }
+#endif
+
+#if defined(__SWITCH__) || defined(__vita__)
 
 void gfx_switch_present_cursor(void)
 {
@@ -204,7 +269,8 @@ static const GLchar glsl_preamble[] =
 	"precision highp float;\n"
 	"precision highp int;\n"
 	"precision highp sampler2D;\n"
-	"precision highp usampler2D;\n";
+	"precision highp usampler2D;\n"
+	"precision highp samplerCube;\n";
 #else
 #ifdef ALICEHUB_MACOS
 	"#version 150\n";
@@ -234,12 +300,72 @@ static mat4 world_view_transform = MAT4(
 
 static struct shader default_shader;
 
+enum upscaler_mode {
+	UPSCALER_NONE = 0,
+	UPSCALER_ANIME4K = 1,
+	UPSCALER_FSR = 2,
+	UPSCALER_CAS = 3,
+	UPSCALER_LANCZOS = 4,
+	UPSCALER_CATMULL_ROM = 5,
+	UPSCALER_XBRZ = 6,
+	UPSCALER_SHARP_BILINEAR = 7,
+	UPSCALER_NEAREST = 8,
+};
+
+static struct {
+	struct shader output;
+	struct shader anime4k_passes[2];
+	GLint gauss_uniform;
+	GLint strength_uniform;
+	GLint deblur_uniform;
+	GLint edge_threshold_uniform;
+	GLint softness_uniform;
+	GLint anti_ring_uniform;
+	GLint vibrance_uniform;
+	GLint gamma_uniform;
+	GLuint framebuffers[2];
+	GLuint textures[2];
+	int width, height;
+	enum upscaler_mode mode;
+	float strength;
+	float deblur;
+	float edge_threshold;
+	float softness;
+	float anti_ring;
+	float vibrance;
+	float gamma_val;
+	int min_scale_pct;
+	bool anime4k;
+	bool implicit_default;
+} upscaler;
+
 static GLuint main_surface_fb;
 static GLuint offscreen_draw_fbo;
 static GLuint offscreen_read_fbo;
 static GLuint job_rect_vao;
 static GLuint job_line_vao;
 static GLuint job_quad_vao;
+#ifdef __vita__
+#define VITA_QUAD_VBO_RING_SIZE 16
+static GLuint vita_quad_vbos[VITA_QUAD_VBO_RING_SIZE];
+static GLuint vita_quad_vaos[VITA_QUAD_VBO_RING_SIZE];
+static unsigned vita_quad_ring_idx = 0;
+
+#define VITA_OFFSCREEN_FBO_POOL_SIZE 16
+#define VITA_RT_PURGE_FINISH_THRESHOLD 12
+struct vita_offscreen_fbo_slot {
+	GLuint fbo;
+	GLuint tex;
+	int w;
+	int h;
+	uint64_t last_use;
+};
+static struct vita_offscreen_fbo_slot vita_fbo_pool[VITA_OFFSCREEN_FBO_POOL_SIZE];
+static uint64_t vita_fbo_pool_clock = 0;
+static unsigned vita_rt_purge_count = 0;
+static GLuint active_offscreen_draw_fbo = 0;
+static GLuint pinned_draw_fbo = 0;
+#endif
 #ifdef __SWITCH__
 #define SWITCH_FRAME_FENCE_SLOTS 2
 static GLsync switch_frame_fences[SWITCH_FRAME_FENCE_SLOTS];
@@ -269,6 +395,9 @@ static GLuint pinned_draw_tex;
 static bool pinned_draw_bound;
 #define PINNED_DRAW_STACK_MAX 8
 static GLuint pinned_draw_stack[PINNED_DRAW_STACK_MAX];
+#ifdef __vita__
+static GLuint pinned_draw_fbo_stack[PINNED_DRAW_STACK_MAX];
+#endif
 static int pinned_draw_depth;
 static struct texture main_surface;
 static struct texture *view = &main_surface;
@@ -294,6 +423,7 @@ struct tracked_tex_entry {
 	bool skip_backup;
 	bool rgb_only;
 	bool has_remap_alias;
+	uint8_t backup_priority; /* enum gfx_texture_backup_priority */
 	uint8_t state; /* 0 = empty, 1 = occupied, 2 = tombstone */
 	uint8_t alpha_state; /* enum tex_alpha_state */
 	uint8_t *alpha_mask; /* 1bpp bitmask when alpha_state == TEX_ALPHA_MASK */
@@ -308,6 +438,7 @@ struct backup_tex_entry {
 	GLint wrap_s;
 	GLint wrap_t;
 	bool rgb_only;
+	uint8_t backup_priority;
 	uint8_t *pixels;
 };
 
@@ -339,10 +470,17 @@ static size_t remap_cap = 0;
 static size_t remap_count = 0;
 static struct reset_cb_entry *reset_callbacks = NULL;
 static size_t nr_reset_callbacks = 0;
+static gfx_post_reset_redraw_fn post_reset_redraw_cb = NULL;
 static bool gfx_initialized = false;
+static atomic_bool gfx_sdl_video_active = false;
 static bool gfx_recovering = false;
 static bool gfx_force_gl_reset = false;
 static bool gfx_probe_gl_reset = false;
+
+bool gfx_is_sdl_video_active(void)
+{
+	return atomic_load_explicit(&gfx_sdl_video_active, memory_order_acquire);
+}
 
 static uint32_t hash_u32(uint32_t x)
 {
@@ -392,6 +530,7 @@ static void track_live_texture(GLuint handle, int w, int h, GLenum internal_form
 			live_tex_table[idx].internal_format = internal_format;
 			live_tex_table[idx].skip_backup = skip_backup;
 			live_tex_table[idx].rgb_only = rgb_only;
+			live_tex_table[idx].backup_priority = GFX_TEX_BACKUP_REQUIRED;
 			live_tex_table[idx].alpha_state = rgb_only ? TEX_ALPHA_NONZERO : TEX_ALPHA_UNKNOWN;
 			return;
 		}
@@ -409,6 +548,7 @@ static void track_live_texture(GLuint handle, int w, int h, GLenum internal_form
 		.internal_format = internal_format,
 		.skip_backup = skip_backup,
 		.rgb_only = rgb_only,
+		.backup_priority = GFX_TEX_BACKUP_REQUIRED,
 		.state = 1,
 		.alpha_state = rgb_only ? TEX_ALPHA_NONZERO : TEX_ALPHA_UNKNOWN,
 		.alpha_mask = NULL,
@@ -428,6 +568,209 @@ static struct tracked_tex_entry *find_live_texture(GLuint handle)
 		idx = (idx + 1) & mask;
 	}
 	return NULL;
+}
+
+#ifdef __vita__
+static void vita_note_rt_purge(void)
+{
+	vita_rt_purge_count++;
+	if (vita_rt_purge_count >= VITA_RT_PURGE_FINISH_THRESHOLD) {
+		glFinish();
+		vita_rt_purge_count = 0;
+	}
+}
+
+static void vita_reset_fbo_pool(bool delete_gl)
+{
+	for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+		if (delete_gl && vita_fbo_pool[i].fbo)
+			glDeleteFramebuffers(1, &vita_fbo_pool[i].fbo);
+		vita_fbo_pool[i] = (struct vita_offscreen_fbo_slot){0};
+	}
+	vita_fbo_pool_clock = 0;
+	vita_rt_purge_count = 0;
+	active_offscreen_draw_fbo = 0;
+	pinned_draw_fbo = 0;
+	memset(pinned_draw_fbo_stack, 0, sizeof(pinned_draw_fbo_stack));
+}
+
+static void vita_detach_fbo_pool_tex(GLuint tex_handle, bool has_ctx)
+{
+	if (!tex_handle)
+		return;
+	GLint prev_fb = 0;
+	bool saved_fb = false;
+	for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+		if (vita_fbo_pool[i].fbo && vita_fbo_pool[i].tex == tex_handle) {
+			if (has_ctx) {
+				if (!saved_fb) {
+					glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_fb);
+					saved_fb = true;
+				}
+				glBindFramebuffer(GL_DRAW_FRAMEBUFFER, vita_fbo_pool[i].fbo);
+				glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+				vita_note_rt_purge();
+			}
+			vita_fbo_pool[i].tex = 0;
+			vita_fbo_pool[i].w = 0;
+			vita_fbo_pool[i].h = 0;
+			if (active_offscreen_draw_fbo == vita_fbo_pool[i].fbo && offscreen_draw_tex == tex_handle) {
+				active_offscreen_draw_fbo = 0;
+				offscreen_draw_tex = 0;
+			}
+		}
+	}
+	if (saved_fb)
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_fb);
+}
+
+static bool vita_fbo_is_pinned_on_stack(GLuint fbo)
+{
+	if (!fbo)
+		return false;
+	if (pinned_draw_fbo == fbo)
+		return true;
+	for (int i = 0; i < pinned_draw_depth; i++) {
+		if (pinned_draw_fbo_stack[i] == fbo)
+			return true;
+	}
+	return false;
+}
+
+static GLuint vita_acquire_offscreen_draw_fbo(GLenum bind_target, GLuint tex_handle, int w, int h)
+{
+	if (w <= 0 || h <= 0) {
+		struct tracked_tex_entry *e = find_live_texture(tex_handle);
+		if (e && e->w > 0 && e->h > 0) {
+			w = e->w;
+			h = e->h;
+		}
+	}
+	if (w <= 0 || h <= 0) {
+		glBindFramebuffer(bind_target, offscreen_draw_fbo);
+		if (active_offscreen_draw_fbo != offscreen_draw_fbo || offscreen_draw_tex != tex_handle) {
+			glFramebufferTexture2D(bind_target, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_handle, 0);
+			vita_note_rt_purge();
+		}
+		active_offscreen_draw_fbo = offscreen_draw_fbo;
+		offscreen_draw_tex = tex_handle;
+		return offscreen_draw_fbo;
+	}
+
+	for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+		struct vita_offscreen_fbo_slot *s = &vita_fbo_pool[i];
+		if (s->fbo && s->tex == tex_handle) {
+			if (s->w == w && s->h == h) {
+				s->last_use = ++vita_fbo_pool_clock;
+				glBindFramebuffer(bind_target, s->fbo);
+				active_offscreen_draw_fbo = s->fbo;
+				offscreen_draw_tex = tex_handle;
+				return s->fbo;
+			}
+			glBindFramebuffer(bind_target, s->fbo);
+			glFramebufferTexture2D(bind_target, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+			vita_note_rt_purge();
+			s->tex = 0;
+			s->w = 0;
+			s->h = 0;
+		}
+	}
+
+	int same_idx = -1;
+	uint64_t same_lru = UINT64_MAX;
+	for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+		struct vita_offscreen_fbo_slot *s = &vita_fbo_pool[i];
+		if (s->fbo && s->w == w && s->h == h && !vita_fbo_is_pinned_on_stack(s->fbo)) {
+			if (s->tex == 0) {
+				same_idx = i;
+				break;
+			}
+			if (s->last_use < same_lru) {
+				same_lru = s->last_use;
+				same_idx = i;
+			}
+		}
+	}
+	if (same_idx >= 0) {
+		struct vita_offscreen_fbo_slot *s = &vita_fbo_pool[same_idx];
+		s->tex = tex_handle;
+		s->last_use = ++vita_fbo_pool_clock;
+		glBindFramebuffer(bind_target, s->fbo);
+		glFramebufferTexture2D(bind_target, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_handle, 0);
+		active_offscreen_draw_fbo = s->fbo;
+		offscreen_draw_tex = tex_handle;
+		return s->fbo;
+	}
+
+	int pick = -1;
+	for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+		if (!vita_fbo_pool[i].fbo ||
+		    (vita_fbo_pool[i].tex == 0 && !vita_fbo_is_pinned_on_stack(vita_fbo_pool[i].fbo))) {
+			pick = i;
+			break;
+		}
+	}
+	if (pick < 0) {
+		uint64_t lru = UINT64_MAX;
+		for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+			if (!vita_fbo_is_pinned_on_stack(vita_fbo_pool[i].fbo) && vita_fbo_pool[i].last_use < lru) {
+				lru = vita_fbo_pool[i].last_use;
+				pick = i;
+			}
+		}
+		if (pick < 0) {
+			lru = UINT64_MAX;
+			for (int i = 0; i < VITA_OFFSCREEN_FBO_POOL_SIZE; i++) {
+				if (vita_fbo_pool[i].last_use < lru) {
+					lru = vita_fbo_pool[i].last_use;
+					pick = i;
+				}
+			}
+		}
+	}
+
+	struct vita_offscreen_fbo_slot *s = &vita_fbo_pool[pick];
+	bool evicted_different_size = false;
+	if (!s->fbo) {
+		glGenFramebuffers(1, &s->fbo);
+	} else if (s->w != 0 && s->h != 0 && (s->w != w || s->h != h)) {
+		evicted_different_size = true;
+	}
+	s->tex = tex_handle;
+	s->w = w;
+	s->h = h;
+	s->last_use = ++vita_fbo_pool_clock;
+	glBindFramebuffer(bind_target, s->fbo);
+	glFramebufferTexture2D(bind_target, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_handle, 0);
+	if (evicted_different_size)
+		vita_note_rt_purge();
+	active_offscreen_draw_fbo = s->fbo;
+	offscreen_draw_tex = tex_handle;
+	return s->fbo;
+}
+#endif
+
+static void demote_reloadable_texture_on_write(GLuint handle)
+{
+	struct tracked_tex_entry *e = find_live_texture(handle);
+	if (e && e->backup_priority == GFX_TEX_BACKUP_RELOADABLE)
+		e->backup_priority = GFX_TEX_BACKUP_REQUIRED;
+}
+
+void gfx_texture_set_backup_priority(struct texture *t, enum gfx_texture_backup_priority priority)
+{
+	if (!t || !t->handle)
+		return;
+	if (!gfx_remap_texture(t) && !t->handle)
+		return;
+	struct tracked_tex_entry *e = find_live_texture(t->handle);
+	if (e)
+		e->backup_priority = (uint8_t)priority;
+}
+
+void gfx_register_post_reset_redraw(gfx_post_reset_redraw_fn fn)
+{
+	post_reset_redraw_cb = fn;
 }
 
 static bool is_rgb_only_texture(GLuint handle)
@@ -751,6 +1094,9 @@ static bool snapshot_texture_pixels(GLuint handle, int w, int h, GLenum internal
 	if (!rgba)
 		return false;
 	while (glGetError() != GL_NO_ERROR) {}
+#ifdef __vita__
+	glFinish();
+#endif
 	glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 	if (glGetError() != GL_NO_ERROR) {
 		while (glGetError() != GL_NO_ERROR) {}
@@ -790,16 +1136,21 @@ static bool snapshot_texture_pixels(GLuint handle, int w, int h, GLenum internal
 
 static SDL_Color clear_color = { 0, 0, 0, 255 };
 static float frame_rate;
+static uint64_t fps_timestamp = 0;
+static int fps_frame_count = 0;
 static bool in_gfx_swap = false;
 static bool last_swap_succeeded = false;
 static bool frame_presented_for_update_view = false;
+#ifndef __ANDROID__
+static struct android_frame_pacer s_desktop_pacer;
+static bool s_desktop_pacer_active = false;
+#endif
 #ifdef __ANDROID__
 static bool wait_vsync = true;
 
 #define EGL_DRAW_SURFACE_ENUM 0x3059
-#define ANDROID_ADPF_TARGET_NS 12500000LL
-#define ANDROID_FRAME_PERIOD_NS 16666667LL
-#define ANDROID_CONTEXT_BACKUP_BUDGET_NS 200000000LL
+#define ANDROID_CONTEXT_BACKUP_BUDGET_NS 300000000LL
+#define ANDROID_CONTEXT_BACKUP_PASS2_BUDGET_NS 150000000LL
 typedef void *(*pfn_eglGetCurrentDisplay_t)(void);
 typedef void *(*pfn_eglGetCurrentSurface_t)(int readdraw);
 typedef void *(*pfn_eglGetCurrentContext_t)(void);
@@ -831,20 +1182,14 @@ static pfn_adpf_close_session_t s_pfn_adpf_close = NULL;
 static int64_t s_adpf_min_interval_ns = 16000000LL;
 static int64_t s_last_adpf_report_ns = 0;
 
-static int64_t s_last_frame_end_ns = 0;
+static struct android_frame_pacer s_pacer;
+static int s_refresh_hz;
+static int64_t s_refresh_check_ns;
 static int64_t s_work_start_ns = 0;
 static int64_t s_frame_sleep_ns = 0;
 static int64_t s_work_cputime_start_ns = 0;
 static bool s_android_in_background = false;
 static bool s_adpf_needs_focus_refresh = false;
-
-static inline int64_t android_monotonic_ns(void)
-{
-	struct timespec ts;
-	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-		return 0;
-	return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
-}
 
 static void *android_get_window_egl_surface(SDL_Window *window, void **out_native_window)
 {
@@ -929,6 +1274,28 @@ static SDL_GLContext ensure_current_gl_context(bool allow_recreate)
 		}
 	}
 	return current;
+#elif defined(ALICEHUB_OHOS)
+	if (!sdl.window || !ohos_sdl3_has_valid_surface())
+		return NULL;
+	if (!current && sdl.gl.context) {
+		if (SDL_GL_MakeCurrent(sdl.window, sdl.gl.context) == 0)
+			current = SDL_GL_GetCurrentContext();
+	}
+	if (!current && allow_recreate &&
+	    !atomic_load_explicit(&s_ohos_in_background, memory_order_acquire) &&
+	    !ohos_sdl3_is_in_background() && sdl.gl.context) {
+		SDL_GL_MakeCurrent(sdl.window, NULL);
+		SDL_GLContext old_ctx = sdl.gl.context;
+		SDL_GLContext rep = SDL_GL_CreateContext(sdl.window);
+		if (rep) {
+			if (old_ctx && old_ctx != rep)
+				SDL_GL_DeleteContext(old_ctx);
+			sdl.gl.context = rep;
+			gfx_force_gl_reset = true;
+			current = SDL_GL_GetCurrentContext();
+		}
+	}
+	return current;
 #else
 	(void)allow_recreate;
 	if (!current && sdl.window && sdl.gl.context) {
@@ -967,36 +1334,49 @@ void gfx_prepare_context_backup(void)
 			gfx_rgb_texture_format(), true, NULL, &backup_main_surface);
 	}
 
-	/* Cap auxiliary texture snapshots so backgrounding never causes OOM aborts or stalls surface teardown. */
+	/* Cap auxiliary texture snapshots so backgrounding never causes OOM aborts or stalls surface teardown.
+	 * Pass 0 snapshots irreplaceable dynamic/UI/DrawGraph textures first so reloadable CGs (Pass 1) and
+	 * rebuildable caches (Pass 2) never starve them when time or memory budgets are tight. */
 	size_t backup_budget = 64u * 1024u * 1024u;
 #ifdef __ANDROID__
 	int64_t backup_start_ns = android_monotonic_ns();
 #endif
-	for (size_t i = 0; i < live_tex_cap && backup_budget > 0; i++) {
+	for (int pass = 0; pass < 3 && backup_budget > 0; pass++) {
+		for (size_t i = 0; i < live_tex_cap && backup_budget > 0; i++) {
+			struct tracked_tex_entry *e = &live_tex_table[i];
+			if (e->state != 1 || e->skip_backup || !e->handle || e->handle == main_surface.handle)
+				continue;
+			if (e->backup_priority != (uint8_t)pass)
+				continue;
 #ifdef __ANDROID__
-		if (backup_start_ns > 0 &&
-		    (android_monotonic_ns() - backup_start_ns) >= ANDROID_CONTEXT_BACKUP_BUDGET_NS)
-			break;
-#endif
-		struct tracked_tex_entry *e = &live_tex_table[i];
-		if (e->state != 1 || e->skip_backup || !e->handle || e->handle == main_surface.handle)
-			continue;
-		struct backup_tex_entry snap;
-		if (!snapshot_texture_pixels(e->handle, e->w, e->h, e->internal_format, e->rgb_only,
-				&backup_budget, &snap))
-			continue;
-		if (backup_tex_count == backup_tex_cap) {
-			size_t ncap = backup_tex_cap ? backup_tex_cap * 2 : 64;
-			struct backup_tex_entry *nlist = realloc(backup_tex_list, ncap * sizeof(*backup_tex_list));
-			if (!nlist) {
-				free(snap.pixels);
-				break;
+			if (backup_start_ns > 0) {
+				int64_t elapsed_ns = android_monotonic_ns() - backup_start_ns;
+				int64_t limit_ns = (pass == 0)
+					? ANDROID_CONTEXT_BACKUP_BUDGET_NS
+					: ANDROID_CONTEXT_BACKUP_PASS2_BUDGET_NS;
+				if (elapsed_ns >= limit_ns)
+					goto backup_done;
 			}
-			backup_tex_list = nlist;
-			backup_tex_cap = ncap;
+#endif
+			struct backup_tex_entry snap;
+			if (!snapshot_texture_pixels(e->handle, e->w, e->h, e->internal_format, e->rgb_only,
+					&backup_budget, &snap))
+				continue;
+			snap.backup_priority = e->backup_priority;
+			if (backup_tex_count == backup_tex_cap) {
+				size_t ncap = backup_tex_cap ? backup_tex_cap * 2 : 64;
+				struct backup_tex_entry *nlist = realloc(backup_tex_list, ncap * sizeof(*backup_tex_list));
+				if (!nlist) {
+					free(snap.pixels);
+					goto backup_done;
+				}
+				backup_tex_list = nlist;
+				backup_tex_cap = ncap;
+			}
+			backup_tex_list[backup_tex_count++] = snap;
 		}
-		backup_tex_list[backup_tex_count++] = snap;
 	}
+backup_done:
 
 	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 	offscreen_read_tex = 0;
@@ -1015,16 +1395,35 @@ static inline int64_t android_thread_cputime_ns(void)
 	return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
+#define ANDROID_TIMERSLACK_ACTIVE_NS 50000UL
+#define ANDROID_TIMERSLACK_IDLE_NS 4000000UL
+#define ANDROID_TIMERSLACK_BG_NS 10000000UL
+#define ANDROID_IDLE_TIMERSLACK_THRESHOLD 4U
+
+static unsigned long s_current_timerslack = 0;
+static unsigned s_consecutive_idle_sleeps = 0;
+
+static void android_set_timerslack_ns(unsigned long ns)
+{
+	if (ns == s_current_timerslack)
+		return;
+	prctl(PR_SET_TIMERSLACK, ns, 0, 0, 0);
+	s_current_timerslack = ns;
+}
+
 static void android_apply_render_thread_sched(void)
 {
 	/* THREAD_PRIORITY_URGENT_DISPLAY (-8) + 50us timer slack for accurate pacing */
 	setpriority(PRIO_PROCESS, 0, -8);
-	prctl(PR_SET_TIMERSLACK, 50000UL, 0, 0, 0);
+	s_consecutive_idle_sleeps = 0;
+	android_set_timerslack_ns(ANDROID_TIMERSLACK_ACTIVE_NS);
 }
 
 static void android_reset_pacer_timestamps(void)
 {
-	s_last_frame_end_ns = 0;
+	s_pacer.last_end_ns = 0;
+	s_refresh_check_ns = 0;
+	frame_stats_reset();
 	s_work_start_ns = 0;
 	s_frame_sleep_ns = 0;
 	s_work_cputime_start_ns = 0;
@@ -1053,11 +1452,15 @@ static void android_adpf_open_session(void)
 			s_adpf_min_interval_ns = rate;
 	}
 	int32_t tid = (int32_t)gettid();
-	s_adpf_session = s_pfn_adpf_create(mgr, &tid, 1, ANDROID_ADPF_TARGET_NS);
+	s_adpf_session = s_pfn_adpf_create(mgr, &tid, 1, s_pacer.period_ns * 3 / 4);
 }
 
 static void android_perf_pacing_init(void)
 {
+	frame_pacer_init(&s_pacer, SDL_getenv("ALICEHUB_TARGET_FPS"));
+	android_reset_pacer_timestamps();
+	s_current_timerslack = 0;
+	s_consecutive_idle_sleeps = 0;
 	SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
 	SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE_PAUSEAUDIO, "1");
 	android_apply_render_thread_sched();
@@ -1101,8 +1504,10 @@ static void android_perf_pacing_fini(void)
 {
 	android_adpf_close_session();
 	android_reset_pacer_timestamps();
+	s_current_timerslack = 0;
+	s_consecutive_idle_sleeps = 0;
 }
-#elif defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#elif defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS)
 static bool wait_vsync = true;
 #else
 static bool wait_vsync = false;
@@ -1130,67 +1535,186 @@ static GLchar *read_shader_file(const char *path)
 		if (!source) {
 			char *base = SDL_GetBasePath();
 			if (base) {
-				snprintf(full_path, PATH_MAX, "%s../share/alicehub/xsystem4/%s", base, path);
-				SDL_free(base);
+				snprintf(full_path, PATH_MAX, "%sshare/alicehub/xsystem4/%s", base, path);
 				source = SDL_LoadFile(full_path, NULL);
+				if (!source) {
+					snprintf(full_path, PATH_MAX, "%s../share/alicehub/xsystem4/%s", base, path);
+					source = SDL_LoadFile(full_path, NULL);
+				}
+				SDL_free(base);
 			}
 		}
 #endif
-		if (!source)
-			ERROR("Failed to load shader file %s", full_path, strerror(errno));
 	}
 	return source;
 }
 
-GLuint gfx_load_shader_file(const char *path, GLenum type, const char *defines)
+const char *gfx_glsl_preamble(void)
 {
+	return glsl_preamble;
+}
+
+char *gfx_read_shader_source(const char *path)
+{
+	return read_shader_file(path);
+}
+
+GLuint gfx_compile_shader_source(const char *label, GLenum type, const char *defines, const char *body, bool optional)
+{
+	if (!body) {
+		if (!optional)
+			ERROR("Failed to load shader file %s: %s", label, strerror(errno));
+		WARNING("Failed to load optional shader file %s", label);
+		return 0;
+	}
+#ifdef __vita__
+	char *translated = vita_glsl_translate(label, (unsigned)type, defines, body);
+	if (!translated) {
+		if (!optional)
+			ERROR("Failed to translate shader %s for vitaGL", label);
+		WARNING("Failed to translate optional shader %s for vitaGL", label);
+		return 0;
+	}
+	const GLchar *source[1] = { translated };
 	GLint shader_compiled;
-	GLuint shader;
-	const GLchar *source[3] = {
-		glsl_preamble,
-		defines ? defines : "",
-		read_shader_file(path)
-	};
-	shader = glCreateShader(type);
+	GLuint shader = glCreateShader(type);
+	glShaderSource(shader, 1, source, NULL);
+	glCompileShader(shader);
+	free(translated);
+#else
+	const GLchar *source[3] = { glsl_preamble, defines ? defines : "", body };
+	GLint shader_compiled;
+	GLuint shader = glCreateShader(type);
 	glShaderSource(shader, 3, source, NULL);
 	glCompileShader(shader);
+#endif
 	glGetShaderiv(shader, GL_COMPILE_STATUS, &shader_compiled);
 	if (!shader_compiled) {
 		GLint len;
 		glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &len);
-		char *infolog = xmalloc(len + 1);
+		char *infolog = xcalloc(len + 1, 1);
 		glGetShaderInfoLog(shader, len, NULL, infolog);
-		ERROR("Failed to compile shader %s: %s", path, infolog);
+		if (!optional)
+			ERROR("Failed to compile shader %s: %s", label, infolog);
+		WARNING("Failed to compile optional shader %s: %s", label, infolog);
+		free(infolog);
+		glDeleteShader(shader);
+		return 0;
 	}
-	SDL_free((char*)source[2]);
 	return shader;
 }
 
-void gfx_load_shader(struct shader *dst, const char *vertex_shader_path, const char *fragment_shader_path)
+static GLuint load_shader_file(const char *path, GLenum type, const char *defines, bool optional)
 {
-	GLuint program = glCreateProgram();
-	GLuint vertex_shader = gfx_load_shader_file(vertex_shader_path, GL_VERTEX_SHADER, NULL);
-	GLuint fragment_shader = gfx_load_shader_file(fragment_shader_path, GL_FRAGMENT_SHADER, NULL);
-
-	glAttachShader(program, vertex_shader);
-	glAttachShader(program, fragment_shader);
-	glBindAttribLocation(program, 0, "vertex_pos");
-	glBindAttribLocation(program, 1, "vertex_uv");
-	glLinkProgram(program);
-	glDetachShader(program, vertex_shader);
-	glDetachShader(program, fragment_shader);
-	glDeleteShader(vertex_shader);
-	glDeleteShader(fragment_shader);
-
-	GLint link_success;
-	glGetProgramiv(program, GL_LINK_STATUS, &link_success);
-	if (!link_success) {
-		GLint len;
-		glGetProgramiv(program, GL_INFO_LOG_LENGTH, &len);
-		char *infolog = xcalloc(len + 1, 1);
-		glGetProgramInfoLog(program, len, NULL, infolog);
-		ERROR("Failed to link shader %s, %s: %s", vertex_shader_path, fragment_shader_path, infolog);
+	GLchar *body = read_shader_file(path);
+	if (!body) {
+		if (!optional)
+			ERROR("Failed to load shader file %s: %s", path, strerror(errno));
+		WARNING("Failed to load optional shader file %s", path);
+		return 0;
 	}
+	GLuint shader = gfx_compile_shader_source(path, type, defines, body, optional);
+	SDL_free(body);
+	return shader;
+}
+
+GLuint gfx_load_shader_file(const char *path, GLenum type, const char *defines)
+{
+	return load_shader_file(path, type, defines, false);
+}
+
+static bool load_shader_program(struct shader *dst, const char *vertex_shader_path,
+		const char *fragment_shader_path, const char *defines, bool optional)
+{
+	static const struct gfx_shader_attrib default_attribs[] = {
+		{ 0, "vertex_pos" },
+		{ 1, "vertex_uv" },
+	};
+
+	GLuint program = 0;
+	char cache_key[33] = { 0 };
+	bool have_key = false;
+	GLchar *vs_body = NULL;
+	GLchar *fs_body = NULL;
+
+	if (gfx_shader_cache_is_enabled()) {
+		vs_body = read_shader_file(vertex_shader_path);
+		if (!vs_body) {
+			if (!optional)
+				ERROR("Failed to load shader file %s: %s", vertex_shader_path, strerror(errno));
+			WARNING("Failed to load optional shader file %s", vertex_shader_path);
+			return false;
+		}
+		fs_body = read_shader_file(fragment_shader_path);
+		if (!fs_body) {
+			SDL_free(vs_body);
+			if (!optional)
+				ERROR("Failed to load shader file %s: %s", fragment_shader_path, strerror(errno));
+			WARNING("Failed to load optional shader file %s", fragment_shader_path);
+			return false;
+		}
+		const char *vs_parts[3] = { glsl_preamble, "", vs_body };
+		const char *fs_parts[3] = { glsl_preamble, defines ? defines : "", fs_body };
+		have_key = gfx_shader_cache_compute_key(
+			vs_parts, 3, fs_parts, 3, default_attribs, 2, cache_key);
+		if (have_key)
+			program = gfx_shader_cache_load_program(cache_key);
+	}
+
+	if (!program) {
+		GLuint vertex_shader = vs_body
+			? gfx_compile_shader_source(vertex_shader_path, GL_VERTEX_SHADER, NULL, vs_body, optional)
+			: load_shader_file(vertex_shader_path, GL_VERTEX_SHADER, NULL, optional);
+		if (!vertex_shader) {
+			SDL_free(vs_body);
+			SDL_free(fs_body);
+			return false;
+		}
+		GLuint fragment_shader = fs_body
+			? gfx_compile_shader_source(fragment_shader_path, GL_FRAGMENT_SHADER, defines, fs_body, optional)
+			: load_shader_file(fragment_shader_path, GL_FRAGMENT_SHADER, defines, optional);
+		if (!fragment_shader) {
+			glDeleteShader(vertex_shader);
+			SDL_free(vs_body);
+			SDL_free(fs_body);
+			return false;
+		}
+		program = glCreateProgram();
+
+		glAttachShader(program, vertex_shader);
+		glAttachShader(program, fragment_shader);
+		glBindAttribLocation(program, 0, "vertex_pos");
+		glBindAttribLocation(program, 1, "vertex_uv");
+		if (have_key)
+			gfx_shader_cache_prepare_program(program);
+		glLinkProgram(program);
+		glDetachShader(program, vertex_shader);
+		glDetachShader(program, fragment_shader);
+		glDeleteShader(vertex_shader);
+		glDeleteShader(fragment_shader);
+
+		GLint link_success;
+		glGetProgramiv(program, GL_LINK_STATUS, &link_success);
+		if (!link_success) {
+			GLint len;
+			glGetProgramiv(program, GL_INFO_LOG_LENGTH, &len);
+			char *infolog = xcalloc(len + 1, 1);
+			glGetProgramInfoLog(program, len, NULL, infolog);
+			if (!optional)
+				ERROR("Failed to link shader %s, %s: %s", vertex_shader_path, fragment_shader_path, infolog);
+			WARNING("Failed to link optional shader %s: %s", fragment_shader_path, infolog);
+			free(infolog);
+			glDeleteProgram(program);
+			SDL_free(vs_body);
+			SDL_free(fs_body);
+			return false;
+		}
+		if (have_key)
+			gfx_shader_cache_store_program(cache_key, program);
+	}
+
+	SDL_free(vs_body);
+	SDL_free(fs_body);
 
 	dst->program = program;
 	dst->world_transform = glGetUniformLocation(program, "world_transform");
@@ -1198,7 +1722,503 @@ void gfx_load_shader(struct shader *dst, const char *vertex_shader_path, const c
 	dst->texture = glGetUniformLocation(program, "tex");
 	dst->vertex_pos = glGetAttribLocation(program, "vertex_pos");
 	dst->vertex_uv = glGetAttribLocation(program, "vertex_uv");
+#ifdef __vita__
+	dst->vita_tex_size = glGetUniformLocation(program, "vita_tex_size");
+	dst->vita_dst_size = glGetUniformLocation(program, "vita_dst_size");
+#endif
 	dst->prepare = NULL;
+	return true;
+}
+
+void gfx_load_shader(struct shader *dst, const char *vertex_shader_path, const char *fragment_shader_path)
+{
+	load_shader_program(dst, vertex_shader_path, fragment_shader_path, NULL, false);
+}
+
+GLuint gfx_load_inline_shader(const char *label, const char *vs_body, const char *fs_body,
+		const char *const *attribs, int nr_attribs)
+{
+	if (!vs_body || !fs_body)
+		return 0;
+	const char *name = label ? label : "inline";
+	if (nr_attribs < 0)
+		nr_attribs = 0;
+
+	GLuint program = 0;
+	char cache_key[33] = { 0 };
+	bool have_key = false;
+
+	if (gfx_shader_cache_is_enabled()) {
+		struct gfx_shader_attrib stack_attribs[16];
+		struct gfx_shader_attrib *cache_attribs = stack_attribs;
+		if (nr_attribs > 16)
+			cache_attribs = xcalloc((size_t)nr_attribs, sizeof(*cache_attribs));
+		for (int i = 0; i < nr_attribs; i++) {
+			cache_attribs[i].index = (GLuint)i;
+			cache_attribs[i].name = attribs ? attribs[i] : NULL;
+		}
+		const char *vs_parts[3] = { glsl_preamble, name, vs_body };
+		const char *fs_parts[3] = { glsl_preamble, name, fs_body };
+		have_key = gfx_shader_cache_compute_key(
+			vs_parts, 3, fs_parts, 3,
+			nr_attribs > 0 ? cache_attribs : NULL, (size_t)nr_attribs, cache_key);
+		if (cache_attribs != stack_attribs)
+			free(cache_attribs);
+		if (have_key)
+			program = gfx_shader_cache_load_program(cache_key);
+	}
+
+	if (!program) {
+		char vs_label[128], fs_label[128];
+		snprintf(vs_label, sizeof(vs_label), "%s.v", name);
+		snprintf(fs_label, sizeof(fs_label), "%s.f", name);
+		GLuint vertex_shader = gfx_compile_shader_source(vs_label, GL_VERTEX_SHADER, NULL, vs_body, true);
+		if (!vertex_shader)
+			return 0;
+		GLuint fragment_shader = gfx_compile_shader_source(fs_label, GL_FRAGMENT_SHADER, NULL, fs_body, true);
+		if (!fragment_shader) {
+			glDeleteShader(vertex_shader);
+			return 0;
+		}
+		program = glCreateProgram();
+		glAttachShader(program, vertex_shader);
+		glAttachShader(program, fragment_shader);
+		for (int i = 0; i < nr_attribs; i++) {
+			if (attribs && attribs[i])
+				glBindAttribLocation(program, (GLuint)i, attribs[i]);
+		}
+		if (have_key)
+			gfx_shader_cache_prepare_program(program);
+		glLinkProgram(program);
+		glDetachShader(program, vertex_shader);
+		glDetachShader(program, fragment_shader);
+		glDeleteShader(vertex_shader);
+		glDeleteShader(fragment_shader);
+
+		GLint link_success = GL_FALSE;
+		glGetProgramiv(program, GL_LINK_STATUS, &link_success);
+		if (!link_success) {
+			GLint len = 0;
+			glGetProgramiv(program, GL_INFO_LOG_LENGTH, &len);
+			char *infolog = xcalloc((size_t)len + 1, 1);
+			glGetProgramInfoLog(program, len, NULL, infolog);
+			WARNING("Failed to link inline shader %s: %s", name, infolog);
+			free(infolog);
+			glDeleteProgram(program);
+			return 0;
+		}
+		if (have_key)
+			gfx_shader_cache_store_program(cache_key, program);
+	}
+
+	return program;
+}
+
+static void release_upscaler_targets(void)
+{
+	glDeleteFramebuffers(2, upscaler.framebuffers);
+	glDeleteTextures(2, upscaler.textures);
+	memset(upscaler.framebuffers, 0, sizeof(upscaler.framebuffers));
+	memset(upscaler.textures, 0, sizeof(upscaler.textures));
+}
+
+static void release_upscaler(void)
+{
+	if (upscaler.output.program)
+		glDeleteProgram(upscaler.output.program);
+	for (int i = 0; i < 2; i++) {
+		if (upscaler.anime4k_passes[i].program)
+			glDeleteProgram(upscaler.anime4k_passes[i].program);
+	}
+	if (upscaler.framebuffers[0])
+		release_upscaler_targets();
+	memset(&upscaler, 0, sizeof(upscaler));
+}
+
+struct upscaler_override_cfg {
+	bool active;
+	char mode[32];
+	int strength;
+	int deblur;
+	int edge_threshold;
+	int softness;
+	int anti_ring;
+	int vibrance;
+	int gamma_pct;
+	int min_scale_pct;
+};
+
+static SDL_SpinLock upscaler_cfg_lock = 0;
+static struct upscaler_override_cfg upscaler_override = {0};
+static atomic_bool upscaler_reload_requested = false;
+
+static int clamp_upscaler_int(int v, int min_v, int max_v)
+{
+	if (v < min_v)
+		return min_v;
+	if (v > max_v)
+		return max_v;
+	return v;
+}
+
+static int parse_upscaler_env_int(const char *name, int fallback, int min_v, int max_v)
+{
+	const char *raw = SDL_getenv(name);
+	if (!raw || !*raw)
+		return fallback;
+	char *end = NULL;
+	long v = strtol(raw, &end, 10);
+	if (end == raw || *end != '\0')
+		return fallback;
+	return clamp_upscaler_int((int)v, min_v, max_v);
+}
+
+static int resolve_upscaler_int(const struct upscaler_override_cfg *ov, int ov_val,
+		const char *env_name, int fallback, int min_v, int max_v)
+{
+	if (ov && ov->active) {
+		if (ov_val == -1000)
+			return fallback;
+		return clamp_upscaler_int(ov_val, min_v, max_v);
+	}
+	return parse_upscaler_env_int(env_name, fallback, min_v, max_v);
+}
+
+static void cache_upscaler_uniforms(void)
+{
+	GLuint prog = upscaler.output.program;
+	upscaler.strength_uniform = glGetUniformLocation(prog, "u_strength");
+	upscaler.deblur_uniform = glGetUniformLocation(prog, "u_deblur");
+	upscaler.edge_threshold_uniform = glGetUniformLocation(prog, "u_edge_threshold");
+	upscaler.softness_uniform = glGetUniformLocation(prog, "u_softness");
+	upscaler.anti_ring_uniform = glGetUniformLocation(prog, "u_anti_ring");
+	upscaler.vibrance_uniform = glGetUniformLocation(prog, "u_vibrance");
+	upscaler.gamma_uniform = glGetUniformLocation(prog, "u_gamma");
+}
+
+static void bind_upscaler_uniforms(void)
+{
+	if (GFX_UNIFORM_VALID(upscaler.strength_uniform))
+		glUniform1f(upscaler.strength_uniform, upscaler.strength);
+	if (GFX_UNIFORM_VALID(upscaler.deblur_uniform))
+		glUniform1f(upscaler.deblur_uniform, upscaler.deblur);
+	if (GFX_UNIFORM_VALID(upscaler.edge_threshold_uniform))
+		glUniform1f(upscaler.edge_threshold_uniform, upscaler.edge_threshold);
+	if (GFX_UNIFORM_VALID(upscaler.softness_uniform))
+		glUniform1f(upscaler.softness_uniform, upscaler.softness);
+	if (GFX_UNIFORM_VALID(upscaler.anti_ring_uniform))
+		glUniform1f(upscaler.anti_ring_uniform, upscaler.anti_ring);
+	if (GFX_UNIFORM_VALID(upscaler.vibrance_uniform))
+		glUniform1f(upscaler.vibrance_uniform, upscaler.vibrance);
+	if (GFX_UNIFORM_VALID(upscaler.gamma_uniform))
+		glUniform1f(upscaler.gamma_uniform, upscaler.gamma_val);
+}
+
+static enum upscaler_mode resolve_upscaler_target_mode(
+		const struct upscaler_override_cfg *ov, bool *implicit_default_out)
+{
+#ifdef __vita__
+	(void)ov;
+	if (implicit_default_out)
+		*implicit_default_out = false;
+	return UPSCALER_NONE;
+#endif
+	const char *mode = (ov && ov->active) ? ov->mode : SDL_getenv("ALICEHUB_UPSCALER");
+	bool implicit_default = false;
+	if (!mode || !*mode || !strcmp(mode, "default")) {
+#ifdef __EMSCRIPTEN__
+		// Use anti-ringing Lanczos-2 when upscaling onto a HiDPI WebGL2 canvas
+		// so CJK UI text stays crisp instead of bilinearly blurred.
+		mode = "lanczos";
+		implicit_default = true;
+#else
+		if (implicit_default_out)
+			*implicit_default_out = false;
+		return UPSCALER_NONE;
+#endif
+	}
+	if (implicit_default_out)
+		*implicit_default_out = implicit_default;
+	if (!strcmp(mode, "anime4k"))
+		return UPSCALER_ANIME4K;
+	if (!strcmp(mode, "fsr"))
+		return UPSCALER_FSR;
+	if (!strcmp(mode, "cas"))
+		return UPSCALER_CAS;
+	if (!strcmp(mode, "lanczos"))
+		return UPSCALER_LANCZOS;
+	if (!strcmp(mode, "catmull_rom"))
+		return UPSCALER_CATMULL_ROM;
+	if (!strcmp(mode, "xbrz"))
+		return UPSCALER_XBRZ;
+	if (!strcmp(mode, "sharp_bilinear"))
+		return UPSCALER_SHARP_BILINEAR;
+	if (!strcmp(mode, "nearest"))
+		return UPSCALER_NEAREST;
+	return UPSCALER_NONE;
+}
+
+static void apply_upscaler_params(enum upscaler_mode mode,
+		const struct upscaler_override_cfg *ov, bool implicit_default)
+{
+	upscaler.implicit_default = (mode == UPSCALER_LANCZOS) ? implicit_default : false;
+	upscaler.vibrance = implicit_default ? 0.0f
+		: resolve_upscaler_int(ov, ov ? ov->vibrance : -1000, "ALICEHUB_UPSCALER_VIBRANCE", 0, -50, 50) / 100.0f;
+	upscaler.gamma_val = implicit_default ? 1.0f
+		: resolve_upscaler_int(ov, ov ? ov->gamma_pct : -1000, "ALICEHUB_UPSCALER_GAMMA", 100, 70, 130) / 100.0f;
+	upscaler.strength = 0.0f;
+	upscaler.deblur = 0.0f;
+	upscaler.edge_threshold = 0.0f;
+	upscaler.softness = 0.0f;
+	upscaler.anti_ring = 0.0f;
+	upscaler.min_scale_pct = 100;
+
+	switch (mode) {
+	case UPSCALER_ANIME4K:
+		upscaler.strength = resolve_upscaler_int(ov, ov ? ov->strength : -1000, "ALICEHUB_UPSCALER_STRENGTH", 80, 0, 200) / 100.0f;
+		upscaler.deblur = resolve_upscaler_int(ov, ov ? ov->deblur : -1000, "ALICEHUB_UPSCALER_DEBLUR", 0, 0, 100) / 100.0f;
+		upscaler.edge_threshold = resolve_upscaler_int(ov, ov ? ov->edge_threshold : -1000, "ALICEHUB_UPSCALER_EDGE_THRESHOLD", 15, 0, 100) / 100.0f;
+		upscaler.softness = resolve_upscaler_int(ov, ov ? ov->softness : -1000, "ALICEHUB_UPSCALER_SOFTNESS", 0, 0, 100) / 100.0f;
+		upscaler.anti_ring = resolve_upscaler_int(ov, ov ? ov->anti_ring : -1000, "ALICEHUB_UPSCALER_ANTI_RING", 1, 0, 1) ? 1.0f : 0.0f;
+		upscaler.min_scale_pct = resolve_upscaler_int(ov, ov ? ov->min_scale_pct : -1000, "ALICEHUB_UPSCALER_MIN_SCALE", 120, 100, 200);
+		break;
+	case UPSCALER_FSR:
+		upscaler.strength = resolve_upscaler_int(ov, ov ? ov->strength : -1000, "ALICEHUB_UPSCALER_STRENGTH", 85, 0, 200) / 100.0f;
+		upscaler.edge_threshold = resolve_upscaler_int(ov, ov ? ov->edge_threshold : -1000, "ALICEHUB_UPSCALER_EDGE_THRESHOLD", 15, 0, 100) / 100.0f;
+		upscaler.softness = resolve_upscaler_int(ov, ov ? ov->softness : -1000, "ALICEHUB_UPSCALER_SOFTNESS", 0, 0, 100) / 100.0f;
+		upscaler.anti_ring = resolve_upscaler_int(ov, ov ? ov->anti_ring : -1000, "ALICEHUB_UPSCALER_ANTI_RING", 1, 0, 1) ? 1.0f : 0.0f;
+		upscaler.min_scale_pct = resolve_upscaler_int(ov, ov ? ov->min_scale_pct : -1000, "ALICEHUB_UPSCALER_MIN_SCALE", 100, 100, 200);
+		break;
+	case UPSCALER_CAS:
+		upscaler.strength = resolve_upscaler_int(ov, ov ? ov->strength : -1000, "ALICEHUB_UPSCALER_STRENGTH", 75, 0, 200) / 100.0f;
+		upscaler.edge_threshold = resolve_upscaler_int(ov, ov ? ov->edge_threshold : -1000, "ALICEHUB_UPSCALER_EDGE_THRESHOLD", 10, 0, 100) / 100.0f;
+		upscaler.softness = resolve_upscaler_int(ov, ov ? ov->softness : -1000, "ALICEHUB_UPSCALER_SOFTNESS", 0, 0, 100) / 100.0f;
+		upscaler.min_scale_pct = resolve_upscaler_int(ov, ov ? ov->min_scale_pct : -1000, "ALICEHUB_UPSCALER_MIN_SCALE", 100, 100, 200);
+		break;
+	case UPSCALER_LANCZOS:
+		upscaler.strength = implicit_default ? 0.0f
+			: resolve_upscaler_int(ov, ov ? ov->strength : -1000, "ALICEHUB_UPSCALER_STRENGTH", 0, 0, 200) / 100.0f;
+		upscaler.softness = implicit_default ? 0.0f
+			: resolve_upscaler_int(ov, ov ? ov->softness : -1000, "ALICEHUB_UPSCALER_SOFTNESS", 0, 0, 100) / 100.0f;
+		upscaler.anti_ring = implicit_default ? 1.0f
+			: (resolve_upscaler_int(ov, ov ? ov->anti_ring : -1000, "ALICEHUB_UPSCALER_ANTI_RING", 1, 0, 1) ? 1.0f : 0.0f);
+		upscaler.min_scale_pct = implicit_default ? 100
+			: resolve_upscaler_int(ov, ov ? ov->min_scale_pct : -1000, "ALICEHUB_UPSCALER_MIN_SCALE", 100, 100, 200);
+		break;
+	case UPSCALER_CATMULL_ROM:
+		upscaler.strength = resolve_upscaler_int(ov, ov ? ov->strength : -1000, "ALICEHUB_UPSCALER_STRENGTH", 0, 0, 200) / 100.0f;
+		upscaler.softness = resolve_upscaler_int(ov, ov ? ov->softness : -1000, "ALICEHUB_UPSCALER_SOFTNESS", 0, 0, 100) / 100.0f;
+		upscaler.anti_ring = resolve_upscaler_int(ov, ov ? ov->anti_ring : -1000, "ALICEHUB_UPSCALER_ANTI_RING", 1, 0, 1) ? 1.0f : 0.0f;
+		upscaler.min_scale_pct = resolve_upscaler_int(ov, ov ? ov->min_scale_pct : -1000, "ALICEHUB_UPSCALER_MIN_SCALE", 100, 100, 200);
+		break;
+	case UPSCALER_XBRZ:
+		upscaler.strength = resolve_upscaler_int(ov, ov ? ov->strength : -1000, "ALICEHUB_UPSCALER_STRENGTH", 100, 0, 200) / 100.0f;
+		upscaler.edge_threshold = resolve_upscaler_int(ov, ov ? ov->edge_threshold : -1000, "ALICEHUB_UPSCALER_EDGE_THRESHOLD", 20, 0, 100) / 100.0f;
+		upscaler.softness = resolve_upscaler_int(ov, ov ? ov->softness : -1000, "ALICEHUB_UPSCALER_SOFTNESS", 0, 0, 100) / 100.0f;
+		upscaler.min_scale_pct = resolve_upscaler_int(ov, ov ? ov->min_scale_pct : -1000, "ALICEHUB_UPSCALER_MIN_SCALE", 100, 100, 200);
+		break;
+	case UPSCALER_SHARP_BILINEAR:
+		upscaler.softness = resolve_upscaler_int(ov, ov ? ov->softness : -1000, "ALICEHUB_UPSCALER_SOFTNESS", 25, 0, 100) / 100.0f;
+		upscaler.min_scale_pct = resolve_upscaler_int(ov, ov ? ov->min_scale_pct : -1000, "ALICEHUB_UPSCALER_MIN_SCALE", 100, 100, 200);
+		break;
+	case UPSCALER_NEAREST:
+		upscaler.min_scale_pct = resolve_upscaler_int(ov, ov ? ov->min_scale_pct : -1000, "ALICEHUB_UPSCALER_MIN_SCALE", 100, 100, 200);
+		break;
+	case UPSCALER_NONE:
+	default:
+		break;
+	}
+}
+
+static bool upscaler_programs_ready(enum upscaler_mode mode)
+{
+	if (mode == UPSCALER_NONE)
+		return upscaler.mode == UPSCALER_NONE && !upscaler.output.program;
+	if (upscaler.mode != mode || !upscaler.output.program)
+		return false;
+	if (mode == UPSCALER_ANIME4K) {
+		return upscaler.anime4k &&
+			upscaler.anime4k_passes[0].program &&
+			upscaler.anime4k_passes[1].program;
+	}
+	return true;
+}
+
+static void init_upscaler_from_cfg(const struct upscaler_override_cfg *ov)
+{
+	bool implicit_default = false;
+	enum upscaler_mode target_mode = resolve_upscaler_target_mode(ov, &implicit_default);
+	if (target_mode == UPSCALER_NONE)
+		return;
+
+	upscaler.gauss_uniform = -1;
+	upscaler.strength_uniform = -1;
+	upscaler.deblur_uniform = -1;
+	upscaler.edge_threshold_uniform = -1;
+	upscaler.softness_uniform = -1;
+	upscaler.anti_ring_uniform = -1;
+	upscaler.vibrance_uniform = -1;
+	upscaler.gamma_uniform = -1;
+
+	const char *vertex = "shaders/render.v.glsl";
+	switch (target_mode) {
+	case UPSCALER_ANIME4K: {
+		const char *fragment = "shaders/anime4k.f.glsl";
+		if (load_shader_program(&upscaler.anime4k_passes[0], vertex, fragment, "#define ANIME4K_HORIZONTAL\n", true) &&
+		    load_shader_program(&upscaler.anime4k_passes[1], vertex, fragment, "#define ANIME4K_VERTICAL\n", true) &&
+		    load_shader_program(&upscaler.output, vertex, fragment, NULL, true)) {
+			upscaler.gauss_uniform = glGetUniformLocation(upscaler.output.program, "gauss");
+			cache_upscaler_uniforms();
+			upscaler.mode = UPSCALER_ANIME4K;
+			upscaler.anime4k = true;
+			apply_upscaler_params(UPSCALER_ANIME4K, ov, implicit_default);
+		} else {
+			release_upscaler();
+		}
+		break;
+	}
+	case UPSCALER_FSR:
+		if (load_shader_program(&upscaler.output, vertex, "shaders/upscale.f.glsl", "#define FSR\n", true)) {
+			cache_upscaler_uniforms();
+			upscaler.mode = UPSCALER_FSR;
+			apply_upscaler_params(UPSCALER_FSR, ov, implicit_default);
+		} else {
+			release_upscaler();
+		}
+		break;
+	case UPSCALER_CAS:
+		if (load_shader_program(&upscaler.output, vertex, "shaders/upscale.f.glsl", "#define CAS\n", true)) {
+			cache_upscaler_uniforms();
+			upscaler.mode = UPSCALER_CAS;
+			apply_upscaler_params(UPSCALER_CAS, ov, implicit_default);
+		} else {
+			release_upscaler();
+		}
+		break;
+	case UPSCALER_LANCZOS:
+		if (load_shader_program(&upscaler.output, vertex, "shaders/upscale.f.glsl", "#define LANCZOS\n", true)) {
+			cache_upscaler_uniforms();
+			upscaler.mode = UPSCALER_LANCZOS;
+			apply_upscaler_params(UPSCALER_LANCZOS, ov, implicit_default);
+		} else {
+			release_upscaler();
+		}
+		break;
+	case UPSCALER_CATMULL_ROM:
+		if (load_shader_program(&upscaler.output, vertex, "shaders/upscale.f.glsl", "#define CATMULL_ROM\n", true)) {
+			cache_upscaler_uniforms();
+			upscaler.mode = UPSCALER_CATMULL_ROM;
+			apply_upscaler_params(UPSCALER_CATMULL_ROM, ov, implicit_default);
+		} else {
+			release_upscaler();
+		}
+		break;
+	case UPSCALER_XBRZ:
+		if (load_shader_program(&upscaler.output, vertex, "shaders/upscale.f.glsl", "#define XBRZ\n", true)) {
+			cache_upscaler_uniforms();
+			upscaler.mode = UPSCALER_XBRZ;
+			apply_upscaler_params(UPSCALER_XBRZ, ov, implicit_default);
+		} else {
+			release_upscaler();
+		}
+		break;
+	case UPSCALER_SHARP_BILINEAR:
+		if (load_shader_program(&upscaler.output, vertex, "shaders/upscale.f.glsl", "#define SHARP_BILINEAR\n", true)) {
+			cache_upscaler_uniforms();
+			upscaler.mode = UPSCALER_SHARP_BILINEAR;
+			apply_upscaler_params(UPSCALER_SHARP_BILINEAR, ov, implicit_default);
+		} else {
+			release_upscaler();
+		}
+		break;
+	case UPSCALER_NEAREST:
+		if (load_shader_program(&upscaler.output, vertex, "shaders/upscale.f.glsl", NULL, true)) {
+			cache_upscaler_uniforms();
+			upscaler.mode = UPSCALER_NEAREST;
+			apply_upscaler_params(UPSCALER_NEAREST, ov, implicit_default);
+		} else {
+			release_upscaler();
+		}
+		break;
+	case UPSCALER_NONE:
+	default:
+		break;
+	}
+}
+
+static void init_upscaler(void)
+{
+	struct upscaler_override_cfg ov;
+	SDL_AtomicLock(&upscaler_cfg_lock);
+	ov = upscaler_override;
+	SDL_AtomicUnlock(&upscaler_cfg_lock);
+	init_upscaler_from_cfg(&ov);
+}
+
+void gfx_request_upscaler_reload(void)
+{
+	SDL_AtomicLock(&upscaler_cfg_lock);
+	upscaler_override.active = false;
+	SDL_AtomicUnlock(&upscaler_cfg_lock);
+	atomic_store_explicit(&upscaler_reload_requested, true, memory_order_release);
+}
+
+void gfx_set_upscaler_override(const char *mode, int strength, int deblur,
+		int edge_threshold, int softness, int anti_ring,
+		int vibrance, int gamma_pct, int min_scale_pct)
+{
+	SDL_AtomicLock(&upscaler_cfg_lock);
+	upscaler_override.active = true;
+	snprintf(upscaler_override.mode, sizeof(upscaler_override.mode), "%s",
+		(mode && mode[0]) ? mode : "default");
+	upscaler_override.strength = strength;
+	upscaler_override.deblur = deblur;
+	upscaler_override.edge_threshold = edge_threshold;
+	upscaler_override.softness = softness;
+	upscaler_override.anti_ring = anti_ring;
+	upscaler_override.vibrance = vibrance;
+	upscaler_override.gamma_pct = gamma_pct;
+	upscaler_override.min_scale_pct = min_scale_pct;
+	SDL_AtomicUnlock(&upscaler_cfg_lock);
+	atomic_store_explicit(&upscaler_reload_requested, true, memory_order_release);
+}
+
+static bool reload_upscaler_if_pending(void)
+{
+	if (!atomic_load_explicit(&upscaler_reload_requested, memory_order_acquire))
+		return false;
+	if (!gfx_initialized || !ensure_current_gl_context(true))
+		return false;
+	atomic_store_explicit(&upscaler_reload_requested, false, memory_order_release);
+	struct upscaler_override_cfg ov;
+	SDL_AtomicLock(&upscaler_cfg_lock);
+	ov = upscaler_override;
+	SDL_AtomicUnlock(&upscaler_cfg_lock);
+	bool implicit_default = false;
+	enum upscaler_mode target_mode = resolve_upscaler_target_mode(&ov, &implicit_default);
+	if (upscaler_programs_ready(target_mode)) {
+		if (target_mode != UPSCALER_NONE)
+			apply_upscaler_params(target_mode, &ov, implicit_default);
+		return true;
+	}
+	release_upscaler();
+	init_upscaler_from_cfg(&ov);
+	return true;
+}
+
+#ifdef __EMSCRIPTEN__
+static bool apply_pending_display_resize(void);
+#endif
+
+void gfx_service_upscaler_reload(void)
+{
+	bool need_swap = reload_upscaler_if_pending();
+#ifdef __EMSCRIPTEN__
+	if (apply_pending_display_resize())
+		need_swap = true;
+#endif
+	if (need_swap)
+		gfx_swap();
 }
 
 #if defined(USE_GLES) && defined(__linux__)
@@ -1274,10 +2294,24 @@ static bool probe_rgb_fbo_support(void)
 		glDisable(GL_SCISSOR_TEST);
 
 	GLuint tex = 0, copy_tex = 0;
+	GLuint temp_draw_fbo = 0, temp_read_fbo = 0;
+	GLuint draw_fbo = offscreen_draw_fbo;
+	GLuint read_fbo = offscreen_read_fbo;
 	GLenum draw_status = GL_NONE, read_status = GL_NONE, copy_read_status = GL_NONE, err = GL_NO_ERROR;
 	uint8_t px[4] = { 0, 0, 0, 0 };
 	uint8_t copy_px[4] = { 0, 0, 0, 0 };
 	bool ok = false;
+
+	if (!draw_fbo) {
+		glGenFramebuffers(1, &temp_draw_fbo);
+		draw_fbo = temp_draw_fbo;
+	}
+	if (!read_fbo) {
+		glGenFramebuffers(1, &temp_read_fbo);
+		read_fbo = temp_read_fbo;
+	}
+	if (!draw_fbo || !read_fbo)
+		goto done;
 
 	glGenTextures(1, &tex);
 	glBindTexture(GL_TEXTURE_2D, tex);
@@ -1290,7 +2324,7 @@ static bool probe_rgb_fbo_support(void)
 	if (err != GL_NO_ERROR)
 		goto done;
 
-	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, offscreen_draw_fbo);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
 	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
 	draw_status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
 	if (draw_status != GL_FRAMEBUFFER_COMPLETE)
@@ -1300,15 +2334,21 @@ static bool probe_rgb_fbo_support(void)
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	glClearColor(64.f / 255.f, 128.f / 255.f, 192.f / 255.f, 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT);
+#ifdef __vita__
+	glFinish();
+#endif
 	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 
-	glBindFramebuffer(GL_READ_FRAMEBUFFER, offscreen_read_fbo);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
 	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
 	read_status = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
 	if (read_status != GL_FRAMEBUFFER_COMPLETE)
 		goto done;
 
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);
+#ifdef __vita__
+	glFinish();
+#endif
 	glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
 	err = glGetError();
 	if (err != GL_NO_ERROR)
@@ -1322,6 +2362,9 @@ static bool probe_rgb_fbo_support(void)
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+#ifdef __vita__
+	glFinish();
+#endif
 	glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, 4, 4, 0);
 	err = glGetError();
 	if (err != GL_NO_ERROR)
@@ -1332,6 +2375,9 @@ static bool probe_rgb_fbo_support(void)
 	if (copy_read_status != GL_FRAMEBUFFER_COMPLETE)
 		goto done;
 
+#ifdef __vita__
+	glFinish();
+#endif
 	glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, copy_px);
 	err = glGetError();
 	if (err != GL_NO_ERROR)
@@ -1342,16 +2388,24 @@ static bool probe_rgb_fbo_support(void)
 	ok = true;
 
 done:
-	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, offscreen_draw_fbo);
-	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-	glBindFramebuffer(GL_READ_FRAMEBUFFER, offscreen_read_fbo);
-	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+	if (draw_fbo) {
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
+		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+	}
+	if (read_fbo) {
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+	}
 	if (copy_tex)
 		glDeleteTextures(1, &copy_tex);
 	if (tex)
 		glDeleteTextures(1, &tex);
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw_fbo);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read_fbo);
+	if (temp_draw_fbo)
+		glDeleteFramebuffers(1, &temp_draw_fbo);
+	if (temp_read_fbo)
+		glDeleteFramebuffers(1, &temp_read_fbo);
 	glPixelStorei(GL_PACK_ALIGNMENT, prev_pack_align);
 	glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex2d);
 	glActiveTexture((GLenum)prev_active_tex);
@@ -1390,10 +2444,21 @@ static int gl_initialize(void)
 	NOTICE("GLES driver: vendor=%s renderer=%s version=%s", glGetString(GL_VENDOR),
 		glGetString(GL_RENDERER), glGetString(GL_VERSION));
 #endif
+#ifdef ALICEHUB_LINUX
+	{
+		const char *env = SDL_getenv("ALICEHUB_PERF_TELEMETRY_FILE");
+		s_perf_telemetry_enabled = (env && env[0]) ? 1 : 0;
+		const char *renderer = (const char *)glGetString(GL_RENDERER);
+		snprintf(s_cached_gl_renderer, sizeof(s_cached_gl_renderer), "%s", renderer ? renderer : "Unknown");
+		s_cached_gl_renderer_valid = true;
+	}
+#endif
 #if defined(USE_GLES) && defined(__linux__)
 	gl_enable_diagnostics();
 #endif
+	gfx_shader_cache_init();
 	gfx_load_shader(&default_shader, "shaders/render.v.glsl", "shaders/render.f.glsl");
+	init_upscaler();
 
 	const struct gfx_vertex vertex_data[] = {
 		//  x,   y,   z,   w,   u,   v
@@ -1412,9 +2477,19 @@ static int gl_initialize(void)
 	glGenBuffers(1, &sdl.gl.vbo);
 	glBindBuffer(GL_ARRAY_BUFFER, sdl.gl.vbo);
 	glBufferData(GL_ARRAY_BUFFER, sizeof(vertex_data), vertex_data, GL_STATIC_DRAW);
+#ifdef __vita__
+	glGenBuffers(VITA_QUAD_VBO_RING_SIZE, vita_quad_vbos);
+	for (unsigned i = 0; i < VITA_QUAD_VBO_RING_SIZE; i++) {
+		glBindBuffer(GL_ARRAY_BUFFER, vita_quad_vbos[i]);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(struct gfx_vertex) * 4, NULL, GL_DYNAMIC_DRAW);
+	}
+	vita_quad_ring_idx = 0;
+	sdl.gl.quad_vbo = vita_quad_vbos[0];
+#else
 	glGenBuffers(1, &sdl.gl.quad_vbo);
 	glBindBuffer(GL_ARRAY_BUFFER, sdl.gl.quad_vbo);
 	glBufferData(GL_ARRAY_BUFFER, sizeof(struct gfx_vertex) * 4, NULL, GL_DYNAMIC_DRAW);
+#endif
 
 	glGenBuffers(1, &sdl.gl.rect_ibo);
 	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sdl.gl.rect_ibo);
@@ -1433,7 +2508,13 @@ static int gl_initialize(void)
 
 	job_rect_vao = create_job_vao(sdl.gl.vbo, sdl.gl.rect_ibo);
 	job_line_vao = create_job_vao(sdl.gl.vbo, sdl.gl.line_ibo);
+#ifdef __vita__
+	for (unsigned i = 0; i < VITA_QUAD_VBO_RING_SIZE; i++)
+		vita_quad_vaos[i] = create_job_vao(vita_quad_vbos[i], sdl.gl.rect_ibo);
+	job_quad_vao = vita_quad_vaos[0];
+#else
 	job_quad_vao = create_job_vao(sdl.gl.quad_vbo, sdl.gl.rect_ibo);
+#endif
 
 	glGenFramebuffers(1, &offscreen_draw_fbo);
 	glGenFramebuffers(1, &offscreen_read_fbo);
@@ -1518,7 +2599,10 @@ void gfx_trace_resume(const char *phase)
  */
 static void init_window_size(void)
 {
-#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && !defined(__SWITCH__)
+#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && !defined(__SWITCH__) && !defined(__EMSCRIPTEN__) && !defined(ALICEHUB_OHOS) && !defined(__vita__)
+	if (SDL_GetWindowFlags(sdl.window) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP))
+		return;
+
 	int display_id = SDL_GetWindowDisplayIndex(sdl.window);
 	if (display_id < 0)
 		return;
@@ -1557,6 +2641,81 @@ static void init_window_size(void)
 #endif
 }
 
+#ifdef ALICEHUB_WINDOWS
+static void windows_gl_error(char *message, size_t size, const char *reason)
+{
+	const char *renderer = NULL, *version = NULL;
+	if (SDL_GL_GetCurrentContext()) {
+		renderer = (const char *)glGetString(GL_RENDERER);
+		version = (const char *)glGetString(GL_VERSION);
+	}
+	snprintf(message, size,
+		"System 4 requires OpenGL 3.1 or newer with shader and framebuffer support. "
+		"Detected renderer: %s; OpenGL version: %s. %s\n"
+		"Install or update your GPU's OpenGL driver, or place a compatible 64-bit Mesa "
+		"opengl32.dll (llvmpipe) and its companion DLLs next to xsystem4.exe in AliceHub's engines folder.",
+		renderer ? renderer : "unavailable", version ? version : "unavailable", reason);
+}
+
+static void windows_gl_attributes(void)
+{
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+}
+
+static bool windows_gl_ready(char *message, size_t size)
+{
+	glewExperimental = GL_TRUE;
+	GLenum status = glewInit();
+	if (status != GLEW_OK) {
+		windows_gl_error(message, size, (const char *)glewGetErrorString(status));
+		return false;
+	}
+	if (!GLEW_VERSION_3_1 || !glCreateShader || !glShaderSource || !glCompileShader ||
+	    !glCreateProgram || !glLinkProgram || !glGenFramebuffers || !glBindFramebuffer ||
+	    !glFramebufferTexture2D || !glCheckFramebufferStatus || !glBlitFramebuffer ||
+	    !glGenVertexArrays || !glBindVertexArray || !glGenBuffers || !glBufferData) {
+		windows_gl_error(message, size, "Required OpenGL features are unavailable.");
+		return false;
+	}
+	return true;
+}
+
+/* Use the engine's own SDL, GLEW and DLL search path, including a bundled Mesa.
+ * No game, runtime session, audio or save directory is opened by this command. */
+int gfx_check_opengl(void)
+{
+	SDL_SetMainReady();
+	if (SDL_Init(SDL_INIT_VIDEO) < 0) {
+		fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+		return 1;
+	}
+	windows_gl_attributes();
+	SDL_Window *window = SDL_CreateWindow("AliceHub OpenGL", SDL_WINDOWPOS_UNDEFINED,
+		SDL_WINDOWPOS_UNDEFINED, 16, 16, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+	SDL_GLContext context = window ? SDL_GL_CreateContext(window) : NULL;
+	char message[1024];
+	if (!context)
+		windows_gl_error(message, sizeof(message), SDL_GetError());
+	bool ready = context && windows_gl_ready(message, sizeof(message));
+	if (ready) {
+		puts("ALICEHUB_GL_OK");
+	} else {
+		const char *renderer = context ? (const char *)glGetString(GL_RENDERER) : NULL;
+		const char *version = context ? (const char *)glGetString(GL_VERSION) : NULL;
+		printf("ALICEHUB_GL_FAILED\n%s\n%s\n", renderer ? renderer : "", version ? version : "");
+		fprintf(stderr, "%s\n", message);
+	}
+	if (context)
+		SDL_GL_DeleteContext(context);
+	if (window)
+		SDL_DestroyWindow(window);
+	SDL_Quit();
+	return ready ? 0 : 1;
+}
+#endif
+
 static void gfx_create_window_and_context(uint32_t window_flags)
 {
 #if defined(USE_GLES) && defined(__linux__)
@@ -1594,9 +2753,15 @@ static void gfx_create_window_and_context(uint32_t window_flags)
 			continue;
 		}
 #endif
+#ifdef ALICEHUB_WINDOWS
+		char message[1024];
+		windows_gl_error(message, sizeof(message), SDL_GetError());
+		sys_error("%s\n", message);
+#else
 		if (!sdl.window)
 			ERROR("SDL_CreateWindow failed: %s", SDL_GetError());
 		ERROR("SDL_GL_CreateContext failed: %s", SDL_GetError());
+#endif
 	}
 }
 
@@ -1615,14 +2780,56 @@ int gfx_init(void)
 	// normal priority preserves single-finger SDL_TOUCH_MOUSEID events for xsystem4.
 	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
 #endif
+#ifdef ALICEHUB_OHOS
+	SDL_SetMainReady();
+	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
+	SDL_SetHint("SDL_OPENGL_FORCE_SRGB_FRAMEBUFFER", "skip");
+#endif
+#ifdef __vita__
+	if (!vita_has_runtime_shader_compiler()) {
+		ERROR("libshacccg.suprx not found (install via ShaRKBR33D to run System 4 games on PS Vita)");
+	}
+	SDL_setenv("VITA_DISABLE_TOUCH_BACK", "1", 1);
+	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
+	SDL_SetHint("SDL_VITA_TOUCH_MOUSE_DEVICE", "0");
+	vita_configure_vgl_before_context();
+#endif
 
 	uint32_t flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO;
+#ifndef ALICEHUB_OHOS
 	if (config.joypad)
 		flags |= SDL_INIT_GAMECONTROLLER;
+#endif
 	if (SDL_Init(flags) < 0)
 		ERROR("SDL_Init failed: %s", SDL_GetError());
+	atomic_store_explicit(&gfx_sdl_video_active, true, memory_order_release);
 
-#ifdef USE_GLES
+#ifdef ALICEHUB_WINDOWS
+	windows_gl_attributes();
+#elif defined(__vita__)
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
+	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
+#elif defined(USE_GLES)
+#ifdef __EMSCRIPTEN__
+	SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+	SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+	SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+	SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 0);
+	SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+	SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
+	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
+	SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
+#elif defined(ALICEHUB_OHOS)
+	SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+	SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+	SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+	SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
+	SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+	SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
+#endif
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
@@ -1638,18 +2845,42 @@ int gfx_init(void)
 #endif
 
 	sdl.format = SDL_AllocFormat(SDL_PIXELFORMAT_RGBA32);
+#ifdef __EMSCRIPTEN__
+	// Web Player owns canvas layout via ResizeObserver and requests exact
+	// HiDPI drawing-buffer dimensions via gfx_request_display_size(); omitting
+	// SDL_WINDOW_RESIZABLE avoids Emscripten's resize callback shrinking the
+	// drawing buffer back to 1x CSS pixels on high-DPI/mobile screens.
+	uint32_t window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN;
+#else
 	uint32_t window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+#endif
 #ifdef ALICEHUB_IOS
 	window_flags |= SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI;
-#elif defined(__SWITCH__)
+#elif defined(ALICEHUB_OHOS)
+	window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_ALLOW_HIGHDPI;
+#elif defined(__SWITCH__) || defined(__vita__)
 	window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+#else
+#ifdef ALICEHUB_MACOS
+	window_flags |= SDL_WINDOW_ALLOW_HIGHDPI;
+#endif
+	{
+		const char *fs_env = SDL_getenv("ALICEHUB_FULLSCREEN");
+		bool env_fullscreen = fs_env && (!strcmp(fs_env, "1") || !strcmp(fs_env, "true") || !strcmp(fs_env, "on"));
+		if (config.fullscreen || env_fullscreen)
+			window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+	}
 #endif
 	gfx_create_window_and_context(window_flags);
 #ifdef ALICEHUB_IOS
 	alicehub_ios_prepare_window(sdl.window);
 #endif
 
-#if !defined(USE_GLES) && !defined(ALICEHUB_MACOS)
+#if defined(ALICEHUB_WINDOWS)
+	char message[1024];
+	if (!windows_gl_ready(message, sizeof(message)))
+		sys_error("%s\n", message);
+#elif !defined(USE_GLES) && !defined(ALICEHUB_MACOS)
 	glewExperimental = GL_TRUE;
 	GLenum err = glewInit();
 	if (err != GLEW_OK && err != GLEW_ERROR_NO_GLX_DISPLAY)
@@ -1660,19 +2891,200 @@ int gfx_init(void)
 	SDL_GL_SetSwapInterval(wait_vsync ? 1 : 0);
 #ifdef __ANDROID__
 	android_perf_pacing_init();
+#else
+	{
+		const char *target_fps = SDL_getenv("ALICEHUB_TARGET_FPS");
+		if (target_fps && target_fps[0]) {
+			frame_pacer_init(&s_desktop_pacer, target_fps);
+			s_desktop_pacer_active = true;
+		} else {
+			s_desktop_pacer_active = false;
+		}
+	}
 #endif
 	gl_initialize();
 	gfx_draw_init();
 	gfx_set_window_logical_size(config.view_width, config.view_height);
 	init_window_size();
-#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS)
+#if !defined(__ANDROID__) && !defined(ALICEHUB_IOS) && !defined(ALICEHUB_OHOS)
 	atexit(gfx_fini);
 #endif
 	gfx_clear();
 	icon_init();
 	gfx_initialized = true;
+#ifdef ALICEHUB_WINDOWS
+	alicehub_windows_graphics_ready();
+#endif
 	return 0;
 }
+
+#ifdef ALICEHUB_WINDOWS
+static GLuint benchmark_shader(GLenum type, const char *source)
+{
+	GLuint shader = glCreateShader(type);
+	glShaderSource(shader, 1, &source, NULL);
+	glCompileShader(shader);
+	GLint compiled = 0;
+	glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+	if (compiled)
+		return shader;
+	glDeleteShader(shader);
+	return 0;
+}
+
+int gfx_run_render_benchmark(const char *preset, const char *output_path)
+{
+	int width, height, frames, layers;
+	if (!strcmp(preset, "quick")) {
+		width = 854; height = 480; frames = 90; layers = 3;
+	} else if (!strcmp(preset, "standard")) {
+		width = 1280; height = 720; frames = 150; layers = 4;
+	} else if (!strcmp(preset, "high")) {
+		width = 1920; height = 1080; frames = 210; layers = 5;
+	} else {
+		fprintf(stderr, "Unknown render benchmark preset: %s\n", preset);
+		return 2;
+	}
+
+	SDL_SetMainReady();
+	if (SDL_Init(SDL_INIT_VIDEO) < 0) {
+		fprintf(stderr, "Benchmark SDL initialization: %s\n", SDL_GetError());
+		return 1;
+	}
+	windows_gl_attributes();
+	SDL_Window *window = SDL_CreateWindow("AliceHub Render Benchmark", SDL_WINDOWPOS_CENTERED,
+		SDL_WINDOWPOS_CENTERED, width, height, SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN);
+	SDL_GLContext context = window ? SDL_GL_CreateContext(window) : NULL;
+	int status = 1;
+	const char *stage = NULL;
+	char message[1024];
+	if (!context)
+		windows_gl_error(message, sizeof(message), SDL_GetError());
+	if (!context || !windows_gl_ready(message, sizeof(message))) {
+		fprintf(stderr, "%s\n", message);
+		alicehub_switch_set_launch_error(message);
+		goto done;
+	}
+	while (glGetError() != GL_NO_ERROR) {}
+	SDL_GL_SetSwapInterval(effective_wait_vsync(false) ? 1 : 0);
+
+	stage = "benchmark shaders";
+	GLuint vert = benchmark_shader(GL_VERTEX_SHADER,
+		"#version 140\nin vec2 position; uniform vec2 offset; out vec2 uv;\n"
+		"void main(){ uv=position; gl_Position=vec4(position*1.2+offset,0,1); }");
+	GLuint frag = benchmark_shader(GL_FRAGMENT_SHADER,
+		"#version 140\nuniform sampler2D image; uniform float alpha; in vec2 uv; out vec4 color;\n"
+		"void main(){ color=vec4(texture(image,uv).rgb,alpha); }");
+	if (!vert || !frag)
+		goto done;
+	GLuint program = glCreateProgram();
+	glAttachShader(program, vert);
+	glAttachShader(program, frag);
+	glBindAttribLocation(program, 0, "position");
+	glLinkProgram(program);
+	GLint linked = 0;
+	glGetProgramiv(program, GL_LINK_STATUS, &linked);
+	if (!linked)
+		goto done;
+	glUseProgram(program);
+	GLint offset = glGetUniformLocation(program, "offset");
+	GLint alpha = glGetUniformLocation(program, "alpha");
+	glUniform1i(glGetUniformLocation(program, "image"), 0);
+
+	GLuint vao, buffer, texture, fbo, target;
+	const GLfloat quad[] = { 0, 0, 1, 0, 0, 1, 1, 1 };
+	glGenVertexArrays(1, &vao);
+	glBindVertexArray(vao);
+	glGenBuffers(1, &buffer);
+	glBindBuffer(GL_ARRAY_BUFFER, buffer);
+	glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+	glEnableVertexAttribArray(0);
+	unsigned char pixels[64 * 64 * 4];
+	for (unsigned i = 0; i < sizeof(pixels); ++i)
+		pixels[i] = (unsigned char)(i * 17 + i / 31);
+	glGenTextures(1, &texture);
+	glBindTexture(GL_TEXTURE_2D, texture);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+
+	stage = "benchmark framebuffer";
+	bool rgb = probe_rgb_fbo_support();
+	glGenTextures(1, &target);
+	glBindTexture(GL_TEXTURE_2D, target);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, rgb ? GL_RGB8 : GL_RGBA8, width, height,
+		0, rgb ? GL_RGB : GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	glGenFramebuffers(1, &fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+		goto done;
+	glBindTexture(GL_TEXTURE_2D, texture);
+	glViewport(0, 0, width, height);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glClearColor(0.08f, 0.15f, 0.22f, 1.0f);
+	int drawable_w, drawable_h;
+	SDL_GL_GetDrawableSize(window, &drawable_w, &drawable_h);
+	double samples[210], duration = 0, scale = 1000.0 / SDL_GetPerformanceFrequency();
+	for (int frame = -4; frame < frames; ++frame) {
+		SDL_Event event;
+		while (SDL_PollEvent(&event)) {
+			if (event.type == SDL_QUIT)
+				goto done;
+		}
+		Uint64 start = SDL_GetPerformanceCounter();
+		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		glClear(GL_COLOR_BUFFER_BIT);
+		for (int layer = 0; layer < layers; ++layer) {
+			float x = ((frame + 4) * (layer + 3) + 71 * layer) % 97 / 120.0f;
+			float y = ((frame + 4) * (layer + 5) + 43 * layer) % 97 / 120.0f;
+			glUniform2f(offset, x - 1.0f, y - 1.0f);
+			glUniform1f(alpha, 0.46f + layer * 0.08f);
+			glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		}
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+		glBlitFramebuffer(0, 0, width, height, 0, 0, drawable_w, drawable_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		glFinish();
+		SDL_GL_SwapWindow(window);
+		if (frame >= 0) {
+			samples[frame] = (SDL_GetPerformanceCounter() - start) * scale;
+			duration += samples[frame];
+		}
+	}
+	stage = "benchmark rendering";
+	if (glGetError() != GL_NO_ERROR)
+		goto done;
+
+	stage = "benchmark output";
+	FILE *out = output_path ? file_open_utf8(output_path, "wb") : stdout;
+	if (!out)
+		goto done;
+	fputs("{\"backend\":\"native-opengl\",\"engine\":\"xsystem4\",\"renderer\":", out);
+	perf_json_string(out, (const char *)glGetString(GL_RENDERER));
+	fputs(",\"gl_version\":", out);
+	perf_json_string(out, (const char *)glGetString(GL_VERSION));
+	fprintf(out, ",\"preset\":\"%s\",\"width\":%d,\"height\":%d,\"frames\":%d,"
+		"\"duration_ms\":%.6f,\"frame_times_ms\":[", preset, width, height, frames, duration);
+	for (int i = 0; i < frames; ++i)
+		fprintf(out, "%s%.6f", i ? "," : "", samples[i]);
+	fputs("]}\n", out);
+	status = ferror(out) || fflush(out) != 0;
+	if (output_path && fclose(out) != 0)
+		status = 1;
+done:
+	if (status && stage)
+		fprintf(stderr, "Render benchmark failed (%s): %s\n", stage, SDL_GetError());
+	if (context)
+		SDL_GL_DeleteContext(context);
+	if (window)
+		SDL_DestroyWindow(window);
+	SDL_Quit();
+	return status;
+}
+#endif
 
 void gfx_android_fini(void)
 {
@@ -1681,7 +3093,7 @@ void gfx_android_fini(void)
 #endif
 }
 
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 void sact_end_session(void);
 void sprite_end_session(void);
 void scene_end_session(void);
@@ -1691,25 +3103,51 @@ void sengoku_rance_font_end_session(void);
 void movie_end_session(void);
 void system_service_end_session(void);
 #endif
+#ifdef ALICEHUB_OHOS
+__attribute__((visibility("default")))
+void xsystem4_notify_background(bool in_background)
+{
+	/* Lock-free swap guard only; VM/save/audio lifecycle hooks run on the
+	 * engine thread when SDL_APP_WILLENTERBACKGROUND / FOREGROUND is polled. */
+	atomic_store_explicit(&s_ohos_in_background, in_background, memory_order_release);
+}
+#endif
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__) || defined(ALICEHUB_OHOS) || defined(ALICEHUB_IOS)
 void parts_cg_async_shutdown(void);
 #endif
 
 static int viewport_last_display_w = 0, viewport_last_display_h = 0;
 static int viewport_last_logical_w = 0, viewport_last_logical_h = 0;
+#ifdef __EMSCRIPTEN__
+static SDL_SpinLock display_resize_lock = 0;
+static int pending_display_w = 0;
+static int pending_display_h = 0;
+static atomic_bool display_resize_requested = false;
+#endif
 
 void gfx_fini(void)
 {
-#ifdef ALICEHUB_IOS
+	atomic_store_explicit(&gfx_sdl_video_active, false, memory_order_release);
+	SDL_AtomicLock(&upscaler_cfg_lock);
+	memset(&upscaler_override, 0, sizeof(upscaler_override));
+	SDL_AtomicUnlock(&upscaler_cfg_lock);
+	atomic_store_explicit(&upscaler_reload_requested, false, memory_order_release);
+#ifdef ALICEHUB_LINUX
+	s_perf_telemetry_enabled = -1;
+	s_cached_gl_renderer[0] = '\0';
+	s_cached_gl_renderer_valid = false;
+#endif
+#ifdef __EMSCRIPTEN__
+	SDL_AtomicLock(&display_resize_lock);
+	pending_display_w = 0;
+	pending_display_h = 0;
+	SDL_AtomicUnlock(&display_resize_lock);
+	atomic_store_explicit(&display_resize_requested, false, memory_order_release);
+#endif
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	bool quit_sdl = mixer_fini();
-	if (!sdl.gl.context) {
-		movie_end_session();
-		sengoku_rance_font_end_session();
-		system_service_end_session();
-		gfx_font_fini();
-		goto close_sdl;
-	}
+	parts_cg_async_shutdown();
 	effect_end_session();
 	parts_end_session();
 	sact_end_session();
@@ -1723,26 +3161,51 @@ void gfx_fini(void)
 #ifdef __ANDROID__
 	android_perf_pacing_fini();
 #endif
-#ifdef __SWITCH__
+	bool has_ctx = (sdl.gl.context != NULL && SDL_GL_GetCurrentContext() == sdl.gl.context);
+#if defined(__SWITCH__) || defined(__vita__)
 	mixer_switch_fini();
-	parts_cg_async_shutdown();
-	switch_release_frame_fences(true);
 #endif
-	if (job_rect_vao)
-		glDeleteVertexArrays(1, &job_rect_vao);
-	if (job_line_vao)
-		glDeleteVertexArrays(1, &job_line_vao);
-	if (job_quad_vao)
-		glDeleteVertexArrays(1, &job_quad_vao);
+#if defined(__SWITCH__) || defined(__vita__)
+	parts_cg_async_shutdown();
+#endif
+#ifdef __SWITCH__
+	switch_release_frame_fences(has_ctx);
+#endif
+#ifdef __vita__
+	if (has_ctx) {
+		for (unsigned i = 0; i < VITA_QUAD_VBO_RING_SIZE; i++) {
+			if (vita_quad_vaos[i])
+				glDeleteVertexArrays(1, &vita_quad_vaos[i]);
+			if (vita_quad_vbos[i])
+				glDeleteBuffers(1, &vita_quad_vbos[i]);
+		}
+	}
+	memset(vita_quad_vaos, 0, sizeof(vita_quad_vaos));
+	memset(vita_quad_vbos, 0, sizeof(vita_quad_vbos));
+	vita_quad_ring_idx = 0;
+	sdl.gl.quad_vbo = 0;
+	job_quad_vao = 0;
+	vita_reset_fbo_pool(has_ctx);
+#endif
+	if (has_ctx) {
+		if (job_rect_vao)
+			glDeleteVertexArrays(1, &job_rect_vao);
+		if (job_line_vao)
+			glDeleteVertexArrays(1, &job_line_vao);
+		if (job_quad_vao)
+			glDeleteVertexArrays(1, &job_quad_vao);
+	}
 	job_rect_vao = 0;
 	job_line_vao = 0;
 	job_quad_vao = 0;
-	if (offscreen_draw_fbo)
-		glDeleteFramebuffers(1, &offscreen_draw_fbo);
-	if (offscreen_read_fbo)
-		glDeleteFramebuffers(1, &offscreen_read_fbo);
-	if (main_surface_fb)
-		glDeleteFramebuffers(1, &main_surface_fb);
+	if (has_ctx) {
+		if (offscreen_draw_fbo)
+			glDeleteFramebuffers(1, &offscreen_draw_fbo);
+		if (offscreen_read_fbo)
+			glDeleteFramebuffers(1, &offscreen_read_fbo);
+		if (main_surface_fb)
+			glDeleteFramebuffers(1, &main_surface_fb);
+	}
 	offscreen_draw_fbo = 0;
 	offscreen_read_fbo = 0;
 	main_surface_fb = 0;
@@ -1750,9 +3213,35 @@ void gfx_fini(void)
 	offscreen_read_tex = 0;
 	pinned_draw_tex = 0;
 	pinned_draw_bound = false;
+	pinned_draw_depth = 0;
 	rgb_fbo_supported = true;
-	gfx_delete_texture(&main_surface);
-	glDeleteProgram(default_shader.program);
+	if (has_ctx) {
+		gfx_delete_texture(&main_surface);
+	} else {
+		main_surface.handle = 0;
+		main_surface.opaque = false;
+		main_surface.ctx_gen = 0;
+	}
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
+	if (switch_menu_tex.handle && has_ctx)
+		gfx_delete_texture(&switch_menu_tex);
+	memset(&switch_menu_tex, 0, sizeof(switch_menu_tex));
+	switch_menu_surface = NULL;
+#endif
+#ifdef __vita__
+	for (int i = 0; i < 2; i++) {
+		if (vita_cursor_tex[i].handle && has_ctx)
+			gfx_delete_texture(&vita_cursor_tex[i]);
+	}
+	memset(vita_cursor_tex, 0, sizeof(vita_cursor_tex));
+#endif
+	if (has_ctx)
+		release_upscaler();
+	else
+		memset(&upscaler, 0, sizeof(upscaler));
+	if (has_ctx && default_shader.program)
+		glDeleteProgram(default_shader.program);
+	default_shader.program = 0;
 	gfx_release_context_backup();
 	clear_live_textures();
 	free(live_tex_table);
@@ -1765,15 +3254,14 @@ void gfx_fini(void)
 	free(reset_callbacks);
 	reset_callbacks = NULL;
 	nr_reset_callbacks = 0;
-#if defined(ALICEHUB_IOS) || defined(__SWITCH__)
+	post_reset_redraw_cb = NULL;
+#if defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS) || defined(__vita__)
 	if (sdl.gl.context) {
 		SDL_GL_DeleteContext(sdl.gl.context);
 		sdl.gl.context = NULL;
 	}
 #endif
-#ifdef ALICEHUB_IOS
-close_sdl:
-#endif
+	gfx_shader_cache_fini();
 	icon_fini();
 	if (sdl.window) {
 		SDL_DestroyWindow(sdl.window);
@@ -1783,7 +3271,7 @@ close_sdl:
 		SDL_FreeFormat(sdl.format);
 		sdl.format = NULL;
 	}
-#ifdef ALICEHUB_IOS
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
 	memset(&sdl, 0, sizeof(sdl));
 	memset(&default_shader, 0, sizeof(default_shader));
 	memset(&main_surface, 0, sizeof(main_surface));
@@ -1795,13 +3283,24 @@ close_sdl:
 	viewport_last_logical_h = 0;
 	gfx_set_view_offset(0, 0);
 	gfx_initialized = false;
+	gfx_recovering = false;
 	gfx_force_gl_reset = false;
 	gfx_probe_gl_reset = false;
 	gfx_ctx_gen++;
+	frame_rate = 0.0f;
+	fps_timestamp = 0;
+	fps_frame_count = 0;
 	frame_presented_for_update_view = false;
 	last_swap_succeeded = false;
 	in_gfx_swap = false;
 	wait_vsync = true;
+#ifndef __ANDROID__
+	s_desktop_pacer_active = false;
+	memset(&s_desktop_pacer, 0, sizeof(s_desktop_pacer));
+#endif
+#ifdef ALICEHUB_OHOS
+	atomic_store_explicit(&s_ohos_in_background, false, memory_order_release);
+#endif
 	if (!quit_sdl)
 		return;
 #endif
@@ -1825,7 +3324,7 @@ static void main_surface_init(int w, int h)
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-#ifdef USE_GLES
+#if defined(USE_GLES) && !defined(__EMSCRIPTEN__) && !defined(__vita__)
 	if (!rgb_fbo_supported)
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
 #endif
@@ -1866,11 +3365,117 @@ void gfx_set_window_logical_size(int w, int h)
 	viewport_last_display_h = 0;
 	gfx_update_screen_scale();
 	main_surface_init(w, h);
+#ifdef __EMSCRIPTEN__
+	SDL_AtomicLock(&display_resize_lock);
+	bool has_pending = pending_display_w > 0 && pending_display_h > 0;
+	SDL_AtomicUnlock(&display_resize_lock);
+	if (has_pending)
+		atomic_store_explicit(&display_resize_requested, true, memory_order_release);
+	EM_ASM({
+		if (globalThis.xsystem35 && globalThis.xsystem35.shell && globalThis.xsystem35.shell.windowSizeChanged) {
+			globalThis.xsystem35.shell.windowSizeChanged();
+		}
+	});
+#endif
 }
+
+int gfx_get_logical_width(void)
+{
+	return sdl.w > 0 ? sdl.w : config.view_width;
+}
+
+int gfx_get_logical_height(void)
+{
+	return sdl.h > 0 ? sdl.h : config.view_height;
+}
+
+void gfx_request_display_size(int w, int h)
+{
+#ifdef __EMSCRIPTEN__
+	if (w <= 0 || h <= 0)
+		return;
+	SDL_AtomicLock(&display_resize_lock);
+	pending_display_w = w;
+	pending_display_h = h;
+	SDL_AtomicUnlock(&display_resize_lock);
+	atomic_store_explicit(&display_resize_requested, true, memory_order_release);
+#else
+	(void)w;
+	(void)h;
+#endif
+}
+
+#ifdef __EMSCRIPTEN__
+static bool apply_pending_display_resize(void)
+{
+	if (!atomic_load_explicit(&display_resize_requested, memory_order_acquire))
+		return false;
+	if (!gfx_initialized || !sdl.window || sdl.w <= 0 || sdl.h <= 0)
+		return false;
+	SDL_AtomicLock(&display_resize_lock);
+	int req_w = pending_display_w;
+	int req_h = pending_display_h;
+	SDL_AtomicUnlock(&display_resize_lock);
+	atomic_store_explicit(&display_resize_requested, false, memory_order_release);
+	if (req_w <= 0 || req_h <= 0)
+		return false;
+
+	int max_dim = (max_texture_size > 0 && max_texture_size < 3840) ? max_texture_size : 3840;
+	int min_w = sdl.w;
+	int min_h = sdl.h;
+	if (max_dim < min_w)
+		max_dim = min_w;
+	if (max_dim < min_h)
+		max_dim = min_h;
+
+	double scale_w = (double)req_w / (double)sdl.w;
+	double scale_h = (double)req_h / (double)sdl.h;
+	double scale = scale_w < scale_h ? scale_w : scale_h;
+	if (scale < 1.0)
+		scale = 1.0;
+	double max_scale_w = (double)max_dim / (double)sdl.w;
+	double max_scale_h = (double)max_dim / (double)sdl.h;
+	double max_scale = max_scale_w < max_scale_h ? max_scale_w : max_scale_h;
+	if (scale > max_scale)
+		scale = max_scale;
+
+	int target_w = max(min_w, (int)(scale * (double)sdl.w + 0.5));
+	int target_h = max(min_h, (int)(scale * (double)sdl.h + 0.5));
+
+	int cur_w = 0, cur_h = 0;
+	SDL_GL_GetDrawableSize(sdl.window, &cur_w, &cur_h);
+	if (cur_w == target_w && cur_h == target_h)
+		return false;
+
+	// Preserve CSS layout dimensions while SDL_SetWindowSize resizes the
+	// WebGL2 drawing buffer (pixel_ratio == 1.0 keeps mouse/touch coords exact).
+	EM_ASM({
+		var c = Module && Module.canvas;
+		if (c) {
+			Module._alicehubSavedCssW = c.style.width || '';
+			Module._alicehubSavedCssH = c.style.height || '';
+		}
+	});
+	SDL_SetWindowSize(sdl.window, target_w, target_h);
+	EM_ASM({
+		var c = Module && Module.canvas;
+		if (c) {
+			if (Module._alicehubSavedCssW && c.style.width !== Module._alicehubSavedCssW)
+				c.style.width = Module._alicehubSavedCssW;
+			if (Module._alicehubSavedCssH && c.style.height !== Module._alicehubSavedCssH)
+				c.style.height = Module._alicehubSavedCssH;
+		}
+	});
+	viewport_last_display_w = 0;
+	viewport_last_display_h = 0;
+	gfx_update_screen_scale();
+	return true;
+}
+#endif
 
 bool gfx_set_fullscreen(bool enable)
 {
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS) || defined(__vita__)
 	(void)enable;
 	return true;
 #else
@@ -1879,13 +3484,30 @@ bool gfx_set_fullscreen(bool enable)
 		WARNING("Failed to set fullscreen mode: %s", SDL_GetError());
 		return false;
 	}
+#ifdef _WIN32
+	if (!enable) {
+		int display_id = SDL_GetWindowDisplayIndex(sdl.window);
+		SDL_Rect usable;
+		int border_top = 0;
+		int win_x = 0, win_y = 0;
+		if (display_id >= 0 &&
+				SDL_GetDisplayUsableBounds(display_id, &usable) == 0 &&
+				SDL_GetWindowBordersSize(sdl.window, &border_top, NULL, NULL, NULL) == 0) {
+			SDL_GetWindowPosition(sdl.window, &win_x, &win_y);
+			int titlebar_top = win_y - border_top;
+			if (titlebar_top < usable.y || titlebar_top >= usable.y + usable.h) {
+				SDL_SetWindowPosition(sdl.window, win_x, usable.y + border_top);
+			}
+		}
+	}
+#endif
 	return true;
 #endif
 }
 
 bool gfx_is_fullscreen(void)
 {
-#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__)
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || defined(__SWITCH__) || defined(ALICEHUB_OHOS) || defined(__vita__)
 	return true;
 #else
 	return SDL_GetWindowFlags(sdl.window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
@@ -1949,9 +3571,12 @@ static bool effective_wait_vsync(bool requested)
 void gfx_set_wait_vsync(bool wait)
 {
 	wait_vsync = effective_wait_vsync(wait);
+#ifdef __ANDROID__
+	gfx_reset_frame_pacer();
+#else
 	if (gfx_initialized)
 		SDL_GL_SetSwapInterval(wait_vsync ? 1 : 0);
-	gfx_reset_frame_pacer();
+#endif
 }
 
 void gfx_reset_frame_pacer(void)
@@ -1964,6 +3589,11 @@ void gfx_reset_frame_pacer(void)
 	android_apply_render_thread_sched();
 	if (!s_android_in_background && !s_adpf_session)
 		android_adpf_open_session();
+#else
+	s_desktop_pacer.last_end_ns = 0;
+	wait_vsync = effective_wait_vsync(wait_vsync);
+	if (gfx_initialized)
+		SDL_GL_SetSwapInterval(wait_vsync ? 1 : 0);
 #endif
 }
 
@@ -1976,6 +3606,12 @@ void gfx_android_on_background(void)
 	s_adpf_needs_focus_refresh = true;
 	android_adpf_close_session();
 	android_reset_pacer_timestamps();
+	s_consecutive_idle_sleeps = 0;
+	android_set_timerslack_ns(ANDROID_TIMERSLACK_BG_NS);
+#elif defined(ALICEHUB_OHOS)
+	gfx_probe_gl_reset = true;
+	if (ohos_sdl3_has_valid_surface())
+		gfx_prepare_context_backup();
 #endif
 }
 
@@ -1995,6 +3631,12 @@ void gfx_android_on_foreground(void)
 		s_adpf_needs_focus_refresh = false;
 	}
 	android_reset_pacer_timestamps();
+	file_note_fs_mutation();
+#elif defined(ALICEHUB_OHOS)
+	gfx_probe_gl_reset = true;
+	wait_vsync = effective_wait_vsync(wait_vsync);
+	if (gfx_initialized && ohos_sdl3_has_valid_surface())
+		SDL_GL_SetSwapInterval(wait_vsync ? 1 : 0);
 	file_note_fs_mutation();
 #endif
 }
@@ -2078,8 +3720,44 @@ void gfx_android_pump_lifecycle(void)
 #endif
 }
 
+#ifdef __EMSCRIPTEN__
+static uint64_t wasm_vsync_swap_gen = 0;
+
+EM_JS(void, alicehub_wasm_wait_vsync, (void), {
+	if (typeof Module !== 'undefined' && typeof Module.__alicehubPumpWorklet === 'function') {
+		Module.__alicehubPumpWorklet();
+	}
+	return Asyncify.handleSleep(function(wakeUp) {
+		if (typeof document !== 'undefined' && document.hidden) {
+			setTimeout(wakeUp, 50);
+			return;
+		}
+		if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+			var done = false;
+			var timerId = 0;
+			var finish = function() {
+				if (done) return;
+				done = true;
+				if (timerId) clearTimeout(timerId);
+				wakeUp();
+			};
+			timerId = setTimeout(finish, 100);
+			window.requestAnimationFrame(finish);
+		} else {
+			setTimeout(wakeUp, 16);
+		}
+	});
+});
+#endif
+
 void gfx_android_delay(Uint32 ms)
 {
+#ifdef __EMSCRIPTEN__
+	EM_ASM({ if (typeof Module !== 'undefined' && typeof Module.__alicehubPumpWorklet === 'function') Module.__alicehubPumpWorklet(); });
+	emscripten_sleep(ms);
+	mixer_note_main_thread_yield();
+	return;
+#endif
 #ifdef __ANDROID__
 	int64_t t0 = android_monotonic_ns();
 	if (ms > 0 && sys_is_sdl_main_thread()) {
@@ -2105,6 +3783,12 @@ void gfx_android_delay(Uint32 ms)
 
 void gfx_idle_frame_sleep(Uint32 ms)
 {
+#if defined(__ANDROID__) && defined(ANDROID_TIMERSLACK_IDLE_NS)
+	if (s_consecutive_idle_sleeps < ANDROID_IDLE_TIMERSLACK_THRESHOLD)
+		s_consecutive_idle_sleeps++;
+	if (!s_android_in_background && s_consecutive_idle_sleeps >= ANDROID_IDLE_TIMERSLACK_THRESHOLD)
+		android_set_timerslack_ns(ANDROID_TIMERSLACK_IDLE_NS);
+#endif
 	if (ms > 0)
 		gfx_android_delay(ms);
 #ifdef __ANDROID__
@@ -2137,6 +3821,35 @@ static inline bool texture_targets_view(const Texture *t)
 		return true;
 	return false;
 }
+
+#ifdef __ANDROID__
+// Render thread only. At most one sprite-engine wait is redundant per swap.
+// Keep this separate from the UpdateView marker, which may already be consumed.
+bool gfx_consume_high_fps_swap(void)
+{
+	static uint64_t previous;
+	uint64_t current = __atomic_load_n(&android_rendered_frames, __ATOMIC_RELAXED);
+	bool presented = current != previous;
+	previous = current;
+	return presented && last_swap_succeeded && s_pacer.last_end_ns > 0 && s_pacer.fps > 60;
+}
+#endif
+#ifdef __EMSCRIPTEN__
+bool gfx_consume_wasm_vsync_swap(void)
+{
+	static uint64_t previous;
+	uint64_t current = wasm_vsync_swap_gen;
+	bool presented = current != previous;
+	previous = current;
+	return presented && last_swap_succeeded;
+}
+
+void gfx_wasm_wait_vsync(void)
+{
+	alicehub_wasm_wait_vsync();
+	mixer_note_main_thread_yield();
+}
+#endif
 
 void gfx_mark_frame_presented(void)
 {
@@ -2182,15 +3895,15 @@ float gfx_get_frame_rate(void)
 
 static void gfx_update_frame_rate_counter(void)
 {
-	static uint64_t timestamp;
-	static int frame_count;
-
-	frame_count++;
+	fps_frame_count++;
 	uint64_t current_time = SDL_GetTicks64();
-	if (current_time > timestamp + 1000) {
-		frame_rate = frame_count * 1000.f / (current_time - timestamp);
-		timestamp = current_time;
-		frame_count = 0;
+	if (current_time < fps_timestamp) {
+		fps_timestamp = current_time;
+		fps_frame_count = 0;
+	} else if (current_time > fps_timestamp + 1000) {
+		frame_rate = fps_frame_count * 1000.f / (current_time - fps_timestamp);
+		fps_timestamp = current_time;
+		fps_frame_count = 0;
 	}
 }
 
@@ -2198,6 +3911,10 @@ static bool is_app_in_background(void)
 {
 #ifdef __ANDROID__
 	return s_android_in_background;
+#elif defined(ALICEHUB_OHOS)
+	return atomic_load_explicit(&s_ohos_in_background, memory_order_acquire) ||
+	       ohos_sdl3_is_in_background() ||
+	       !ohos_sdl3_has_valid_surface();
 #else
 	return false;
 #endif
@@ -2228,6 +3945,216 @@ static void gfx_refresh_viewport_if_needed(void)
 	}
 }
 
+static bool prepare_anime4k_targets(int width, int height)
+{
+	if (upscaler.width == width && upscaler.height == height)
+		return upscaler.framebuffers[0] != 0;
+
+	release_upscaler_targets();
+	upscaler.width = width;
+	upscaler.height = height;
+
+	glActiveTexture(GL_TEXTURE0);
+	glGenTextures(2, upscaler.textures);
+	glGenFramebuffers(2, upscaler.framebuffers);
+	for (int i = 0; i < 2; i++) {
+		glBindTexture(GL_TEXTURE_2D, upscaler.textures[i]);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, upscaler.framebuffers[i]);
+		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, upscaler.textures[i], 0);
+		if (!upscaler.textures[i] || !upscaler.framebuffers[i] ||
+		    glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+			WARNING("Anime4K intermediate framebuffer unavailable at %dx%d", width, height);
+			release_upscaler_targets();
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool upscaler_meets_scale(const GLint viewport[4], const Texture *source)
+{
+	int pct = upscaler.min_scale_pct > 0 ? upscaler.min_scale_pct : 100;
+#ifdef __EMSCRIPTEN__
+	if (upscaler.implicit_default)
+		return viewport[2] > source->w || viewport[3] > source->h;
+	// In WebGL, allow explicit shaders (Anime4K / CAS / FSR / Lanczos / tone)
+	// to run even at 1.0x when min_scale_pct <= 100.
+	if (pct <= 100)
+		return viewport[2] >= source->w && viewport[3] >= source->h;
+#endif
+	if (!upscaler.anime4k && pct <= 100)
+		return viewport[2] > source->w || viewport[3] > source->h;
+	return (int64_t)viewport[2] * 100 > (int64_t)source->w * pct &&
+	       (int64_t)viewport[3] * 100 > (int64_t)source->h * pct;
+}
+
+static void invalidate_draw_color_attachment0(void)
+{
+	static const GLenum attachment = GL_COLOR_ATTACHMENT0;
+#if defined(USE_GLES) && (defined(GL_ES_VERSION_3_0) || defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS))
+	glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &attachment);
+#elif defined(GL_VERSION_4_3) || defined(GL_ARB_invalidate_subdata)
+	if (glInvalidateFramebuffer)
+		glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &attachment);
+#else
+	(void)attachment;
+#endif
+}
+
+static void render_game_view(struct gfx_render_job *job, const Texture *source)
+{
+	if (!upscaler.output.program || source->w <= 0 || source->h <= 0) {
+		gfx_render(job);
+		return;
+	}
+
+	GLint viewport[4] = { sdl.viewport.x, sdl.viewport.y, sdl.viewport.w, sdl.viewport.h };
+#ifdef ALICEHUB_IOS
+	// The UIKit viewport is in drawable pixels, unlike the logical SDL viewport.
+	glGetIntegerv(GL_VIEWPORT, viewport);
+#endif
+	if (!upscaler_meets_scale(viewport, source)) {
+		gfx_render(job);
+		return;
+	}
+
+	if (!upscaler.anime4k) {
+		job->shader = &upscaler.output;
+		gfx_prepare_job(job);
+		bind_upscaler_uniforms();
+		gfx_run_job(job);
+		return;
+	}
+
+	GLint drawable = 0;
+#ifdef ALICEHUB_IOS
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawable);
+#endif
+	if (!prepare_anime4k_targets(source->w, source->h)) {
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawable);
+		gfx_render(job);
+		return;
+	}
+
+	static mat4 identity = GLM_MAT4_IDENTITY_INIT;
+	struct gfx_render_job pass = *job;
+	pass.world_transform = identity[0];
+	glViewport(0, 0, source->w, source->h);
+	for (int i = 0; i < 2; i++) {
+		pass.shader = &upscaler.anime4k_passes[i];
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, upscaler.framebuffers[i]);
+		invalidate_draw_color_attachment0();
+		gfx_render(&pass);
+		pass.texture = upscaler.textures[i];
+	}
+
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawable);
+	glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+	job->shader = &upscaler.output;
+	gfx_prepare_job(job);
+	glActiveTexture(GL_TEXTURE1);
+	glBindTexture(GL_TEXTURE_2D, upscaler.textures[1]);
+	if (GFX_UNIFORM_VALID(upscaler.gauss_uniform))
+		glUniform1i(upscaler.gauss_uniform, 1);
+	bind_upscaler_uniforms();
+	gfx_run_job(job);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	glActiveTexture(GL_TEXTURE0);
+}
+
+#ifdef __vita__
+static void draw_switch_cursor(void)
+{
+	float norm_x = 0.0f, norm_y = 0.0f;
+	bool clicking = false;
+	if (!input_get_switch_cursor(&norm_x, &norm_y, &clicking))
+		return;
+	if (!sdl.window || sdl.viewport.w <= 0 || sdl.viewport.h <= 0)
+		return;
+	int width = 0, height = 0;
+	SDL_GL_GetDrawableSize(sdl.window, &width, &height);
+	if (width <= 0 || height <= 0)
+		return;
+	if (norm_x < 0.0f) norm_x = 0.0f;
+	if (norm_x > 1.0f) norm_x = 1.0f;
+	if (norm_y < 0.0f) norm_y = 0.0f;
+	if (norm_y > 1.0f) norm_y = 1.0f;
+	int cx = sdl.viewport.x + (int)(norm_x * max(1, sdl.viewport.w - 1));
+	int cy = sdl.viewport.y + (int)(norm_y * max(1, sdl.viewport.h - 1));
+	static const uint16_t outline[16] = {
+		0x0001, 0x0003, 0x0007, 0x000f,
+		0x001f, 0x003f, 0x007f, 0x00ff,
+		0x01ff, 0x03ff, 0x07ff, 0x007f,
+		0x00f7, 0x00f3, 0x01e0, 0x00c0,
+	};
+	static const uint16_t fill[16] = {
+		0x0000, 0x0000, 0x0002, 0x0006,
+		0x000e, 0x001e, 0x003e, 0x007e,
+		0x00fe, 0x01fe, 0x003e, 0x0036,
+		0x0062, 0x0060, 0x00c0, 0x0000,
+	};
+	SDL_Color border = { 20, 24, 34, 255 };
+	SDL_Color inner = clicking ? (SDL_Color){ 127, 206, 255, 255 } : (SDL_Color){ 248, 250, 255, 255 };
+	int slot = clicking ? 1 : 0;
+	Texture *tex = &vita_cursor_tex[slot];
+	if (!tex->handle || tex->ctx_gen != gfx_ctx_gen) {
+		if (tex->handle && tex->ctx_gen == gfx_ctx_gen)
+			gfx_delete_texture(tex);
+		else
+			memset(tex, 0, sizeof(*tex));
+		uint8_t rgba[16 * 16 * 4];
+		memset(rgba, 0, sizeof(rgba));
+		for (int row = 0; row < 16; row++) {
+			for (int col = 0; col < 16; col++) {
+				uint8_t *px = &rgba[(row * 16 + col) * 4];
+				if (fill[row] & (1u << col)) {
+					px[0] = inner.r; px[1] = inner.g; px[2] = inner.b; px[3] = 255;
+				} else if (outline[row] & (1u << col)) {
+					px[0] = border.r; px[1] = border.g; px[2] = border.b; px[3] = 255;
+				}
+			}
+		}
+		gfx_init_texture_with_pixels(tex, 16, 16, rgba);
+		if (!tex->handle)
+			return;
+		glBindTexture(GL_TEXTURE_2D, tex->handle);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glBindTexture(GL_TEXTURE_2D, 0);
+	}
+	int scale = max(1, (height + 180) / 360);
+	GLint prev_vp[4];
+	glGetIntegerv(GL_VIEWPORT, prev_vp);
+	glViewport(0, 0, width, height);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	mat4 wt = WORLD_TRANSFORM((float)(16 * scale), (float)(16 * scale), (float)cx, (float)cy);
+	mat4 vt = MAT4(
+		2.0f / (float)width,  0.0f,                  0.0f, -1.0f,
+		0.0f,                -2.0f / (float)height,  0.0f,  1.0f,
+		0.0f,                 0.0f,                  1.0f,  0.0f,
+		0.0f,                 0.0f,                  0.0f,  1.0f);
+	struct gfx_render_job job = {
+		.shader = &default_shader,
+		.shape = GFX_RECTANGLE,
+		.texture = tex->handle,
+		.world_transform = wt[0],
+		.view_transform = vt[0],
+		.data = tex,
+	};
+	bool prev_in_swap = in_gfx_swap;
+	in_gfx_swap = true;
+	gfx_render(&job);
+	in_gfx_swap = prev_in_swap;
+	glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+}
+#endif
+
 void gfx_swap(void)
 {
 	last_swap_succeeded = false;
@@ -2243,15 +4170,27 @@ void gfx_swap(void)
 #ifdef __ANDROID__
 	if (s_android_in_background)
 		return;
+#elif defined(ALICEHUB_OHOS)
+	if (atomic_load_explicit(&s_ohos_in_background, memory_order_acquire) ||
+	    ohos_sdl3_is_in_background() ||
+	    !ohos_sdl3_has_valid_surface())
+		return;
 #endif
 	gfx_recover_gl_if_needed();
 #ifdef __ANDROID__
 	if (!android_has_bound_draw_surface())
 		return;
+#elif defined(ALICEHUB_OHOS)
+	if (!ohos_sdl3_has_valid_surface())
+		return;
 #endif
 	if (!SDL_GL_GetCurrentContext() || !default_shader.program ||
 	    !main_surface_fb || !main_surface.handle)
 		return;
+	reload_upscaler_if_pending();
+#ifdef __EMSCRIPTEN__
+	apply_pending_display_resize();
+#endif
 	if (!view)
 		view = &main_surface;
 	else if (view != &main_surface && !gfx_remap_texture(view))
@@ -2259,9 +4198,16 @@ void gfx_swap(void)
 	gfx_refresh_viewport_if_needed();
 	if (sdl.viewport.w <= 0 || sdl.viewport.h <= 0)
 		return;
+#if defined(__ANDROID__) && defined(ANDROID_TIMERSLACK_ACTIVE_NS)
+	s_consecutive_idle_sleeps = 0;
+	android_set_timerslack_ns(ANDROID_TIMERSLACK_ACTIVE_NS);
+#endif
 	pinned_draw_tex = 0;
 	pinned_draw_bound = false;
 	pinned_draw_depth = 0;
+#ifdef __vita__
+	pinned_draw_fbo = 0;
+#endif
 #ifdef ALICEHUB_IOS
 	alicehub_ios_bind_drawable(sdl.window, &sdl.viewport);
 #else
@@ -2305,7 +4251,10 @@ void gfx_swap(void)
 	}
 #endif
 	glDisable(GL_BLEND);
-	gfx_render(&job);
+	if (job.data == view)
+		render_game_view(&job, view);
+	else
+		gfx_render(&job);
 	glEnable(GL_BLEND);
 	in_gfx_swap = false;
 	frame_presented_for_update_view = false;
@@ -2326,9 +4275,9 @@ void gfx_swap(void)
 		}
 		if (actual_ns < 500000LL)
 			actual_ns = 500000LL;
-		else if (actual_ns > 20000000LL)
-			actual_ns = 20000000LL;
-		if (actual_ns >= 10500000LL ||
+		else if (actual_ns > s_pacer.period_ns * 2)
+			actual_ns = s_pacer.period_ns * 2;
+		if (actual_ns >= s_pacer.period_ns * 5 / 8 ||
 		    (work_end_ns - s_last_adpf_report_ns) >= s_adpf_min_interval_ns) {
 			s_pfn_adpf_report(s_adpf_session, actual_ns);
 			s_last_adpf_report_ns = work_end_ns;
@@ -2336,38 +4285,21 @@ void gfx_swap(void)
 	}
 	s_frame_sleep_ns = 0;
 
-	if (wait_vsync && s_last_frame_end_ns > 0 &&
+	if (wait_vsync && s_pacer.last_end_ns > 0 &&
 	    s_pfn_egl_pres_time && s_pfn_egl_cur_dpy && s_pfn_egl_cur_surf) {
-		/*
-		 * Only hint presentation time on >=105Hz panels (e.g. 120Hz/144Hz that
-		 * did not switch to 60Hz). Use +12.0ms so it skips the +8.33ms intermediate
-		 * 120Hz VSync while keeping ~4.7ms headroom before SurfaceFlinger's 16.67ms
-		 * latch window. On 60Hz/90Hz panels, a future timestamp misses VSync and
-		 * halves output to 30fps/45fps.
-		 */
-		static int s_cached_disp_idx = -2;
-		static int s_cached_vp_w = -1;
-		static int s_cached_vp_h = -1;
-		static int64_t s_cached_hz_ts = 0;
-		static bool s_cached_high_hz = false;
-		int disp_idx = sdl.window ? SDL_GetWindowDisplayIndex(sdl.window) : -1;
-		if (disp_idx != s_cached_disp_idx || sdl.viewport.w != s_cached_vp_w ||
-		    sdl.viewport.h != s_cached_vp_h || (work_end_ns - s_cached_hz_ts) >= 2000000000LL) {
+		if (!s_refresh_check_ns || work_end_ns - s_refresh_check_ns >= 2000000000LL) {
+			int display = sdl.window ? SDL_GetWindowDisplayIndex(sdl.window) : -1;
 			SDL_DisplayMode dm;
-			s_cached_high_hz = (disp_idx >= 0 && SDL_GetCurrentDisplayMode(disp_idx, &dm) == 0 && dm.refresh_rate >= 105);
-			s_cached_disp_idx = disp_idx;
-			s_cached_vp_w = sdl.viewport.w;
-			s_cached_vp_h = sdl.viewport.h;
-			s_cached_hz_ts = work_end_ns;
+			s_refresh_hz = display >= 0 && SDL_GetCurrentDisplayMode(display, &dm) == 0
+				? dm.refresh_rate : 0;
+			s_refresh_check_ns = work_end_ns;
 		}
-		if (s_cached_high_hz) {
-			int64_t present_ns = s_last_frame_end_ns + 12000000LL;
-			if (present_ns > work_end_ns && (present_ns - work_end_ns) < 25000000LL) {
-				void *dpy = s_pfn_egl_cur_dpy();
-				void *surf = dpy ? s_pfn_egl_cur_surf(EGL_DRAW_SURFACE_ENUM) : NULL;
-				if (dpy && surf)
-					s_pfn_egl_pres_time(dpy, surf, present_ns);
-			}
+		int64_t present_ns = frame_pacer_presentation(&s_pacer, s_refresh_hz, work_end_ns);
+		if (present_ns) {
+			void *dpy = s_pfn_egl_cur_dpy();
+			void *surf = dpy ? s_pfn_egl_cur_surf(EGL_DRAW_SURFACE_ENUM) : NULL;
+			if (dpy && surf)
+				s_pfn_egl_pres_time(dpy, surf, present_ns);
 		}
 	}
 #endif
@@ -2380,13 +4312,15 @@ void gfx_swap(void)
 #if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 		draw_switch_controls();
 #endif
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 		draw_switch_cursor();
 #endif
 	}
 #endif
 #ifdef __ANDROID__
 	static int swap_retry_depth = 0;
+	if (!swap_retry_depth)
+		frame_pacer_before_swap(&s_pacer, wait_vsync);
 	SDL_ClearError();
 	SDL_GL_SwapWindow(sdl.window);
 	const char *swap_err = SDL_GetError();
@@ -2442,15 +4376,40 @@ void gfx_swap(void)
 	if ((backup_tex_list || has_backup_main_surface) && !is_app_in_background())
 		gfx_release_context_backup();
 #else
+	if (s_desktop_pacer_active)
+		frame_pacer_before_swap(&s_desktop_pacer, wait_vsync);
 	SDL_GL_SwapWindow(sdl.window);
+#ifdef __EMSCRIPTEN__
+	alicehub_wasm_wait_vsync();
+	wasm_vsync_swap_gen++;
+	mixer_note_main_thread_yield();
+#endif
+#ifdef ALICEHUB_LINUX
+	if (s_perf_telemetry_enabled < 0) {
+		const char *env = SDL_getenv("ALICEHUB_PERF_TELEMETRY_FILE");
+		s_perf_telemetry_enabled = (env && env[0]) ? 1 : 0;
+	}
+	if (s_perf_telemetry_enabled > 0) {
+		if (!s_cached_gl_renderer_valid) {
+			const char *renderer = (const char *)glGetString(GL_RENDERER);
+			snprintf(s_cached_gl_renderer, sizeof(s_cached_gl_renderer), "%s", renderer ? renderer : "Unknown");
+			s_cached_gl_renderer_valid = true;
+		}
+		perf_record_present("xsystem4", s_cached_gl_renderer);
+	}
+#endif
+	if (s_desktop_pacer_active)
+		frame_pacer_after_swap(&s_desktop_pacer, wait_vsync, android_monotonic_ns());
 	last_swap_succeeded = true;
 	if ((backup_tex_list || has_backup_main_surface) && !is_app_in_background())
 		gfx_release_context_backup();
 #endif
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 	switch_swap_gen++;
 	if (!switch_cursor_swap_in_progress)
 		switch_last_scene_swap_tick = SDL_GetTicks();
+#endif
+#ifdef __SWITCH__
 	/* Bound GPU queue depth to 2 frames so stock 307.2 MHz Switch GPU drains Nouveau BOs. */
 	unsigned fslot = switch_frame_fence_slot;
 	if (switch_frame_fences[fslot]) {
@@ -2462,6 +4421,9 @@ void gfx_swap(void)
 	switch_frame_fences[fslot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 	switch_frame_fence_slot = (fslot + 1u) % SWITCH_FRAME_FENCE_SLOTS;
 #endif
+#ifdef __vita__
+	vita_rt_purge_count = 0;
+#endif
 #ifdef __ANDROID__
 	if (trace_swap)
 		trace_resume_gl_state("swap.end");
@@ -2469,28 +4431,9 @@ void gfx_swap(void)
 
 #ifdef __ANDROID__
 	int64_t after_swap_ns = android_monotonic_ns();
-	if (wait_vsync && after_swap_ns > 0) {
-		int64_t target_end_ns = (s_last_frame_end_ns > 0)
-			? (s_last_frame_end_ns + ANDROID_FRAME_PERIOD_NS) : 0;
-		if (target_end_ns > after_swap_ns + 300000LL &&
-		    (target_end_ns - after_swap_ns) < 17000000LL) {
-			struct timespec ts = {
-				.tv_sec  = (time_t)(target_end_ns / 1000000000LL),
-				.tv_nsec = (long)(target_end_ns % 1000000000LL),
-			};
-			while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {
-			}
-			after_swap_ns = android_monotonic_ns();
-		}
-		if (target_end_ns > 0 && after_swap_ns >= target_end_ns &&
-		    (after_swap_ns - target_end_ns) < 1500000LL)
-			s_last_frame_end_ns = target_end_ns;
-		else
-			s_last_frame_end_ns = after_swap_ns;
-	} else {
-		s_last_frame_end_ns = 0;
-	}
-	s_work_start_ns = after_swap_ns;
+	last_swap_ns = after_swap_ns;
+	frame_stats_record(after_swap_ns);
+	s_work_start_ns = frame_pacer_after_swap(&s_pacer, wait_vsync, after_swap_ns);
 	s_work_cputime_start_ns = android_thread_cputime_ns();
 	s_frame_sleep_ns = 0;
 #endif
@@ -2511,17 +4454,34 @@ void gfx_swap(void)
 bool gfx_switch_menu_present(void *context, SDL_Surface *panel)
 {
 	(void)context;
+	if (!panel || !panel->pixels || panel->w <= 0 || panel->h <= 0)
+		return false;
 	if (!gfx_initialized || !ensure_current_gl_context(true))
 		return false;
-	Texture texture = {0};
-	gfx_init_texture_with_pixels(&texture, panel->w, panel->h, panel->pixels);
-	if (!texture.handle)
-		return false;
-	texture.opaque = true;
-	switch_menu_surface = &texture;
+	if (switch_menu_tex.handle &&
+	    switch_menu_tex.ctx_gen == gfx_ctx_gen &&
+	    switch_menu_tex.w == panel->w &&
+	    switch_menu_tex.h == panel->h) {
+		glBindTexture(GL_TEXTURE_2D, switch_menu_tex.handle);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, panel->w, panel->h,
+			GL_RGBA, GL_UNSIGNED_BYTE, panel->pixels);
+		glBindTexture(GL_TEXTURE_2D, 0);
+	} else {
+		if (switch_menu_tex.handle) {
+			if (switch_menu_tex.ctx_gen == gfx_ctx_gen)
+				gfx_delete_texture(&switch_menu_tex);
+			else
+				memset(&switch_menu_tex, 0, sizeof(switch_menu_tex));
+		}
+		gfx_init_texture_with_pixels(&switch_menu_tex, panel->w, panel->h, panel->pixels);
+		if (!switch_menu_tex.handle)
+			return false;
+		set_live_texture_uniform_alpha(switch_menu_tex.handle, true);
+		switch_menu_tex.opaque = true;
+	}
+	switch_menu_surface = &switch_menu_tex;
 	gfx_swap();
 	switch_menu_surface = NULL;
-	gfx_delete_texture(&texture);
 	return true;
 }
 
@@ -2534,6 +4494,17 @@ bool gfx_switch_menu_capture(void *context, const char *path)
 	return gfx_save_texture(texture, path, ALCG_PNG) != 0;
 }
 #endif
+
+bool gfx_save_clean_screenshot(const char *path)
+{
+	if (!path || !path[0] || !gfx_initialized || !ensure_current_gl_context(true))
+		return false;
+	Texture *texture = view ? view : &main_surface;
+	if (!texture || (!gfx_remap_texture(texture) && !texture->handle) ||
+	    texture->w <= 0 || texture->h <= 0)
+		return false;
+	return gfx_save_texture(texture, path, ALCG_PNG) != 0;
+}
 
 // SDL can recreate Android's EGL window surface while retaining the GL context
 // and our last composited frame. RESTORED does not imply EXPOSED in SDL2, so a
@@ -2591,7 +4562,7 @@ static GLenum upload_backup_entry(const struct backup_tex_entry *b, GLuint handl
 	} else {
 		glTexImage2D(GL_TEXTURE_2D, 0, fmt, b->w, b->h, 0, fmt, GL_UNSIGNED_BYTE, b->pixels);
 	}
-#ifdef USE_GLES
+#if defined(USE_GLES) && !defined(__EMSCRIPTEN__) && !defined(__vita__)
 	if (!rgb_fbo_supported && b->rgb_only)
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
 #endif
@@ -2611,6 +4582,9 @@ bool gfx_release_context_backup_if_ready(void)
 		return false;
 #ifdef __ANDROID__
 	if (!last_swap_succeeded || !android_has_bound_draw_surface())
+		return false;
+#elif defined(ALICEHUB_OHOS)
+	if (!last_swap_succeeded || !ohos_sdl3_has_valid_surface())
 		return false;
 #endif
 	SDL_GLContext current = ensure_current_gl_context(false);
@@ -2644,6 +4618,14 @@ bool gfx_recover_gl_if_needed(void)
 	clear_live_textures();
 
 	memset(&default_shader, 0, sizeof(default_shader));
+	memset(&upscaler, 0, sizeof(upscaler));
+#if defined(ALICEHUB_RUNTIME_MENU) || defined(__SWITCH__)
+	memset(&switch_menu_tex, 0, sizeof(switch_menu_tex));
+	switch_menu_surface = NULL;
+#endif
+#ifdef __vita__
+	memset(vita_cursor_tex, 0, sizeof(vita_cursor_tex));
+#endif
 	sdl.gl.vao = 0;
 	sdl.gl.vbo = 0;
 	sdl.gl.quad_vbo = 0;
@@ -2652,6 +4634,12 @@ bool gfx_recover_gl_if_needed(void)
 	job_rect_vao = 0;
 	job_line_vao = 0;
 	job_quad_vao = 0;
+#ifdef __vita__
+	memset(vita_quad_vaos, 0, sizeof(vita_quad_vaos));
+	memset(vita_quad_vbos, 0, sizeof(vita_quad_vbos));
+	vita_quad_ring_idx = 0;
+	vita_reset_fbo_pool(false);
+#endif
 #ifdef __SWITCH__
 	switch_release_frame_fences(false);
 #endif
@@ -2670,12 +4658,14 @@ bool gfx_recover_gl_if_needed(void)
 	main_surface.handle = 0;
 	main_surface.ctx_gen = 0;
 
+	bool restored_main_surface = false;
 	gl_initialize();
 	if (mw > 0 && mh > 0) {
 		main_surface_init(mw, mh);
 		if (has_backup_main_surface && backup_main_surface.pixels &&
 		    backup_main_surface.w == mw && backup_main_surface.h == mh) {
 			upload_backup_entry(&backup_main_surface, main_surface.handle);
+			restored_main_surface = true;
 		} else {
 			glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
 			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -2693,8 +4683,11 @@ bool gfx_recover_gl_if_needed(void)
 		glGenTextures(1, &new_handle);
 		GLenum tracked_fmt = upload_backup_entry(b, new_handle);
 		track_live_texture(new_handle, b->w, b->h, tracked_fmt, false, b->rgb_only);
+		struct tracked_tex_entry *live = find_live_texture(new_handle);
+		if (live)
+			live->backup_priority = b->backup_priority;
 		if (!b->rgb_only && b->internal_format == GL_RGBA && b->pixels)
-			build_alpha_mask_from_bytes(find_live_texture(new_handle), b->pixels + 3, 4, NULL);
+			build_alpha_mask_from_bytes(live, b->pixels + 3, 4, NULL);
 		remap_insert(prev_gen, b->old_handle, gfx_ctx_gen, new_handle);
 	}
 	// Advance pre-existing multi-reset remap chains using the new mappings.
@@ -2720,7 +4713,14 @@ bool gfx_recover_gl_if_needed(void)
 	if (sdl.w > 0 && sdl.h > 0)
 		glViewport(0, 0, sdl.w, sdl.h);
 	apply_draw_target_color_mask(main_surface.handle);
-#ifdef __ANDROID__
+	if (!restored_main_surface && post_reset_redraw_cb && main_surface.handle && main_surface_fb) {
+		post_reset_redraw_cb();
+		glBindFramebuffer(GL_FRAMEBUFFER, main_surface_fb);
+		if (sdl.w > 0 && sdl.h > 0)
+			glViewport(0, 0, sdl.w, sdl.h);
+		apply_draw_target_color_mask(main_surface.handle);
+	}
+#if defined(__ANDROID__) || defined(ALICEHUB_OHOS)
 	wait_vsync = effective_wait_vsync(wait_vsync);
 	SDL_GL_SetSwapInterval(wait_vsync ? 1 : 0);
 #endif
@@ -2769,6 +4769,14 @@ void gfx_prepare_job(struct gfx_render_job *job)
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, job->texture);
 	glUniform1i(job->shader->texture, 0);
+#ifdef __vita__
+	if (GFX_UNIFORM_VALID(job->shader->vita_tex_size)) {
+		struct tracked_tex_entry *live = job->texture ? find_live_texture(job->texture) : NULL;
+		GLfloat tw = (live && live->w > 0) ? (GLfloat)live->w : (GLfloat)(main_surface.w > 0 ? main_surface.w : 1);
+		GLfloat th = (live && live->h > 0) ? (GLfloat)live->h : (GLfloat)(main_surface.h > 0 ? main_surface.h : 1);
+		glUniform2f(job->shader->vita_tex_size, tw, th);
+	}
+#endif
 
 	if (job->shader->prepare)
 		job->shader->prepare(job, job->data);
@@ -2889,6 +4897,13 @@ void _gfx_render_quadrilateral(struct shader *s, struct texture *t, struct gfx_v
 		buf[i].v /= t->h;
 	}
 
+#ifdef __vita__
+	if (vita_quad_vbos[0]) {
+		vita_quad_ring_idx = (vita_quad_ring_idx + 1u) % VITA_QUAD_VBO_RING_SIZE;
+		sdl.gl.quad_vbo = vita_quad_vbos[vita_quad_ring_idx];
+		job_quad_vao = vita_quad_vaos[vita_quad_ring_idx];
+	}
+#endif
 	glBindBuffer(GL_ARRAY_BUFFER, sdl.gl.quad_vbo);
 	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(buf), buf);
 
@@ -2944,7 +4959,7 @@ void gfx_update_texture_with_pixels(struct texture *t, void *pixels)
 	}
 	t->opaque = false;
 	glBindTexture(GL_TEXTURE_2D, t->handle);
-#ifdef USE_GLES
+#if defined(USE_GLES) && !defined(__EMSCRIPTEN__) && !defined(__vita__)
 	if (!rgb_fbo_supported)
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
 #endif
@@ -2953,13 +4968,16 @@ void gfx_update_texture_with_pixels(struct texture *t, void *pixels)
 	    live->internal_format == GL_RGBA && !live->rgb_only) {
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 		invalidate_live_texture_alpha(t->handle);
+		demote_reloadable_texture_on_write(t->handle);
 	} else {
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t->w, t->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 		track_live_texture(t->handle, t->w, t->h, GL_RGBA, false, false);
 	}
 }
 
-void gfx_init_texture_with_cg(struct texture *t, struct cg *cg)
+void gfx_init_texture_with_cg_ex(struct texture *t, struct cg *cg,
+		const uint8_t *prebuilt_alpha_mask, size_t prebuilt_alpha_mask_size,
+		bool prebuilt_all_opaque)
 {
 	init_texture(t, cg->metrics.w, cg->metrics.h);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, cg->metrics.w, cg->metrics.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, cg->pixels);
@@ -2967,12 +4985,43 @@ void gfx_init_texture_with_cg(struct texture *t, struct cg *cg)
 	if (!cg->metrics.has_alpha) {
 		t->opaque = true;
 		set_live_texture_uniform_alpha(t->handle, true);
+	} else if (cg->metrics.w > 0 && cg->metrics.h > 0 &&
+			(size_t)cg->metrics.w <= SIZE_MAX / (size_t)cg->metrics.h) {
+		size_t n = (size_t)cg->metrics.w * (size_t)cg->metrics.h;
+		size_t expected_mask_bytes = (n + 7u) >> 3;
+		if (prebuilt_alpha_mask && prebuilt_alpha_mask_size == expected_mask_bytes) {
+			struct tracked_tex_entry *e = find_live_texture(t->handle);
+			if (e) {
+				free(e->alpha_mask);
+				e->alpha_mask = malloc(expected_mask_bytes);
+				if (e->alpha_mask) {
+					memcpy(e->alpha_mask, prebuilt_alpha_mask, expected_mask_bytes);
+					e->alpha_state = TEX_ALPHA_MASK;
+				} else {
+					e->alpha_state = TEX_ALPHA_UNKNOWN;
+				}
+			}
+		} else if (prebuilt_all_opaque) {
+			set_live_texture_uniform_alpha(t->handle, true);
+			if (cg->metrics.w >= config.view_width && cg->metrics.h >= config.view_height)
+				t->opaque = true;
+		} else if (cg->pixels) {
+			bool all_255 = false;
+			build_alpha_mask_from_bytes(find_live_texture(t->handle), (const uint8_t *)cg->pixels + 3, 4, &all_255);
+			if (all_255 && cg->metrics.w >= config.view_width && cg->metrics.h >= config.view_height)
+				t->opaque = true;
+		}
 	} else if (cg->pixels) {
 		bool all_255 = false;
 		build_alpha_mask_from_bytes(find_live_texture(t->handle), (const uint8_t *)cg->pixels + 3, 4, &all_255);
 		if (all_255 && cg->metrics.w >= config.view_width && cg->metrics.h >= config.view_height)
 			t->opaque = true;
 	}
+}
+
+void gfx_init_texture_with_cg(struct texture *t, struct cg *cg)
+{
+	gfx_init_texture_with_cg_ex(t, cg, NULL, 0, false);
 }
 
 void gfx_init_texture_rgba(struct texture *t, int w, int h, SDL_Color color)
@@ -3032,7 +5081,7 @@ void gfx_init_texture_rgb(struct texture *t, int w, int h, SDL_Color color)
 	GLenum fmt = gfx_rgb_texture_format();
 	init_texture(t, w, h);
 	glTexImage2D(GL_TEXTURE_2D, 0, fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, NULL);
-#ifdef USE_GLES
+#if defined(USE_GLES) && !defined(__EMSCRIPTEN__) && !defined(__vita__)
 	if (!rgb_fbo_supported)
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
 #endif
@@ -3051,9 +5100,20 @@ void gfx_init_texture_rgb(struct texture *t, int w, int h, SDL_Color color)
 void gfx_init_texture_amap(struct texture *t, int w, int h, uint8_t *amap, SDL_Color color)
 {
 	uint32_t *pixels = xmalloc(sizeof(uint32_t) * w * h);
-	for (int i = 0; i < w*h; i++) {
-		uint32_t c = SDL_MapRGBA(sdl.format, color.r, color.g, color.b, amap[i]);
-		pixels[i] = c;
+	const uint32_t amask = sdl.format->Amask;
+	const uint8_t ashift = sdl.format->Ashift;
+	const uint8_t aloss = sdl.format->Aloss;
+	const uint32_t rgb = SDL_MapRGBA(sdl.format, color.r, color.g, color.b, 0) & ~amask;
+	const size_t count = (w > 0 && h > 0) ? (size_t)w * (size_t)h : 0;
+	if (aloss == 0 && amask == ((uint32_t)0xffu << ashift)) {
+		for (size_t i = 0; i < count; i++) {
+			pixels[i] = rgb | ((uint32_t)amap[i] << ashift);
+		}
+	} else {
+		for (size_t i = 0; i < count; i++) {
+			uint32_t a = amask ? ((((uint32_t)amap[i] >> aloss) << ashift) & amask) : 0;
+			pixels[i] = rgb | a;
+		}
 	}
 
 	init_texture(t, w, h);
@@ -3067,8 +5127,15 @@ void gfx_init_texture_amap(struct texture *t, int w, int h, uint8_t *amap, SDL_C
 void gfx_init_texture_rmap(struct texture *t, int w, int h, uint8_t *rmap)
 {
 	init_texture(t, w, h);
+#ifdef __vita__
+	/* vitaGL maps GL_LUMINANCE to SCE_GXM_TEXTURE_FORMAT_U8_1RRR (fast_store=true
+	 * and sampled as .r == .g == .b == lum, .a == 1.0). */
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, w, h, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, rmap);
+	track_live_texture(t->handle, w, h, GL_LUMINANCE, true, false);
+#else
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, h, 0, GL_RED, GL_UNSIGNED_BYTE, rmap);
 	track_live_texture(t->handle, w, h, GL_R8, true, false);
+#endif
 }
 
 void gfx_init_texture_blank(struct texture *t, int w, int h)
@@ -3081,8 +5148,11 @@ void gfx_copy_main_surface(struct texture *dst)
 	GLenum fmt = gfx_rgb_texture_format();
 	init_texture(dst, main_surface.w, main_surface.h);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, main_surface_fb);
+#ifdef __vita__
+	glFinish();
+#endif
 	glCopyTexImage2D(GL_TEXTURE_2D, 0, fmt, 0, 0, main_surface.w, main_surface.h, 0);
-#ifdef USE_GLES
+#if defined(USE_GLES) && !defined(__EMSCRIPTEN__) && !defined(__vita__)
 	if (!rgb_fbo_supported)
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
 #endif
@@ -3097,16 +5167,36 @@ void gfx_delete_texture(struct texture *t)
 	if (t->handle) {
 		if (t->ctx_gen != 0 && t->ctx_gen != gfx_ctx_gen && !gfx_remap_texture(t))
 			return;
+#if defined(ALICEHUB_IOS) || defined(ALICEHUB_OHOS)
+		bool has_ctx = (sdl.gl.context != NULL && SDL_GL_GetCurrentContext() == sdl.gl.context);
+#else
+		bool has_ctx = true;
+#endif
 		for (int i = 0; i < pinned_draw_depth; i++) {
-			if (pinned_draw_stack[i] == t->handle)
+			if (pinned_draw_stack[i] == t->handle) {
 				pinned_draw_stack[i] = 0;
+#ifdef __vita__
+				pinned_draw_fbo_stack[i] = 0;
+#endif
+			}
 		}
 		if (pinned_draw_tex == t->handle) {
 			pinned_draw_depth = 0;
-			gfx_end_draw_target();
+			if (has_ctx) {
+				gfx_end_draw_target();
+			} else {
+				pinned_draw_tex = 0;
+#ifdef __vita__
+				pinned_draw_fbo = 0;
+#endif
+				pinned_draw_bound = false;
+			}
 		}
+#ifdef __vita__
+		vita_detach_fbo_pool_tex(t->handle, has_ctx);
+#endif
 		if (offscreen_draw_tex == t->handle) {
-			if (offscreen_draw_fbo) {
+			if (has_ctx && offscreen_draw_fbo) {
 				GLint prev_fb = 0;
 				glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_fb);
 				glBindFramebuffer(GL_DRAW_FRAMEBUFFER, offscreen_draw_fbo);
@@ -3116,7 +5206,7 @@ void gfx_delete_texture(struct texture *t)
 			offscreen_draw_tex = 0;
 		}
 		if (offscreen_read_tex == t->handle) {
-			if (offscreen_read_fbo) {
+			if (has_ctx && offscreen_read_fbo) {
 				GLint prev_fb = 0;
 				glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_fb);
 				glBindFramebuffer(GL_READ_FRAMEBUFFER, offscreen_read_fbo);
@@ -3127,7 +5217,8 @@ void gfx_delete_texture(struct texture *t)
 		}
 		invalidate_remap_target(t->handle);
 		untrack_live_texture(t->handle);
-		glDeleteTextures(1, &t->handle);
+		if (has_ctx)
+			glDeleteTextures(1, &t->handle);
 #ifdef __SWITCH__
 		if (t->w > 0 && t->h > 0) {
 			switch_deleted_vram_bytes += (size_t)t->w * (size_t)t->h * 4u;
@@ -3146,12 +5237,27 @@ void gfx_delete_texture(struct texture *t)
 void gfx_begin_draw_target(Texture *t)
 {
 	gfx_remap_texture(t);
-	if (pinned_draw_depth < PINNED_DRAW_STACK_MAX)
+	if (pinned_draw_depth < PINNED_DRAW_STACK_MAX) {
+#ifdef __vita__
+		pinned_draw_fbo_stack[pinned_draw_depth] = pinned_draw_fbo;
+#endif
 		pinned_draw_stack[pinned_draw_depth++] = pinned_draw_tex;
+	}
 	if (!t || !t->handle)
 		return;
 	t->opaque = false;
 	invalidate_live_texture_alpha(t->handle);
+	demote_reloadable_texture_on_write(t->handle);
+#ifdef __vita__
+	if (pinned_draw_tex == t->handle && pinned_draw_bound &&
+	    pinned_draw_fbo && active_offscreen_draw_fbo == pinned_draw_fbo &&
+	    offscreen_draw_tex == t->handle)
+		return;
+	pinned_draw_tex = t->handle;
+	pinned_draw_fbo = vita_acquire_offscreen_draw_fbo(GL_DRAW_FRAMEBUFFER, t->handle, t->w, t->h);
+	pinned_draw_bound = true;
+	apply_draw_target_color_mask(t->handle);
+#else
 	if (pinned_draw_tex == t->handle && pinned_draw_bound && offscreen_draw_tex == t->handle)
 		return;
 	pinned_draw_tex = t->handle;
@@ -3162,12 +5268,27 @@ void gfx_begin_draw_target(Texture *t)
 	}
 	pinned_draw_bound = true;
 	apply_draw_target_color_mask(t->handle);
+#endif
 }
 
 void gfx_end_draw_target(void)
 {
 	if (pinned_draw_depth > 0) {
 		GLuint prev = pinned_draw_stack[--pinned_draw_depth];
+#ifdef __vita__
+		GLuint prev_fbo = pinned_draw_fbo_stack[pinned_draw_depth];
+		if (prev) {
+			if (pinned_draw_tex != prev || !pinned_draw_bound ||
+			    !prev_fbo || active_offscreen_draw_fbo != prev_fbo ||
+			    offscreen_draw_tex != prev) {
+				pinned_draw_tex = prev;
+				pinned_draw_fbo = vita_acquire_offscreen_draw_fbo(GL_DRAW_FRAMEBUFFER, prev, 0, 0);
+				pinned_draw_bound = true;
+				apply_draw_target_color_mask(prev);
+			}
+			return;
+		}
+#else
 		if (prev) {
 			if (pinned_draw_tex != prev || !pinned_draw_bound || offscreen_draw_tex != prev) {
 				pinned_draw_tex = prev;
@@ -3181,10 +5302,14 @@ void gfx_end_draw_target(void)
 			}
 			return;
 		}
+#endif
 	}
 	if (!pinned_draw_tex && !pinned_draw_bound)
 		return;
 	pinned_draw_tex = 0;
+#ifdef __vita__
+	pinned_draw_fbo = 0;
+#endif
 	pinned_draw_bound = false;
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, main_surface_fb);
 	glViewport(0, 0, sdl.w, sdl.h);
@@ -3217,6 +5342,26 @@ GLuint gfx_set_framebuffer(GLenum target, Texture *t, int x, int y, int w, int h
 		frame_presented_for_update_view = false;
 	t->opaque = false;
 	invalidate_live_texture_alpha(t->handle);
+	demote_reloadable_texture_on_write(t->handle);
+#ifdef __vita__
+	if (target == GL_DRAW_FRAMEBUFFER && pinned_draw_bound &&
+	    pinned_draw_tex == t->handle && pinned_draw_fbo &&
+	    active_offscreen_draw_fbo == pinned_draw_fbo && offscreen_draw_tex == t->handle) {
+		glViewport(x, y, w, h);
+		apply_draw_target_color_mask(t->handle);
+		return pinned_draw_fbo;
+	}
+
+	GLuint draw_fbo = vita_acquire_offscreen_draw_fbo(target, t->handle, t->w, t->h);
+	if (target == GL_FRAMEBUFFER)
+		offscreen_read_tex = 0;
+	pinned_draw_bound = (target == GL_DRAW_FRAMEBUFFER && pinned_draw_tex != 0 && pinned_draw_tex == t->handle);
+	if (pinned_draw_bound)
+		pinned_draw_fbo = draw_fbo;
+	glViewport(x, y, w, h);
+	apply_draw_target_color_mask(t->handle);
+	return draw_fbo;
+#else
 	if (target == GL_DRAW_FRAMEBUFFER && pinned_draw_bound && pinned_draw_tex == t->handle) {
 		glViewport(x, y, w, h);
 		apply_draw_target_color_mask(t->handle);
@@ -3234,6 +5379,7 @@ GLuint gfx_set_framebuffer(GLenum target, Texture *t, int x, int y, int w, int h
 	glViewport(x, y, w, h);
 	apply_draw_target_color_mask(t->handle);
 	return offscreen_draw_fbo;
+#endif
 }
 
 void gfx_reset_framebuffer(GLenum target, GLuint fbo)
@@ -3243,6 +5389,15 @@ void gfx_reset_framebuffer(GLenum target, GLuint fbo)
 		return;
 	}
 	if (target == GL_DRAW_FRAMEBUFFER && pinned_draw_tex) {
+#ifdef __vita__
+		if (!pinned_draw_fbo || fbo != pinned_draw_fbo || !pinned_draw_bound ||
+		    active_offscreen_draw_fbo != pinned_draw_fbo || offscreen_draw_tex != pinned_draw_tex) {
+			pinned_draw_fbo = vita_acquire_offscreen_draw_fbo(GL_DRAW_FRAMEBUFFER, pinned_draw_tex, 0, 0);
+			pinned_draw_bound = true;
+		}
+		apply_draw_target_color_mask(pinned_draw_tex);
+		return;
+#else
 		if (fbo != offscreen_draw_fbo || !pinned_draw_bound || offscreen_draw_tex != pinned_draw_tex) {
 			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, offscreen_draw_fbo);
 			if (offscreen_draw_tex != pinned_draw_tex) {
@@ -3253,6 +5408,7 @@ void gfx_reset_framebuffer(GLenum target, GLuint fbo)
 		}
 		apply_draw_target_color_mask(pinned_draw_tex);
 		return;
+#endif
 	}
 	pinned_draw_bound = false;
 	glBindFramebuffer(target, main_surface_fb);
@@ -3305,6 +5461,9 @@ SDL_Color gfx_get_pixel(Texture *t, int x, int y)
 	GLuint fbo = gfx_set_framebuffer(GL_READ_FRAMEBUFFER, t, 0, 0, t->w, t->h);
 
 	uint8_t pixel[4];
+#ifdef __vita__
+	glFinish();
+#endif
 	glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
 
 	gfx_reset_framebuffer(GL_READ_FRAMEBUFFER, fbo);
@@ -3324,6 +5483,9 @@ void *gfx_get_pixels(Texture *t)
 	gfx_flush_draw_target(t);
 	GLuint fbo = gfx_set_framebuffer(GL_READ_FRAMEBUFFER, t, 0, 0, t->w, t->h);
 	void *pixels = xmalloc((size_t)t->w * t->h * 4);
+#ifdef __vita__
+	glFinish();
+#endif
 	glReadPixels(0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 	gfx_reset_framebuffer(GL_READ_FRAMEBUFFER, fbo);
 	return pixels;
@@ -3331,6 +5493,8 @@ void *gfx_get_pixels(Texture *t)
 
 int gfx_save_texture(Texture *t, const char *path, enum cg_type format)
 {
+	if (!t || t->w <= 0 || t->h <= 0 || !path || !path[0])
+		return 0;
 	void *pixels = gfx_get_pixels(t);
 	struct cg cg = {
 		.type = ALCG_UNKNOWN,

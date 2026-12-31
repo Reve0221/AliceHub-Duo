@@ -37,12 +37,15 @@ static void ChipmunkSpriteEngine_PreLink(void);
 static bool keep_previous_view = true;
 static bool frame_skip_all_while_msg_skip = false;
 
+static int chipmunk_sleep_prev_time = 0;
+
 static void ChipmunkSpriteEngine_ModuleFini(void)
 {
 	sact_ModuleFini();
 	CharSpriteManager_Clear();
 	keep_previous_view = true;
 	frame_skip_all_while_msg_skip = false;
+	chipmunk_sleep_prev_time = 0;
 }
 
 static int ChipmunkSpriteEngine_Init(possibly_unused void *imain_system)
@@ -99,7 +102,8 @@ static bool set_cg_metrics(struct cg_metrics *metrics, struct page **page)
 static int ChipmunkSpriteEngine_CG_GetMetrics(struct string *cg_name, struct page **page)
 {
 	struct cg_metrics metrics;
-	if (!cg_name || !asset_cg_get_metrics_by_name(cg_name->text, &metrics))
+	if (!cg_name || (!sprite_cg_cache_get_metrics_by_name(cg_name->text, &metrics)
+			&& !asset_cg_get_metrics_by_name(cg_name->text, &metrics)))
 		return 0;
 	return set_cg_metrics(&metrics, page) ? 1 : 0;
 }
@@ -108,7 +112,10 @@ static int ChipmunkSpriteEngine_CG_GetMetrics(struct string *cg_name, struct pag
 static int ChipmunkSpriteEngine_CG_GetMetrics_by_string_id(struct string *cg_no, struct page **page)
 {
 	struct cg_metrics metrics;
-	if (!cg_no || !asset_cg_get_metrics(atoi(cg_no->text), &metrics))
+	if (!cg_no)
+		return 0;
+	int id = atoi(cg_no->text);
+	if (!sprite_cg_cache_get_metrics_by_id(id, &metrics) && !asset_cg_get_metrics(id, &metrics))
 		return 0;
 	return set_cg_metrics(&metrics, page) ? 1 : 0;
 }
@@ -119,11 +126,19 @@ HLL_QUIET_UNIMPLEMENTED(false, bool, ChipmunkSpriteEngine, KeepPreviousView);
 
 static void ChipmunkSpriteEngine_Sleep(void)
 {
-	static int prev_time = 0;
 	int this_time = vm_time();
-	int delta = this_time - prev_time;
-	prev_time = this_time;
+	int delta = this_time - chipmunk_sleep_prev_time;
+	chipmunk_sleep_prev_time = this_time;
 
+#ifdef __ANDROID__
+	// UpdateView has already paced the frame. A second 12 ms budget
+	// leaves too little time to render the next frame at 90 or 120 FPS.
+	if (gfx_consume_high_fps_swap())
+		return;
+#elif defined(__EMSCRIPTEN__)
+	if (gfx_consume_wasm_vsync_swap() && vm_get_game_speed_percent() >= 100)
+		return;
+#endif
 	if (delta < 0 || delta >= 12)
 		return;
 	vm_sleep(12 - delta);
@@ -189,7 +204,7 @@ static void transform_plugin_free(struct draw_plugin *plugin)
 static void transform_plugin_render(struct sact_sprite *sp)
 {
 	struct transform_plugin *plugin = (struct transform_plugin *)sp->plugin;
-	gfx_render_quadrilateral(&sp->texture, plugin->vertices);
+	gfx_render_quadrilateral(sprite_get_texture(sp), plugin->vertices);
 }
 
 static bool ChipmunkSpriteEngine_SP_SetSpriteTransformMode(int sp_no, int transform_mode)
@@ -254,6 +269,15 @@ static bool ChipmunkSpriteEngine_SP_GetFontWidth(struct string *text, int *width
 
 	*width = ceilf(gfx_size_text(&text_sprite_ts, text->text));
 	return true;
+}
+
+static float ChipmunkSpriteEngine_SP_GetTextWidthFloat(struct string **str)
+{
+	if (!str || !*str || !(*str)->size)
+		return 0.0f;
+	struct text_style ts = text_sprite_ts;
+	ts.no_advance_edges = true;
+	return gfx_size_text(&ts, (*str)->text);
 }
 
 //static bool ChipmunkSpriteEngine_SP_SetAlphaClipperSpriteNumber(int sp_no, int ac_sp_no);
@@ -440,7 +464,8 @@ HLL_LIBRARY(ChipmunkSpriteEngine,
 	    HLL_EXPORT(SP_IsSuspend, ChipmunkSpriteEngine_SP_IsSuspend),
 	    HLL_TODO_EXPORT(Debug_GetVideoMemoryInfo, ChipmunkSpriteEngine_Debug_GetVideoMemoryInfo),
 	    HLL_EXPORT(CombineTexture, ChipmunkSpriteEngine_CombineTexture),
-	    HLL_EXPORT(ReleaseCombinedTexture, ChipmunkSpriteEngine_ReleaseCombinedTexture));
+	    HLL_EXPORT(ReleaseCombinedTexture, ChipmunkSpriteEngine_ReleaseCombinedTexture),
+	    HLL_EXPORT(SP_GetTextWidthFloat, ChipmunkSpriteEngine_SP_GetTextWidthFloat));
 
 static struct ain_hll_function *get_fun(int libno, const char *name)
 {

@@ -28,6 +28,7 @@ struct mt19937 {
 };
 
 void mt19937_init(struct mt19937 *mt, uint32_t seed);
+void mt19937_init_2002(struct mt19937 *mt, uint32_t seed);
 uint32_t mt19937_genrand(struct mt19937 *mt);
 void mt19937_xorcode(uint8_t *buf, size_t len, uint32_t seed);
 

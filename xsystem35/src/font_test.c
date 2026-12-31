@@ -310,6 +310,126 @@ static void utf8_encoding_test(void) {
 	font_set_encoding(SHIFT_JIS);
 }
 
+static void typography_settings_test(void) {
+	FontSpec f = {FONT_GOTHIC, FONT_WEIGHT_NORMAL, 24};
+
+	// Default 100% scale preserves nominal spec.size line height (never inflated by overhang).
+	font_set_user_scale(FONT_USER_SCALE_DEFAULT);
+	font_set_user_line_spacing(FONT_USER_LINE_SPACING_DEFAULT);
+	font_set_user_letter_spacing(FONT_USER_LETTER_SPACING_DEFAULT);
+	ASSERT_EQUAL(font_line_height(f), 24);
+
+	// Letter spacing < 100% tightens measured advance without clipping single-glyph surface width.
+	int w100 = measure_w(f, "W", true);
+	ASSERT_TRUE(w100 >= 8);
+	font_set_user_letter_spacing(50);
+	int w50 = measure_w(f, "W", true);
+	ASSERT_TRUE(w50 < w100);
+	SDL_Surface *sf50 = font_render_text(f, "W", white, true);
+	ASSERT_TRUE(sf50);
+	ASSERT_TRUE(sf50->w >= w100);
+
+	// Overlapping antialiased glyphs at <100% letter spacing must never carve holes into
+	// earlier glyphs: every pixel of glyph 1 must preserve at least its single-glyph alpha.
+	SDL_Surface *sf50_pair = font_render_text(f, "WW", white, true);
+	ASSERT_TRUE(sf50_pair);
+	ASSERT_TRUE(sf50_pair->w >= sf50->w);
+	ASSERT_EQUAL(sf50_pair->h, sf50->h);
+	int overlap_pixels_checked = 0;
+	for (int y = 0; y < sf50->h; y++) {
+		const uint32_t *p1 = (const uint32_t *)((const uint8_t *)sf50->pixels + y * sf50->pitch);
+		const uint32_t *p2 = (const uint32_t *)((const uint8_t *)sf50_pair->pixels + y * sf50_pair->pitch);
+		for (int x = 0; x < sf50->w; x++) {
+			uint32_t a1 = p1[x] >> 24;
+			uint32_t a2 = p2[x] >> 24;
+			ASSERT_TRUE(a2 >= a1);
+			if (x >= w50 && a1 > 0)
+				overlap_pixels_checked++;
+		}
+	}
+	ASSERT_TRUE(overlap_pixels_checked > 0);
+	SDL_DestroySurface(sf50);
+	SDL_DestroySurface(sf50_pair);
+
+	// Long string (> 128 chars) exercises heap fallback for cached glyphs in font_render_text().
+	font_set_user_letter_spacing(FONT_USER_LETTER_SPACING_DEFAULT);
+	char long_text[161];
+	memset(long_text, 'A', 160);
+	long_text[160] = '\0';
+	SDL_Surface *sf_long = font_render_text(f, long_text, white, true);
+	ASSERT_TRUE(sf_long);
+	ASSERT_EQUAL(sf_long->w, measure_w(f, long_text, true));
+	ASSERT_TRUE(surface_has_ink(sf_long));
+	SDL_DestroySurface(sf_long);
+
+	// font_fini() resets all user typography overrides cleanly for in-process relaunches.
+	font_set_user_scale(140);
+	font_set_user_letter_spacing(130);
+	font_set_user_line_spacing(125);
+	font_set_overflow_guard_enabled(false);
+	font_fini();
+	ASSERT_EQUAL(font_get_user_scale(), FONT_USER_SCALE_DEFAULT);
+	ASSERT_EQUAL(font_get_user_letter_spacing(), FONT_USER_LETTER_SPACING_DEFAULT);
+	ASSERT_EQUAL(font_get_user_line_spacing(), FONT_USER_LINE_SPACING_DEFAULT);
+	ASSERT_TRUE(font_overflow_guard_enabled());
+}
+
+static void halfwidth_condense_and_hanamina_test(void) {
+	// Re-init after typography_settings_test() called font_fini().
+	font_init();
+	font_set_name_and_index(FONT_GOTHIC, TEST_FONT_DIR "/MTLc3m.ttf", 0);
+	font_set_name_and_index(FONT_MINCHO, TEST_FONT_DIR "/mincho.ttf", 0);
+
+	// Bundled HanaMinA.ttf (used as Android Mincho fallback) must align ideographs
+	// to the MS Mincho em box top (via has_cjk_em_box) and keep 0.5em ASCII advance.
+	const char *hanamina = TEST_FONT_DIR "/../../xsystem4/fonts/HanaMinA.ttf";
+	if (access(hanamina, R_OK) == 0) {
+		font_set_name_and_index(FONT_MINCHO, hanamina, 0);
+		static const char *const kou = "\xe5\x8f\xa3";  // 口
+		for (int si = 0; si < NSIZES; si++) {
+			FontSpec fs = {FONT_MINCHO, FONT_WEIGHT_NORMAL, sizes[si]};
+			assert_ideograph_at_cell_top(fs, kou);
+			ASSERT_EQUAL(measure_w(fs, "WMia", false), (sizes[si] / 2) * 4);
+		}
+		font_set_name_and_index(FONT_MINCHO, TEST_FONT_DIR "/mincho.ttf", 0);
+	}
+
+	// Proportional fonts must condense over-wide ASCII glyphs into half-width cells
+	// (<= size/2 per char) so System 3.9 boxes (e.g. Daiakuji ENG) never overflow,
+	// while keeping surface width == measured width and valid ink pixels.
+	static const char *const prop_candidates[] = {
+		"/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+		"/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc",
+		"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+		"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+		NULL
+	};
+	for (int i = 0; prop_candidates[i]; i++) {
+		if (access(prop_candidates[i], R_OK) != 0)
+			continue;
+		font_set_name_and_index(FONT_MINCHO, prop_candidates[i], 0);
+		const char *sample = "WWMM Kamio Tokunori";
+		int sample_len = (int)strlen(sample);
+		for (int si = 1; si < NSIZES; si++) {
+			FontSpec fs = {FONT_MINCHO, FONT_WEIGHT_NORMAL, sizes[si]};
+			int cell_w = sizes[si] / 2;
+			int w_W = measure_w(fs, "W", true);
+			int w_M = measure_w(fs, "M", true);
+			ASSERT_TRUE(w_W > 0 && w_W <= cell_w);
+			ASSERT_TRUE(w_M > 0 && w_M <= cell_w);
+			int w_line = measure_w(fs, sample, true);
+			ASSERT_TRUE(w_line > 0 && w_line <= sample_len * cell_w);
+			SDL_Surface *sf = font_render_text(fs, sample, white, true);
+			ASSERT_TRUE(sf);
+			ASSERT_EQUAL(sf->w, w_line);
+			ASSERT_TRUE(surface_has_ink(sf));
+			SDL_DestroySurface(sf);
+		}
+		font_set_name_and_index(FONT_MINCHO, TEST_FONT_DIR "/mincho.ttf", 0);
+		break;
+	}
+}
+
 void font_test(void) {
 	font_init();
 	font_set_name_and_index(FONT_GOTHIC, TEST_FONT_DIR "/MTLc3m.ttf", 0);
@@ -318,4 +438,6 @@ void font_test(void) {
 	invariants_test();
 	glyph_cache_test();
 	utf8_encoding_test();
+	typography_settings_test();
+	halfwidth_condense_and_hanamina_test();
 }

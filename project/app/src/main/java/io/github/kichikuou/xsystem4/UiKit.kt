@@ -1,17 +1,25 @@
 package io.github.kichikuou.xsystem4
 
 import android.app.AlertDialog
+import android.app.Dialog
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BlendMode
+import android.graphics.BlendModeColorFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
+import android.graphics.ImageDecoder
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -28,20 +36,32 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.widget.Button
 import android.widget.CheckedTextView
 import android.widget.CompoundButton
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingDeque
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
@@ -66,6 +86,9 @@ internal object UiKit {
         WARNING(R.color.tone_warning_bg, R.color.tone_warning_fg),
         DANGER(R.color.tone_danger_bg, R.color.tone_danger_fg),
         PRIMARY(R.color.tone_primary_bg, R.color.tone_primary_fg),
+        ENGINE_SYSTEM4(R.color.tone_engine_s4_bg, R.color.tone_engine_s4_fg),
+        ENGINE_SYSTEM35(R.color.tone_engine_s35_bg, R.color.tone_engine_s35_fg),
+        ENGINE_SYSTEM13(R.color.tone_engine_s13_bg, R.color.tone_engine_s13_fg),
     }
 
     class Chip(val label: CharSequence, val tone: Tone)
@@ -89,47 +112,205 @@ internal object UiKit {
         }
     }
 
-    fun primaryColor(context: Context): Int =
-        CustomPalette.activeTokens(context)?.primary ?: themeColor(context, R.attr.uiPrimary, R.color.ui_primary)
+    fun primaryColor(context: Context): Int = primaryColor(context, CustomPalette.activeTokens(context))
+    private fun primaryColor(context: Context, custom: CustomPalette.Tokens?): Int =
+        custom?.primary ?: themeColor(context, R.attr.uiPrimary, R.color.ui_primary)
     fun onPrimaryColor(context: Context): Int =
         CustomPalette.activeTokens(context)?.onPrimary ?: themeColor(context, R.attr.uiOnPrimary, R.color.ui_on_primary)
     fun bgColor(context: Context): Int =
         CustomPalette.activeTokens(context)?.bg ?: themeColor(context, R.attr.uiBg, R.color.ui_bg)
-    fun surfaceColor(context: Context): Int =
-        CustomPalette.activeTokens(context)?.surface ?: themeColor(context, R.attr.uiSurface, R.color.ui_surface)
+    fun surfaceColor(context: Context): Int = surfaceColor(context, CustomPalette.activeTokens(context))
+    private fun surfaceColor(context: Context, custom: CustomPalette.Tokens?): Int =
+        custom?.surface ?: themeColor(context, R.attr.uiSurface, R.color.ui_surface)
     fun surfaceVariantColor(context: Context): Int =
         CustomPalette.activeTokens(context)?.surfaceVariant ?: themeColor(context, R.attr.uiSurfaceVariant, R.color.ui_surface_variant)
     fun surfaceDialogColor(context: Context): Int =
         CustomPalette.activeTokens(context)?.surfaceDialog ?: themeColor(context, R.attr.uiSurfaceDialog, R.color.ui_surface_dialog)
     fun btnTonalColor(context: Context): Int =
         CustomPalette.activeTokens(context)?.btnTonal ?: themeColor(context, R.attr.uiBtnTonal, R.color.ui_btn_tonal)
-    fun primaryToneBgColor(context: Context): Int =
-        CustomPalette.activeTokens(context)?.tonePrimaryBg ?: themeColor(context, R.attr.tonePrimaryBg, R.color.tone_primary_bg)
-    fun primaryToneFgColor(context: Context): Int =
-        CustomPalette.activeTokens(context)?.tonePrimaryFg ?: themeColor(context, R.attr.tonePrimaryFg, R.color.tone_primary_fg)
+    fun primaryToneBgColor(context: Context): Int = primaryToneBgColor(context, CustomPalette.activeTokens(context))
+    private fun primaryToneBgColor(context: Context, custom: CustomPalette.Tokens?): Int =
+        custom?.tonePrimaryBg ?: themeColor(context, R.attr.tonePrimaryBg, R.color.tone_primary_bg)
+    fun primaryToneFgColor(context: Context): Int = primaryToneFgColor(context, CustomPalette.activeTokens(context))
+    private fun primaryToneFgColor(context: Context, custom: CustomPalette.Tokens?): Int =
+        custom?.tonePrimaryFg ?: themeColor(context, R.attr.tonePrimaryFg, R.color.tone_primary_fg)
+
+    /** Resolve once per list adapter. No Activity or View is retained. */
+    class ListColors(context: Context, custom: CustomPalette.Tokens? = CustomPalette.activeTokens(context)) {
+        val night = isNight(context)
+        val primary = primaryColor(context, custom)
+        val surface = surfaceColor(context, custom)
+        val primaryToneBg = primaryToneBgColor(context, custom)
+        val primaryToneFg = primaryToneFgColor(context, custom)
+    }
+
+    private const val DARK_INK = 0xFF10141C.toInt()
+    private const val DARK_RIPPLE_ON_COLOR = 0x2610141C
+    private const val LIGHT_SURFACE_PASS_CONTRAST = 4.75f
+    private const val LIGHT_SURFACE_TARGET_CONTRAST = 5.15f
+    private const val DARK_SURFACE_PASS_CONTRAST = 6.5f
+    private const val DARK_SURFACE_TARGET_CONTRAST = 6.8f
+    private const val DEFAULT_DARK_SURFACE = 0xFF181B21.toInt()
 
     fun withAlpha(color: Int, alpha: Int): Int =
         (color and 0x00FFFFFF) or (alpha.coerceIn(0, 255) shl 24)
 
-    private fun blend(from: Int, to: Int, ratio: Float): Int {
-        val inv = 1f - ratio
+    private fun opaqueRgb(color: Int): Int =
+        (color and 0x00FFFFFF) or 0xFF000000.toInt()
+
+    fun blend(from: Int, to: Int, ratio: Float): Int {
+        val clamped = ratio.coerceIn(0f, 1f)
+        val inv = 1f - clamped
         return Color.rgb(
-            (Color.red(from) * inv + Color.red(to) * ratio).toInt(),
-            (Color.green(from) * inv + Color.green(to) * ratio).toInt(),
-            (Color.blue(from) * inv + Color.blue(to) * ratio).toInt()
+            (Color.red(from) * inv + Color.red(to) * clamped).roundToInt(),
+            (Color.green(from) * inv + Color.green(to) * clamped).roundToInt(),
+            (Color.blue(from) * inv + Color.blue(to) * clamped).roundToInt()
         )
     }
 
+    fun relativeLuminance(color: Int): Float {
+        fun linearize(channel: Int): Float {
+            val c = channel / 255f
+            return if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).toDouble().pow(2.4).toFloat()
+        }
+        return 0.2126f * linearize(Color.red(color)) +
+            0.7152f * linearize(Color.green(color)) +
+            0.0722f * linearize(Color.blue(color))
+    }
+
+    fun contrastRatio(fg: Int, bg: Int): Float {
+        val l1 = relativeLuminance(fg)
+        val l2 = relativeLuminance(bg)
+        val hi = maxOf(l1, l2)
+        val lo = minOf(l1, l2)
+        return (hi + 0.05f) / (lo + 0.05f)
+    }
+
     /**
-     * A game's accent color tuned for use as a foreground (icons, text) on the current
-     * surface: the catalog colors are picked for light backgrounds and get too dim on dark.
+     * Adjusts [accent] so it meets [targetContrast] against [background].
+     *
+     * Colors that already reach [passThroughContrast] are returned unchanged, making the helper
+     * idempotent whenever [targetContrast] >= [passThroughContrast]. When darkening bright yellows
+     * for light surfaces, a gentle warm hue shift (Bezold-Brucke compensation) turns lemon/yellow
+     * into rich golden-amber instead of muddy olive-green.
      */
-    fun accentOnSurface(context: Context, accent: Int): Int =
-        if (isNight(context)) blend(accent, Color.WHITE, 0.38f) else accent
+    fun tuneAccentForBackground(
+        accent: Int,
+        background: Int,
+        darkBackground: Boolean,
+        targetContrast: Float,
+        passThroughContrast: Float = targetContrast
+    ): Int {
+        val opaque = opaqueRgb(accent)
+        val opaqueBg = opaqueRgb(background)
+        if (contrastRatio(opaque, opaqueBg) >= passThroughContrast) {
+            return opaque
+        }
+
+        val hsv = FloatArray(3)
+        Color.colorToHSV(opaque, hsv)
+        val hDeg = hsv[0]
+        val sat = hsv[1]
+        val value = hsv[2]
+        val scratch = FloatArray(3)
+
+        if (!darkBackground) {
+            fun candidate(v: Float): Int {
+                val drop = (value - v).coerceAtLeast(0f)
+                var hAdj = hDeg
+                var sAdj = sat
+                if (sat >= 0.25f && hDeg in 38f..72f) {
+                    val weight = if (hDeg <= 55f) (hDeg - 38f) / 17f else (72f - hDeg) / 17f
+                    val shift = (drop * 32f).coerceAtMost(14f) * weight
+                    hAdj = (hDeg - shift).coerceAtLeast(34f)
+                    sAdj = (sat + drop * 0.45f * weight).coerceAtMost(1f)
+                } else if (sat >= 0.25f) {
+                    sAdj = (sat + drop * 0.25f).coerceAtMost(0.95f)
+                }
+                scratch[0] = hAdj
+                scratch[1] = sAdj
+                scratch[2] = v
+                return Color.HSVToColor(scratch)
+            }
+
+            var lo = 0f
+            var hi = value
+            repeat(18) {
+                val mid = (lo + hi) * 0.5f
+                if (contrastRatio(candidate(mid), opaqueBg) >= targetContrast) {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            return candidate(lo)
+        } else {
+            val targetV = maxOf(value, 0.96f)
+            fun candidate(t: Float): Int {
+                val vAdj = value + (targetV - value) * (t * 2f).coerceAtMost(1f)
+                val desat = ((t - 0.35f) / 0.65f).coerceIn(0f, 1f) * 0.85f
+                scratch[0] = hDeg
+                scratch[1] = sat * (1f - desat)
+                scratch[2] = vAdj.coerceIn(0f, 1f)
+                return Color.HSVToColor(scratch)
+            }
+
+            var lo = 0f
+            var hi = 1f
+            repeat(18) {
+                val mid = (lo + hi) * 0.5f
+                if (contrastRatio(candidate(mid), opaqueBg) >= targetContrast) {
+                    hi = mid
+                } else {
+                    lo = mid
+                }
+            }
+            return candidate(hi)
+        }
+    }
+
+    /**
+     * A game's accent color tuned for use as a foreground (icons, text, switches, dialog buttons)
+     * on the current surface: darkens bright accents (such as yellow) in light mode and lifts
+     * deep accents in dark mode so readability always stays high.
+     */
+    fun accentOnSurface(context: Context, accent: Int): Int {
+        val night = isNight(context)
+        val surface = surfaceColor(context)
+        return if (night) {
+            tuneAccentForBackground(
+                accent = accent,
+                background = surface,
+                darkBackground = true,
+                targetContrast = DARK_SURFACE_TARGET_CONTRAST,
+                passThroughContrast = DARK_SURFACE_PASS_CONTRAST
+            )
+        } else {
+            tuneAccentForBackground(
+                accent = accent,
+                background = surface,
+                darkBackground = false,
+                targetContrast = LIGHT_SURFACE_TARGET_CONTRAST,
+                passThroughContrast = LIGHT_SURFACE_PASS_CONTRAST
+            )
+        }
+    }
+
+    /** Tunes an accent for always-dark surfaces regardless of system day/night mode. */
+    fun accentOnDarkSurface(accent: Int, darkSurface: Int = DEFAULT_DARK_SURFACE): Int =
+        tuneAccentForBackground(
+            accent = accent,
+            background = darkSurface,
+            darkBackground = true,
+            targetContrast = DARK_SURFACE_TARGET_CONTRAST,
+            passThroughContrast = DARK_SURFACE_PASS_CONTRAST
+        )
 
     fun contrastOn(color: Int): Int {
-        val luma = (0.299f * Color.red(color) + 0.587f * Color.green(color) + 0.114f * Color.blue(color)) / 255f
-        return if (luma > 0.62f) 0xFF10141C.toInt() else Color.WHITE
+        val opaque = opaqueRgb(color)
+        val whiteContrast = contrastRatio(Color.WHITE, opaque)
+        val darkContrast = contrastRatio(DARK_INK, opaque)
+        return if (whiteContrast >= 3.5f || whiteContrast >= darkContrast) Color.WHITE else DARK_INK
     }
 
     fun resolveGameAccentColor(
@@ -186,6 +367,7 @@ internal object UiKit {
      * and standard interactive widgets inside its custom view to follow a per-game [accent] color.
      */
     fun tintAlertDialog(dialog: AlertDialog, accent: Int): AlertDialog {
+        HighRefreshRate.apply(dialog)
         val ctx = dialog.context
         val onColor = accentOnSurface(ctx, accent)
         val disabledColor = ctx.getColor(R.color.ui_text_disabled)
@@ -260,11 +442,26 @@ internal object UiKit {
         return dialog
     }
 
-    fun styleTonalAccentButton(button: Button, accent: Int) {
-        val ctx = button.context
-        val onColor = accentOnSurface(ctx, accent)
+    private fun tonalTintBackground(surface: Int, accent: Int, fg: Int, night: Boolean, lightRatio: Float, darkRatio: Float): Int {
+        val opaqueAccent = opaqueRgb(accent)
+        return if (night) {
+            val tintBase = if (contrastRatio(opaqueAccent, surface) < 2.0f) fg else opaqueAccent
+            blend(surface, tintBase, darkRatio)
+        } else {
+            val baseContrast = contrastRatio(opaqueAccent, surface)
+            when {
+                baseContrast < 1.25f -> blend(surface, fg, lightRatio)
+                baseContrast < 2.2f -> blend(surface, blend(opaqueAccent, fg, 0.25f), (lightRatio + 0.03f).coerceAtMost(0.18f))
+                else -> blend(surface, opaqueAccent, lightRatio)
+            }
+        }
+    }
+
+    private fun tonalAccentButtonBackground(ctx: Context, accent: Int, onColor: Int): Drawable {
+        val night = isNight(ctx)
+        val surface = surfaceColor(ctx)
         val radius = ctx.resources.getDimension(R.dimen.ui_radius_button)
-        val bgTint = blend(surfaceColor(ctx), accent, if (isNight(ctx)) 0.22f else 0.11f)
+        val bgTint = tonalTintBackground(surface, accent, onColor, night, lightRatio = 0.11f, darkRatio = 0.22f)
         val bgStates = android.graphics.drawable.StateListDrawable().apply {
             addState(
                 intArrayOf(-android.R.attr.state_enabled),
@@ -281,15 +478,105 @@ internal object UiKit {
                 }
             )
         }
-        button.background = RippleDrawable(
+        return RippleDrawable(
             ColorStateList.valueOf(ctx.getColor(R.color.ui_ripple)), bgStates, null
         )
+    }
+
+    fun styleTonalAccentButton(button: Button, accent: Int) {
+        val ctx = button.context
+        val onColor = accentOnSurface(ctx, accent)
+        button.background = tonalAccentButtonBackground(ctx, accent, onColor)
         button.setTextColor(
             ColorStateList(
                 arrayOf(intArrayOf(-android.R.attr.state_enabled), IntArray(0)),
                 intArrayOf(ctx.getColor(R.color.ui_text_disabled), onColor)
             )
         )
+    }
+
+    fun styleTonalAccentImageButton(button: ImageButton, accent: Int) {
+        val ctx = button.context
+        val onColor = accentOnSurface(ctx, accent)
+        button.background = tonalAccentButtonBackground(ctx, accent, onColor)
+        button.setColorFilter(onColor)
+    }
+
+    /** Solid filled accent CTA button with contrast-aware foreground/ripple and disabled state. */
+    fun styleFilledAccentButton(button: Button, accent: Int) {
+        val ctx = button.context
+        val opaque = opaqueRgb(accent)
+        val fgColor = contrastOn(opaque)
+        val radius = ctx.resources.getDimension(R.dimen.ui_radius_button)
+        val bgStates = android.graphics.drawable.StateListDrawable().apply {
+            addState(
+                intArrayOf(-android.R.attr.state_enabled),
+                GradientDrawable().apply {
+                    cornerRadius = radius
+                    setColor(ctx.getColor(R.color.ui_btn_disabled))
+                }
+            )
+            addState(
+                IntArray(0),
+                GradientDrawable().apply {
+                    cornerRadius = radius
+                    setColor(opaque)
+                }
+            )
+        }
+        val rippleColor = if (fgColor == Color.WHITE) {
+            ctx.getColor(R.color.ui_ripple_on_color)
+        } else {
+            DARK_RIPPLE_ON_COLOR
+        }
+        button.background = RippleDrawable(
+            ColorStateList.valueOf(rippleColor), bgStates, null
+        )
+        button.setTextColor(
+            ColorStateList(
+                arrayOf(intArrayOf(-android.R.attr.state_enabled), IntArray(0)),
+                intArrayOf(ctx.getColor(R.color.ui_text_disabled), fgColor)
+            )
+        )
+    }
+
+    /** Tints a progress [Dialog]'s spinners, horizontal progress bars, and non-danger action buttons. */
+    fun tintProgressDialog(dialog: Dialog, accent: Int): Dialog {
+        HighRefreshRate.apply(dialog)
+        val ctx = dialog.context
+        val onColor = accentOnSurface(ctx, accent)
+        val dangerColor = ctx.getColor(R.color.tone_danger_fg)
+        val disabledColor = ctx.getColor(R.color.ui_text_disabled)
+        val progressTint = ColorStateList.valueOf(onColor)
+        val btnColors = ColorStateList(
+            arrayOf(intArrayOf(-android.R.attr.state_enabled), IntArray(0)),
+            intArrayOf(disabledColor, onColor)
+        )
+
+        fun tintTree(view: View) {
+            when (view) {
+                is ProgressBar -> {
+                    view.progressTintList = progressTint
+                    view.indeterminateTintList = progressTint
+                    (view.progressDrawable?.mutate() as? LayerDrawable)
+                        ?.findDrawableByLayerId(android.R.id.progress)
+                        ?.setTint(onColor)
+                }
+                is Button -> {
+                    if (view.currentTextColor != dangerColor) {
+                        view.setTextColor(btnColors)
+                    }
+                }
+            }
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) {
+                    tintTree(view.getChildAt(i))
+                }
+            }
+        }
+
+        dialog.window?.decorView?.let(::tintTree)
+        return dialog
     }
 
     /** Surface/tonal background + crisp danger label button with subtle danger-tinted border. */
@@ -332,14 +619,30 @@ internal object UiKit {
         )
     }
 
+    private fun chipStrokeWidth(context: Context): Int =
+        (0.75f * context.resources.displayMetrics.density).roundToInt().coerceAtLeast(1)
+
+    fun chipStrokeColor(fg: Int, night: Boolean): Int =
+        withAlpha(fg, if (night) 0x42 else 0x2A)
+
     fun styleAccentChip(view: TextView, accent: Int, dot: Boolean = false) {
         val ctx = view.context
-        val fg = accentOnSurface(ctx, accent)
-        val bg = blend(surfaceColor(ctx), accent, if (isNight(ctx)) 0.30f else 0.15f)
+        val night = isNight(ctx)
+        val surface = surfaceColor(ctx)
+        val surfaceFg = accentOnSurface(ctx, accent)
+        val bg = tonalTintBackground(surface, accent, surfaceFg, night, lightRatio = 0.15f, darkRatio = 0.30f)
+        val fg = tuneAccentForBackground(
+            accent = accent,
+            background = bg,
+            darkBackground = night,
+            targetContrast = if (night) 4.8f else 4.75f,
+            passThroughContrast = 4.5f
+        )
         view.setTextColor(fg)
         view.background = GradientDrawable().apply {
             cornerRadius = dp(ctx, 100f)
             setColor(bg)
+            setStroke(chipStrokeWidth(ctx), chipStrokeColor(fg, night))
         }
         if (dot) {
             val dotDrawable = ctx.getDrawable(R.drawable.chip_dot)!!.mutate()
@@ -352,21 +655,51 @@ internal object UiKit {
     }
 
     /** Pill-shaped status/tag chip. With [dot], a small leading status dot is shown. */
-    fun styleChip(view: TextView, tone: Tone, dot: Boolean = false) {
+    fun styleChip(view: TextView, tone: Tone, dot: Boolean = false) =
+        styleChip(view, tone, dot, colors = null)
+
+    fun styleChip(view: TextView, tone: Tone, dot: Boolean, colors: ListColors?) {
         val ctx = view.context
-        val fg = if (tone == Tone.PRIMARY) primaryToneFgColor(ctx) else ctx.getColor(tone.fgRes)
-        val bg = if (tone == Tone.PRIMARY) primaryToneBgColor(ctx) else ctx.getColor(tone.bgRes)
-        view.setTextColor(fg)
-        view.background = GradientDrawable().apply {
-            cornerRadius = dp(ctx, 100f)
-            setColor(bg)
-        }
-        if (dot) {
-            val dotDrawable = ctx.getDrawable(R.drawable.chip_dot)!!.mutate()
-            dotDrawable.setTint(fg)
-            view.setCompoundDrawablesRelativeWithIntrinsicBounds(dotDrawable, null, null, null)
-            view.compoundDrawablePadding = dpInt(ctx, 5)
+        val night = colors?.night ?: isNight(ctx)
+        val fg: Int
+        val bg: Int
+        if (tone == Tone.PRIMARY) {
+            fg = colors?.primaryToneFg ?: primaryToneFgColor(ctx)
+            bg = colors?.primaryToneBg ?: primaryToneBgColor(ctx)
         } else {
+            fg = ctx.getColor(tone.fgRes)
+            bg = ctx.getColor(tone.bgRes)
+        }
+        if (view.currentTextColor != fg) {
+            view.setTextColor(fg)
+        }
+        val radius = dp(ctx, 100f)
+        val strokeWidth = chipStrokeWidth(ctx)
+        val strokeColor = chipStrokeColor(fg, night)
+        val existingBg = (view.background as? GradientDrawable)?.mutate() as? GradientDrawable
+        if (existingBg != null) {
+            if (existingBg.cornerRadius != radius) existingBg.cornerRadius = radius
+            if (existingBg.color?.defaultColor != bg) existingBg.setColor(bg)
+            existingBg.setStroke(strokeWidth, strokeColor)
+            if (view.background !== existingBg) view.background = existingBg
+        } else {
+            view.background = GradientDrawable().apply {
+                cornerRadius = radius
+                setColor(bg)
+                setStroke(strokeWidth, strokeColor)
+            }
+        }
+        val existingDot = view.compoundDrawablesRelative[0]
+        if (dot) {
+            if (existingDot != null) {
+                existingDot.mutate().setTint(fg)
+            } else {
+                val dotDrawable = ctx.getDrawable(R.drawable.chip_dot)!!.mutate()
+                dotDrawable.setTint(fg)
+                view.setCompoundDrawablesRelativeWithIntrinsicBounds(dotDrawable, null, null, null)
+                view.compoundDrawablePadding = dpInt(ctx, 5)
+            }
+        } else if (existingDot != null) {
             view.setCompoundDrawablesRelative(null, null, null, null)
         }
     }
@@ -409,57 +742,266 @@ internal object UiKit {
      * Card surface with a soft wash of the game's accent color fading out from the start
      * edge. When [clickable], the card also shows a ripple bounded by its rounded shape.
      */
-    fun accentCard(context: Context, accent: Int, radiusRes: Int, clickable: Boolean): Drawable {
-        val radius = context.resources.getDimension(radiusRes)
-        val surface = GradientDrawable().apply {
-            cornerRadius = radius
-            setColor(surfaceColor(context))
-            setStroke(dpInt(context, 1), context.getColor(R.color.ui_outline))
+    fun accentCard(context: Context, accent: Int, radiusRes: Int, clickable: Boolean): Drawable =
+        AccentCard(context, accent, radiusRes, clickable).background
+
+    private val accentWashFilterCache = LruCache<Int, ColorFilter>(128)
+
+    private fun accentWashColorFilter(accent: Int): ColorFilter {
+        val rgb = opaqueRgb(accent)
+        synchronized(accentWashFilterCache) {
+            accentWashFilterCache.get(rgb)
+        }?.let { return it }
+        val filter: ColorFilter = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            BlendModeColorFilter(rgb, BlendMode.SRC_IN)
+        } else {
+            @Suppress("DEPRECATION")
+            PorterDuffColorFilter(rgb, PorterDuff.Mode.SRC_IN)
         }
-        val washAlpha = if (isNight(context)) 0x30 else 0x1C
-        val wash = GradientDrawable(
-            GradientDrawable.Orientation.LEFT_RIGHT,
-            intArrayOf(withAlpha(accent, washAlpha), withAlpha(accent, 0), withAlpha(accent, 0))
-        ).apply { cornerRadius = radius }
-        val layers = LayerDrawable(arrayOf<Drawable>(surface, wash))
-        if (!clickable) return layers
-        return RippleDrawable(
-            ColorStateList.valueOf(context.getColor(R.color.ui_ripple)), layers, null
-        )
+        synchronized(accentWashFilterCache) {
+            accentWashFilterCache.put(rgb, filter)
+        }
+        return filter
     }
 
-    private val builtInIconCacheKb: Int = run {
-        val maxHeapKb = (Runtime.getRuntime().maxMemory() / 1024L).coerceAtLeast(32L * 1024L)
-        (maxHeapKb / 12L).toInt().coerceIn(8 * 1024, 20 * 1024)
+    /**
+     * One instance per row. Keeps an immutable white-alpha linear gradient and swaps only a
+     * cached SRC_IN ColorFilter so row recycling never reallocates native LinearGradient shaders.
+     */
+    class AccentCard(context: Context, accent: Int, radiusRes: Int, clickable: Boolean, colors: ListColors? = null) {
+        private val washAlpha = if (isNight(context)) 0x30 else 0x1C
+        private val wash = GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(withAlpha(Color.WHITE, washAlpha), 0x00FFFFFF, 0x00FFFFFF)
+        )
+        private var currentAccent = accent
+        val background: Drawable
+
+        init {
+            val radius = context.resources.getDimension(radiusRes)
+            val fill = colors?.surface ?: surfaceColor(context)
+            val surface = GradientDrawable().apply {
+                cornerRadius = radius
+                setColor(fill)
+                setStroke(dpInt(context, 1), context.getColor(R.color.ui_outline))
+            }
+            wash.cornerRadius = radius
+            wash.colorFilter = accentWashColorFilter(accent)
+            val layers = LayerDrawable(arrayOf<Drawable>(surface, wash))
+            background = if (clickable) {
+                RippleDrawable(ColorStateList.valueOf(context.getColor(R.color.ui_ripple)), layers, null)
+            } else {
+                layers
+            }
+        }
+
+        fun setAccent(accent: Int) {
+            if (currentAccent == accent) return
+            currentAccent = accent
+            wash.colorFilter = accentWashColorFilter(accent)
+        }
     }
+
+    internal const val MIN_BUILT_IN_ICON_PX = 64
+    internal const val MAX_BUILT_IN_ICON_PX = 192
+
+    internal fun computeBuiltInIconCacheBudgetKb(maxHeapKb: Long): Int {
+        val safeHeapKb = maxHeapKb.coerceAtLeast(32L * 1024L)
+        // With RGB_565 hardware bitmaps capped at 192px, all 173 built-in icons take ~12.6 MB
+        // (up to ~17 MB with GPU stride alignment). Sizing to 8–32 MB (heap/6, giving 21–32 MB
+        // on 128–256 MB+ devices) avoids cyclic LRU thrashing across the full catalog.
+        return (safeHeapKb / 6L).toInt().coerceIn(8 * 1024, 32 * 1024)
+    }
+
+    internal fun normalizeBuiltInIconTargetPx(targetPx: Int): Int =
+        targetPx.coerceIn(MIN_BUILT_IN_ICON_PX, MAX_BUILT_IN_ICON_PX)
+
+    internal fun computeIconSampleSize(srcWidth: Int, srcHeight: Int, targetPx: Int): Int {
+        val safeTarget = targetPx.coerceAtLeast(1)
+        if (srcWidth <= 0 || srcHeight <= 0) return 1
+        var sampleSize = 1
+        while ((srcWidth / (sampleSize * 2)) >= safeTarget && (srcHeight / (sampleSize * 2)) >= safeTarget) {
+            sampleSize *= 2
+        }
+        return sampleSize
+    }
+
+    internal class LifoTaskQueue<E : Any> : LinkedBlockingDeque<E>() {
+        override fun offer(e: E): Boolean = super.offerFirst(e)
+        override fun offer(e: E, timeout: Long, unit: TimeUnit): Boolean = super.offerFirst(e, timeout, unit)
+        override fun add(element: E): Boolean {
+            super.addFirst(element)
+            return true
+        }
+        override fun put(e: E) = super.putFirst(e)
+        override fun take(): E = super.takeFirst()
+        override fun poll(): E? = super.pollFirst()
+        override fun poll(timeout: Long, unit: TimeUnit): E? = super.pollFirst(timeout, unit)
+        override fun peek(): E? = super.peekFirst()
+    }
+
+    private class IconFrameState(
+        var radius: Float,
+        val placeholder: GradientDrawable,
+    )
+
+    private class PendingIconBind(
+        val frameRef: WeakReference<View>,
+        val iconRef: WeakReference<ImageView>,
+        val bindKey: String,
+        val resId: Int,
+        val pad: Int,
+        val frameColor: Int,
+        val radius: Float,
+    )
+
+    private val builtInIconCacheKb: Int =
+        computeBuiltInIconCacheBudgetKb(Runtime.getRuntime().maxMemory() / 1024L)
 
     private val builtInIconCache = object : LruCache<String, Bitmap>(builtInIconCacheKb) {
         override fun sizeOf(key: String, value: Bitmap): Int =
-            (value.allocationByteCount / 1024).coerceAtLeast(1)
+            runCatching { value.allocationByteCount / 1024 }
+                .getOrElse { (value.width * value.height * 4) / 1024 }
+                .coerceAtLeast(1)
+    }
+
+    private val trimCallbackLock = Any()
+    @Volatile
+    private var registeredTrimAppCtxRef: WeakReference<Context>? = null
+
+    /**
+     * Releases strong references to cached launcher icon bitmaps (built-in up to 32 MiB +
+     * custom game icons up to 8 MiB). Does not call Bitmap.recycle() so any currently-visible
+     * ImageView remains safe across process/UI backgrounding.
+     */
+    fun clearIconCaches() {
+        synchronized(builtInIconCache) {
+            builtInIconCache.evictAll()
+        }
+        Item.clearIconBitmapCache()
+    }
+
+    /**
+     * Responds to Android memory trim signals so launching `:game` (`TRIM_MEMORY_UI_HIDDEN`) or
+     * system RAM pressure (`TRIM_MEMORY_RUNNING_LOW`+, `TRIM_MEMORY_BACKGROUND`+) frees up to
+     * ~40 MiB of launcher hardware icon bitmaps immediately.
+     */
+    fun trimMemory(level: Int) {
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                // Covers TRIM_MEMORY_RUNNING_LOW (10), TRIM_MEMORY_RUNNING_CRITICAL (15),
+                // TRIM_MEMORY_UI_HIDDEN (20), TRIM_MEMORY_BACKGROUND (40),
+                // TRIM_MEMORY_MODERATE (60), and TRIM_MEMORY_COMPLETE (80).
+                clearIconCaches()
+            }
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+                synchronized(builtInIconCache) {
+                    builtInIconCache.trimToSize(builtInIconCache.maxSize() / 2)
+                }
+                Item.trimIconBitmapCache(level)
+            }
+        }
+    }
+
+    internal fun ensureTrimMemoryRegistered(context: Context) {
+        val appCtx = context.applicationContext ?: return
+        if (registeredTrimAppCtxRef?.get() === appCtx) return
+        synchronized(trimCallbackLock) {
+            if (registeredTrimAppCtxRef?.get() === appCtx) return
+            try {
+                appCtx.registerComponentCallbacks(object : ComponentCallbacks2 {
+                    override fun onConfigurationChanged(newConfig: Configuration) = Unit
+                    override fun onLowMemory() {
+                        clearIconCaches()
+                    }
+                    override fun onTrimMemory(level: Int) {
+                        trimMemory(level)
+                    }
+                })
+                registeredTrimAppCtxRef = WeakReference(appCtx)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    internal fun builtInIconCacheSizeKbForTest(): Int =
+        synchronized(builtInIconCache) { builtInIconCache.size() }
+
+    internal fun putBuiltInIconForTest(resId: Int, targetPx: Int, bitmap: Bitmap) {
+        val clampedPx = normalizeBuiltInIconTargetPx(targetPx)
+        val cacheKey = builtInIconCacheKey(resId, clampedPx)
+        synchronized(builtInIconCache) {
+            builtInIconCache.put(cacheKey, bitmap)
+        }
     }
 
     private val nonBitmapIconResIds = ConcurrentHashMap.newKeySet<Int>()
+    private val inFlightIconBinds = ConcurrentHashMap<String, CopyOnWriteArrayList<PendingIconBind>>()
     private val iconMainHandler = Handler(Looper.getMainLooper())
-    private val iconDecodeExecutor = Executors.newFixedThreadPool(2) { r ->
-        Thread(r, "AliceHub-IconDecode").apply {
-            isDaemon = true
-            priority = Thread.NORM_PRIORITY - 1
+    private val iconDecodeExecutor = ThreadPoolExecutor(
+        2,
+        2,
+        0L,
+        TimeUnit.MILLISECONDS,
+        LifoTaskQueue<Runnable>(),
+        ThreadFactory { r ->
+            Thread(r, "AliceHub-IconDecode").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY - 1
+            }
+        }
+    )
+
+    private val iconDispatcher = iconDecodeExecutor.asCoroutineDispatcher()
+
+    private fun builtInIconPadding(context: Context, desc: GameDescriptor): Int =
+        if (desc.id == GameCatalog.ID_DOHNA_DOHNA) dpInt(context, 2) else 0
+
+    private fun iconTargetPx(context: Context, frameWidth: Int, pad: Int): Int =
+        normalizeBuiltInIconTargetPx((frameWidth - pad * 2).coerceAtLeast(dpInt(context, 48)))
+
+    // Warm only bundled resources. No row references, disk probes for custom games,
+    // or callbacks into views moving under the user's finger.
+    fun prefetchBuiltInIcons(
+        scope: CoroutineScope,
+        context: Context,
+        icons: List<GameDescriptor>
+    ): Job {
+        val app = context.applicationContext
+        val width = context.resources.getDimensionPixelSize(R.dimen.launcher_icon_size)
+        return scope.launch(iconDispatcher) {
+            for (desc in icons) {
+                if (!isActive) break
+                if (!GameCatalog.isBuiltInGameId(desc.id)) continue
+                val target = iconTargetPx(app, width, builtInIconPadding(app, desc))
+                if (!inFlightIconBinds.containsKey("b:${desc.iconRes}:$target")) {
+                    decodeCachedBuiltInIcon(app, desc.iconRes, target)
+                }
+            }
         }
     }
 
     private fun builtInIconCacheKey(resId: Int, clampedPx: Int): String = "$resId:$clampedPx"
 
     private fun getCachedBuiltInIcon(resId: Int, targetPx: Int): Bitmap? {
-        val clampedPx = targetPx.coerceIn(64, 512)
+        val clampedPx = normalizeBuiltInIconTargetPx(targetPx)
         val cacheKey = builtInIconCacheKey(resId, clampedPx)
         return synchronized(builtInIconCache) {
             builtInIconCache.get(cacheKey)?.takeIf { !it.isRecycled }
         }
     }
 
+    private fun isXmlDrawableResource(res: android.content.res.Resources, resId: Int): Boolean {
+        return runCatching {
+            val tv = TypedValue()
+            res.getValue(resId, tv, true)
+            tv.string?.toString()?.endsWith(".xml", ignoreCase = true) == true
+        }.getOrDefault(false)
+    }
+
     private fun decodeCachedBuiltInIcon(context: Context, resId: Int, targetPx: Int): Bitmap? {
         if (resId in nonBitmapIconResIds) return null
-        val clampedPx = targetPx.coerceIn(64, 512)
+        val clampedPx = normalizeBuiltInIconTargetPx(targetPx)
         val cacheKey = builtInIconCacheKey(resId, clampedPx)
         synchronized(builtInIconCache) {
             builtInIconCache.get(cacheKey)?.takeIf { !it.isRecycled }
@@ -467,36 +1009,63 @@ internal object UiKit {
 
         return try {
             val res = context.resources
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeResource(res, resId, bounds)
-            val srcW = bounds.outWidth
-            val srcH = bounds.outHeight
-            if (srcW <= 0 || srcH <= 0) {
+            if (isXmlDrawableResource(res, resId)) {
                 nonBitmapIconResIds.add(resId)
                 return null
             }
-            var sampleSize = 1
-            while ((srcW / (sampleSize * 2)) >= clampedPx && (srcH / (sampleSize * 2)) >= clampedPx) {
-                sampleSize *= 2
-            }
-            val opts = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val decoded = BitmapFactory.decodeResource(res, resId, opts) ?: return null
-            val maxDim = maxOf(decoded.width, decoded.height)
-            val finalBitmap = if (maxDim > clampedPx && decoded.width > 0 && decoded.height > 0) {
-                val scale = clampedPx.toFloat() / maxDim.toFloat()
-                val outW = (decoded.width * scale).roundToInt().coerceAtLeast(1)
-                val outH = (decoded.height * scale).roundToInt().coerceAtLeast(1)
-                val scaled = Bitmap.createScaledBitmap(decoded, outW, outH, true)
-                if (scaled !== decoded) {
-                    decoded.recycle()
+            val finalBitmap: Bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                // Single-pass hardware decode: GraphicBuffer-backed GPU texture (zero CPU copy,
+                // zero RenderThread upload stalls) + MEMORY_POLICY_LOW_RAM uses RGB_565 for the
+                // 167 opaque WebPs while preserving ARGB_8888 alpha for transparent artwork.
+                val source = ImageDecoder.createSource(res, resId)
+                fun decodeWithAllocator(allocator: Int): Bitmap =
+                    ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = allocator
+                        decoder.memorySizePolicy = ImageDecoder.MEMORY_POLICY_LOW_RAM
+                        val srcW = info.size.width
+                        val srcH = info.size.height
+                        val maxDim = maxOf(srcW, srcH)
+                        if (maxDim > clampedPx && srcW > 0 && srcH > 0) {
+                            val scale = clampedPx.toFloat() / maxDim.toFloat()
+                            decoder.setTargetSize(
+                                (srcW * scale).roundToInt().coerceAtLeast(1),
+                                (srcH * scale).roundToInt().coerceAtLeast(1),
+                            )
+                        }
+                    }
+                try {
+                    decodeWithAllocator(ImageDecoder.ALLOCATOR_HARDWARE)
+                } catch (_: Throwable) {
+                    decodeWithAllocator(ImageDecoder.ALLOCATOR_SOFTWARE)
                 }
-                scaled
             } else {
-                decoded
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeResource(res, resId, bounds)
+                val srcW = bounds.outWidth
+                val srcH = bounds.outHeight
+                if (srcW <= 0 || srcH <= 0) {
+                    nonBitmapIconResIds.add(resId)
+                    return null
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = computeIconSampleSize(srcW, srcH, clampedPx)
+                    // Opaque WebP decodes to RGB_565 (2 B/px); transparent WebP auto-upgrades to ARGB_8888.
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                val decoded = BitmapFactory.decodeResource(res, resId, opts) ?: return null
+                val maxDim = maxOf(decoded.width, decoded.height)
+                if (maxDim > clampedPx && decoded.width > 0 && decoded.height > 0) {
+                    val scale = clampedPx.toFloat() / maxDim.toFloat()
+                    val outW = (decoded.width * scale).roundToInt().coerceAtLeast(1)
+                    val outH = (decoded.height * scale).roundToInt().coerceAtLeast(1)
+                    val resized = Bitmap.createScaledBitmap(decoded, outW, outH, true)
+                    if (resized !== decoded) decoded.recycle()
+                    resized
+                } else {
+                    decoded
+                }
             }
+
             synchronized(builtInIconCache) {
                 builtInIconCache.put(cacheKey, finalBitmap)
             }
@@ -506,45 +1075,78 @@ internal object UiKit {
         }
     }
 
+    private fun ensureIconFrameState(frame: View, radius: Float, frameColor: Int): IconFrameState {
+        val existing = frame.tag as? IconFrameState
+        if (existing != null) {
+            if (existing.radius != radius) {
+                existing.radius = radius
+                existing.placeholder.cornerRadius = radius
+                frame.invalidateOutline()
+            }
+            return existing
+        }
+        val placeholder = GradientDrawable().apply {
+            cornerRadius = radius
+            setColor(frameColor)
+        }
+        val state = IconFrameState(radius = radius, placeholder = placeholder)
+        frame.tag = state
+        frame.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, state.radius)
+            }
+        }
+        frame.clipToOutline = true
+        return state
+    }
+
+    private fun updateIconFrameBackdrop(
+        frame: View,
+        state: IconFrameState,
+        frameColor: Int,
+        needsBackdrop: Boolean,
+    ) {
+        // Removing the background when an opaque decode completes requests layout all
+        // the way up to the ListView. Keep the same drawable and only change its paint.
+        val placeholder = state.placeholder
+        if (!needsBackdrop && frame.background == null) return
+        if (placeholder.color?.defaultColor != frameColor) placeholder.setColor(frameColor)
+        placeholder.alpha = if (needsBackdrop) 255 else 0
+        if (frame.background !== placeholder) frame.background = placeholder
+    }
+
+    internal fun iconNeedsFrameBackdrop(pad: Int, bitmap: Bitmap): Boolean =
+        pad > 0 || bitmap.hasAlpha() || bitmap.width != bitmap.height
+
     /**
      * Shows a game's icon inside its rounded frame (game list and game hub).
      *
-     * Rance 10 ships full-bleed square artwork, so it fills the frame and is clipped to the
-     * rounded corners. Every other icon is free-form (often touching its own edges) and
-     * keeps a margin so the corners do not cut into it.
+     * Returns true when the icon is already bound (or synchronously scheduled without deferral),
+     * and false when [deferAsyncDecode] deferred an uncached decode during scrolling.
      */
     fun bindGameIcon(
         frame: View,
         iconView: ImageView,
         desc: GameDescriptor,
         item: Item?,
-        radiusDp: Float
-    ) {
+        radiusDp: Float,
+        deferAsyncDecode: Boolean = false,
+    ): Boolean {
         val ctx = frame.context
-        val frameTag = "${desc.iconFrameColor}:$radiusDp"
-        if (frame.tag != frameTag) {
-            frame.background = GradientDrawable().apply {
-                cornerRadius = dp(ctx, radiusDp)
-                setColor(desc.iconFrameColor)
-            }
-            frame.clipToOutline = true
-            frame.tag = frameTag
-        }
+        ensureTrimMemoryRegistered(ctx)
+        val radius = dp(ctx, radiusDp)
+        val frameState = ensureIconFrameState(frame, radius, desc.iconFrameColor)
 
         val builtIn = GameCatalog.isBuiltInGameId(desc.id)
         val frameWidth = frame.layoutParams?.width?.takeIf { it > 0 } ?: dpInt(ctx, 56)
-        val pad = when {
-            desc.id == GameCatalog.ID_DOHNA_DOHNA -> dpInt(ctx, 2)
-            builtIn -> 0
-            else -> frameWidth / 10
-        }
+        val pad = if (builtIn) builtInIconPadding(ctx, desc) else frameWidth / 10
         if (frame.paddingLeft != pad || frame.paddingTop != pad ||
             frame.paddingRight != pad || frame.paddingBottom != pad
         ) {
             frame.setPadding(pad, pad, pad, pad)
         }
 
-        val targetPx = (frameWidth - pad * 2).coerceAtLeast(dpInt(ctx, 48))
+        val targetPx = iconTargetPx(ctx, frameWidth, pad)
         val bindKey = if (builtIn) {
             "b:${desc.iconRes}:$targetPx"
         } else {
@@ -559,55 +1161,146 @@ internal object UiKit {
             item?.getCachedIconBitmap(targetPx)
         }
         if (cachedBitmap != null) {
+            updateIconFrameBackdrop(
+                frame,
+                frameState,
+                desc.iconFrameColor,
+                needsBackdrop = iconNeedsFrameBackdrop(pad, cachedBitmap),
+            )
             iconView.setImageBitmap(cachedBitmap)
-            return
+            return true
         }
         if (builtIn && desc.iconRes in nonBitmapIconResIds) {
+            updateIconFrameBackdrop(frame, frameState, desc.iconFrameColor, needsBackdrop = true)
             iconView.setImageResource(desc.iconRes)
-            return
+            return true
         }
         if (!builtIn && item?.icon == null) {
+            updateIconFrameBackdrop(frame, frameState, desc.iconFrameColor, needsBackdrop = true)
             iconView.setImageResource(desc.iconRes)
-            return
+            return true
         }
 
         // Clear any stale recycled bitmap so fast scrolling never flashes the wrong game's artwork.
+        updateIconFrameBackdrop(frame, frameState, desc.iconFrameColor, needsBackdrop = true)
         if (prevBindKey != bindKey) {
             iconView.setImageDrawable(null)
         }
-        val appCtx = ctx.applicationContext
-        val iconRef = WeakReference(iconView)
-        val resId = desc.iconRes
-        iconDecodeExecutor.execute {
-            if (iconRef.get()?.tag != bindKey) return@execute
-            val decoded = if (builtIn) {
-                decodeCachedBuiltInIcon(appCtx, resId, targetPx)
+        if (deferAsyncDecode) {
+            return false
+        }
+
+        val pending = PendingIconBind(
+            frameRef = WeakReference(frame),
+            iconRef = WeakReference(iconView),
+            bindKey = bindKey,
+            resId = desc.iconRes,
+            pad = pad,
+            frameColor = desc.iconFrameColor,
+            radius = radius,
+        )
+
+        val myWaiters = CopyOnWriteArrayList<PendingIconBind>()
+        var shouldSubmit = false
+        inFlightIconBinds.compute(bindKey) { _, existing ->
+            if (existing != null) {
+                existing.add(pending)
+                existing
             } else {
-                item?.getIconBitmap(targetPx)
-            }
-            iconMainHandler.post {
-                val targetView = iconRef.get() ?: return@post
-                if (targetView.tag != bindKey) return@post
-                if (decoded != null && !decoded.isRecycled) {
-                    targetView.setImageBitmap(decoded)
-                } else {
-                    targetView.setImageResource(resId)
-                }
+                shouldSubmit = true
+                myWaiters.add(pending)
+                myWaiters
             }
         }
+        if (!shouldSubmit) {
+            return true
+        }
+
+        val appCtx = ctx.applicationContext
+        val resId = desc.iconRes
+        iconDecodeExecutor.execute {
+            try {
+                // Atomically skip & remove if every waiting ImageView has already scrolled off screen.
+                var aborted = false
+                inFlightIconBinds.computeIfPresent(bindKey) { _, current ->
+                    if (current !== myWaiters) {
+                        current
+                    } else if (current.none { it.iconRef.get()?.tag == bindKey }) {
+                        aborted = true
+                        null
+                    } else {
+                        current
+                    }
+                }
+                if (aborted) return@execute
+
+                val decoded = if (builtIn) {
+                    decodeCachedBuiltInIcon(appCtx, resId, targetPx)
+                } else {
+                    item?.getIconBitmap(targetPx)
+                }
+                if (!inFlightIconBinds.remove(bindKey, myWaiters)) return@execute
+                val stillActive = myWaiters.filter { it.iconRef.get()?.tag == bindKey }
+                if (stillActive.isEmpty()) return@execute
+
+                // Only call prepareToDraw() for software bitmaps that still have an on-screen waiter.
+                if (decoded != null && !decoded.isRecycled && decoded.config != Bitmap.Config.HARDWARE) {
+                    decoded.prepareToDraw()
+                }
+                iconMainHandler.post {
+                    for (waiter in stillActive) {
+                        val targetView = waiter.iconRef.get() ?: continue
+                        if (targetView.tag != waiter.bindKey) continue
+                        val targetFrame = waiter.frameRef.get()
+                        if (decoded != null && !decoded.isRecycled) {
+                            if (targetFrame != null) {
+                                val st = ensureIconFrameState(targetFrame, waiter.radius, waiter.frameColor)
+                                updateIconFrameBackdrop(
+                                    targetFrame,
+                                    st,
+                                    waiter.frameColor,
+                                    needsBackdrop = iconNeedsFrameBackdrop(waiter.pad, decoded),
+                                )
+                            }
+                            targetView.setImageBitmap(decoded)
+                        } else {
+                            if (targetFrame != null) {
+                                val st = ensureIconFrameState(targetFrame, waiter.radius, waiter.frameColor)
+                                updateIconFrameBackdrop(targetFrame, st, waiter.frameColor, needsBackdrop = true)
+                            }
+                            targetView.setImageResource(waiter.resId)
+                        }
+                    }
+                }
+            } finally {
+                inFlightIconBinds.remove(bindKey, myWaiters)
+            }
+        }
+        return true
     }
 
     /** Icon centered in a softly tinted rounded square (leading icon of action rows). */
     fun tonalIcon(context: Context, iconRes: Int, color: Int): Drawable {
         val size = dpInt(context, 38)
         val iconSize = dpInt(context, 20)
+        val night = isNight(context)
+        val surface = surfaceColor(context)
+        val fg = accentOnSurface(context, color)
+        val opaqueColor = opaqueRgb(color)
+        val plateColor = if (night) {
+            withAlpha(fg, 0x30)
+        } else if (opaqueColor != fg && contrastRatio(opaqueColor, surface) >= 1.25f) {
+            withAlpha(blend(opaqueColor, fg, 0.20f), 0x26)
+        } else {
+            withAlpha(fg, 0x1F)
+        }
         val plate = GradientDrawable().apply {
             cornerRadius = dp(context, 12f)
-            setColor(withAlpha(color, if (isNight(context)) 0x30 else 0x1F))
+            setColor(plateColor)
             setSize(size, size)
         }
         val icon = context.getDrawable(iconRes)!!.mutate()
-        icon.setTint(color)
+        icon.setTint(fg)
         return LayerDrawable(arrayOf(plate, icon)).apply {
             setLayerSize(1, iconSize, iconSize)
             setLayerGravity(1, Gravity.CENTER)
@@ -624,14 +1317,19 @@ internal object UiKit {
         )
     }
 
-    /** Solid accent-colored button background with a light ripple. */
+    /** Solid accent-colored button background with a contrast-aware ripple. */
     fun accentButtonBackground(context: Context, color: Int, radiusDp: Float): Drawable {
         val shape = GradientDrawable().apply {
             cornerRadius = dp(context, radiusDp)
             setColor(color)
         }
+        val rippleColor = if (contrastOn(color) == Color.WHITE) {
+            context.getColor(R.color.ui_ripple_on_color)
+        } else {
+            DARK_RIPPLE_ON_COLOR
+        }
         return RippleDrawable(
-            ColorStateList.valueOf(context.getColor(R.color.ui_ripple_on_color)), shape, null
+            ColorStateList.valueOf(rippleColor), shape, null
         )
     }
 
